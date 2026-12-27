@@ -2,6 +2,7 @@
 //! Cross-platform `CommandRunner` abstraction for solver and prover subprocesses.
 
 pub mod container;
+pub mod daemon_client;
 pub mod local;
 pub mod wsl;
 

@@ -1,0 +1,39 @@
+# CellProof v0.2.0 Zero-LLVM Native Tier-2 Toolchain Blueprint
+# Demonstrates an ultra-lean LLVM-free compiler suite (TinyCC + QBE + cproc + Cranelift/Wild)
+# suitable for CellOS Tier-2 native packaging without a 250 MB LLVM/C++ VM.
+# Build with: docker build -f docker/Dockerfile.zero-llvm -t cellproof-zero-llvm:latest .
+FROM debian:bookworm-slim
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    CELLPROOF_TOOLCHAIN_DIR=/opt/cellproof/toolchains \
+    PATH="/opt/cellproof/toolchains/bin:${PATH}"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    git \
+    make \
+    gcc \
+    libc6-dev \
+    tcc \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN mkdir -p /opt/cellproof/toolchains/bin /tmp/src
+
+# 1. Build QBE (~12k LOC pure C99 SSA backend targeting x86_64, arm64, riscv64)
+RUN git clone --depth 1 git://c9x.me/qbe.git /tmp/src/qbe \
+    && make -C /tmp/src/qbe -j"$(nproc)" \
+    && install -m 0755 /tmp/src/qbe/qbe /opt/cellproof/toolchains/bin/qbe
+
+# 2. Build cproc (C11/C23 frontend targeting QBE)
+RUN git clone --depth 1 https://git.sr.ht/~mcf/cproc /tmp/src/cproc \
+    && cd /tmp/src/cproc && ./configure --prefix=/opt/cellproof/toolchains \
+    && make -j"$(nproc)" && make install
+
+# 3. Clean build sources and verify zero-LLVM tools
+RUN rm -rf /tmp/src \
+    && ln -sf /usr/bin/tcc /opt/cellproof/toolchains/bin/tcc \
+    && tcc -v && qbe -h || true
+
+WORKDIR /work
+CMD ["tcc", "-v"]

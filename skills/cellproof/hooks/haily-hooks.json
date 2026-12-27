@@ -2,15 +2,15 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "fs_write|fs_edit|fs_edit_lines|fs_patch|fs_delete|code_run_apply|shell_exec",
-        "command": "bash .agents/skills/cellproof/hooks/claude-code-pre-tool-use.sh",
-        "description": "Block AI mutations to .agents/specs/**, .cellproof/**, and hook configs"
+        "matcher": "fs_write|fs_edit|fs_edit_lines|fs_patch|fs_delete|code_run_apply|shell_exec|run_command",
+        "command": "cellproof gate pre-tool",
+        "description": "Cross-platform Rust-native Spec-Guard blocking AI mutations to .agents/specs/**, .cellproof/**, and hook configs"
       }
     ],
     "Stop": [
       {
-        "command": "bash .agents/skills/cellproof/hooks/agent-stop-verify-gate.sh",
-        "description": "Enforce signed spec.lock + fresh V2+ ProofReceipt before task completion"
+        "command": "cellproof gate stop",
+        "description": "Cross-platform Rust-native Stop gate enforcing signed spec.lock + fresh V2+ ProofReceipt"
       }
     ]
   }

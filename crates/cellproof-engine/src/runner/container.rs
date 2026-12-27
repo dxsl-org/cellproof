@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Containerized (`docker` / `podman`) `--network=none` `CommandRunner`.
 
+use std::path::{Path, PathBuf};
+
 use super::local::LocalSandboxedRunner;
 use super::{CommandRunner, CommandSpec, RunOutcome, RunnerLimits};
 
@@ -19,6 +21,28 @@ impl ContainerRunner {
             inner: LocalSandboxedRunner::new(),
         }
     }
+
+    /// Rewrite a host argument path located inside `mount_root` into `/work/<rel>`.
+    pub fn map_arg_to_container(arg: &str, mount_root: &Path) -> String {
+        if let Some((prefix, val)) = arg.split_once('=') {
+            let mapped = Self::map_arg_to_container(val, mount_root);
+            if mapped != val {
+                return format!("{prefix}={mapped}");
+            }
+        }
+        let candidate = Path::new(arg);
+        if let Ok(rel) = candidate.strip_prefix(mount_root) {
+            return format!("/work/{}", rel.to_string_lossy().replace('\\', "/"));
+        }
+        if let (Ok(canon_arg), Ok(canon_root)) =
+            (candidate.canonicalize(), mount_root.canonicalize())
+        {
+            if let Ok(rel) = canon_arg.strip_prefix(&canon_root) {
+                return format!("/work/{}", rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+        String::from(arg)
+    }
 }
 
 impl CommandRunner for ContainerRunner {
@@ -32,9 +56,10 @@ impl CommandRunner for ContainerRunner {
         if spec.stdin_bytes.is_some() {
             args.push(String::from("-i"));
         }
-        if let Some(cwd) = &spec.cwd {
+        let mount_root: Option<PathBuf> = spec.cwd.clone().or_else(|| std::env::current_dir().ok());
+        if let Some(root) = &mount_root {
             args.push(String::from("-v"));
-            args.push(format!("{}:/work", cwd.display()));
+            args.push(format!("{}:/work", root.display()));
             args.push(String::from("-w"));
             args.push(String::from("/work"));
         }
@@ -44,7 +69,15 @@ impl CommandRunner for ContainerRunner {
         }
         args.push(self.image.clone());
         args.push(spec.program.clone());
-        args.extend(spec.args.iter().cloned());
+        if let Some(root) = &mount_root {
+            args.extend(
+                spec.args
+                    .iter()
+                    .map(|a| Self::map_arg_to_container(a, root)),
+            );
+        } else {
+            args.extend(spec.args.iter().cloned());
+        }
 
         let wrapped = CommandSpec {
             program: self.runtime.clone(),

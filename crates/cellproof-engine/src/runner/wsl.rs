@@ -23,18 +23,28 @@ impl WslRunner {
     /// Map a Windows drive path (`D:\foo\bar`) to a WSL2 mount path (`/mnt/d/foo/bar`).
     /// Leaves POSIX paths unchanged.
     pub fn map_path_to_wsl(path: &Path) -> String {
-        let s = path.to_string_lossy();
-        let bytes = s.as_bytes();
+        Self::map_str_if_windows_path(&path.to_string_lossy())
+    }
+
+    /// Translate either a bare Windows path (`D:\a\b`) or `--flag=D:\a\b` argument to WSL2 `/mnt/...`.
+    pub fn map_str_if_windows_path(arg: &str) -> String {
+        if let Some((prefix, val)) = arg.split_once('=') {
+            let vb = val.as_bytes();
+            if vb.len() >= 2 && vb[0].is_ascii_alphabetic() && vb[1] == b':' {
+                return format!("{prefix}={}", Self::map_str_if_windows_path(val));
+            }
+        }
+        let bytes = arg.as_bytes();
         if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
             let drive = (bytes[0] as char).to_ascii_lowercase();
-            let rest = s[2..].replace('\\', "/");
+            let rest = arg[2..].replace('\\', "/");
             if rest.starts_with('/') {
                 format!("/mnt/{drive}{rest}")
             } else {
                 format!("/mnt/{drive}/{rest}")
             }
         } else {
-            s.replace('\\', "/")
+            arg.replace('\\', "/")
         }
     }
 }
@@ -52,7 +62,7 @@ impl CommandRunner for WslRunner {
         }
         args.push(String::from("--"));
         args.push(spec.program.clone());
-        args.extend(spec.args.iter().cloned());
+        args.extend(spec.args.iter().map(|a| Self::map_str_if_windows_path(a)));
 
         let wrapped = CommandSpec {
             program: String::from("wsl.exe"),

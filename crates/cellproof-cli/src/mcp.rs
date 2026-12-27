@@ -63,6 +63,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "entry": { "type": "string" },
                     "spec": { "type": "string" },
+                    "binary": { "type": "string" },
                     "lang": { "type": "string" },
                     "function": { "type": "string" }
                 }
@@ -188,6 +189,10 @@ pub fn handle_mcp_request(cfg: &McpPinnedConfig, req: &Value) -> Option<Value> {
                             execute_verify(&VerifyCliOpts {
                                 entry: cfg.project_root.join(e),
                                 spec: cfg.project_root.join(s),
+                                binary: args
+                                    .get("binary")
+                                    .and_then(Value::as_str)
+                                    .map(|b| cfg.project_root.join(b)),
                                 lock: Some(cfg.lock.clone()),
                                 pubkey: Some(cfg.pubkey.clone()),
                                 lang: args.get("lang").and_then(Value::as_str).map(String::from),

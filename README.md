@@ -1,6 +1,8 @@
-# CellProof — 3-Tier Pure Safe-Rust Formal Verification Library
+# CellProof — 3-Tier Pure Safe-Rust Formal Verification, Binary Audit & Cross-Compilation Suite
 
-CellProof is a standalone, zero-C-FFI (`#![forbid(unsafe_code)]`) formal verification library and toolchain orchestrator built for **Cellos**, **Haily Desktop**, and **universal AI coding agents** (Claude Code, Cursor, Codex, OpenCode, Antigravity).
+CellProof is a standalone, zero-C-FFI (`#![forbid(unsafe_code)]`) formal verification library, multi-format binary verifier, and hybrid cross-platform compiler orchestrator built for **CellOS**, **Haily Desktop**, **Omy**, and **universal AI coding agents** (Claude Code, OpenCode, Cursor, Codex, Antigravity).
+
+See [docs/architecture-v0.2.md](docs/architecture-v0.2.md) for the full v0.2 system architecture.
 
 ---
 
@@ -8,68 +10,66 @@ CellProof is a standalone, zero-C-FFI (`#![forbid(unsafe_code)]`) formal verific
 
 | Tier | Crate | Environment | Purpose |
 |---|---|---|---|
-| **Tier 1** | `cellproof-core` | `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, `default = []` (**0 external deps**) | `CPW1` v1 binary codec, 6-language line-preserving lexer + Layer-1/2 Anti-Cheat, `< 1 ms` Verifiable Subset preflight, AST Non-Vacuity & `WeakSpec` preflight, 64B `.note.cellproof` (`CPRF`) ELF note codec, configurable `SpecRoot` + `spec.lock`. Optional features: `receipt-json` (`ProofReceipt` canonical ASCII JSON & SHA-256), `signing` (`SignedSpecLock` Ed25519 / HMAC-SHA256). |
-| **Tier 2** | `cellproof-engine` | `std`, Pure Safe Rust, Linux / macOS / Windows, **0 static C/C++ FFI** | Cross-platform `CommandRunner` (`LocalSandboxedRunner`, `WslRunner`, `ContainerRunner`), `RT-03` `bundle_guard`, SMT-LIB2 `z3 -in` Non-Vacuity + `WeakSpec` Mutation Sanity Gate, filesystem Merkle freshness verification, `lean --trust=0` + `leanchecker` replay, manual fallback (`residuals.toml`), and 7 multi-language verifier adapters. |
-| **Tier 3** | `cellproof-cli` | Standalone static binary (`cellproof`) | CLI-First workflow (`init`, `keygen`, `lock-spec --sign`, `verify-lock`, `scan`, `verify`, `explain-spec`, `receipt`), Rust `CPW1` worker `daemon` (TCP + `--watch-dir`), Universal Agent Kit (`skills/cellproof/`), and optional host-pinned stdio JSON-RPC server (`--features mcp`). |
+| **Tier 1** | `cellproof-core` | `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, `default = []` (**0 external deps**) | `CPW1` binary wire codec (verify + cross-build jobs), multi-language line-preserving lexer + Anti-Cheat, `< 1 ms` Verifiable Subset preflight, AST Non-Vacuity & `WeakSpec`, **multi-format binary parser** (`ELF64`, `PE32+`, `Mach-O 64` + Universal/Fat, `x86_64`/`aarch64`/`riscv64`, hardening audit & cross-format 64B `CPRF` proof-note codec), and configurable `SpecRoot` + `SignedSpecLock`. |
+| **Tier 2** | `cellproof-engine` | `std`, Pure Safe Rust, Linux / macOS / Windows / CellOS userspace, **0 static C/C++ FFI** | Cross-platform `CommandRunner` (`LocalSandboxedRunner`, path-mapped `WslRunner`, workspace-mounted `ContainerRunner`, `Cpw1Client` daemon offload), `RT-03` `bundle_guard`, SMT-LIB2 `z3 -in` Non-Vacuity & `WeakSpec` Mutation Sanity Gate, **Multi-Layer Binary Verifier (`B1` + `B2` SMT `QF_BV` + Multi-Format `V4` Lean 4)**, and **Hybrid Cross-Platform Compiler (`CrossCompiler`)**. |
+| **Tier 3** | `cellproof-cli` | Standalone static binary (`cellproof`) | CLI-first workflow (`init`, `keygen`, `lock-spec --sign`, `verify-lock`, `scan`, `verify [--binary]`, `build [--all-platforms]`, `inspect-bin`, `explain-spec`, `receipt`), Rust `CPW1` worker `daemon` (TCP + VirtIO `--watch-dir`), **Rust-native cross-platform `gate`** (`pre-tool`, `stop`, `pre-commit`), **Universal `agent install`** (CellOS, Haily, Omy, OpenCode, Claude, Codex, Cursor, Antigravity, Git), and optional host-pinned MCP (`--features mcp`). |
 
 ---
 
-## Supported Languages & Binary V4 Matrix
+## Supported Languages & Binary Verification Matrix
 
-| Language / Target | Admitted Subset | Primary Verifiers | Max Assurance |
-|---|---|---|---|
-| **Rust** | Safe Rust (`#![forbid(unsafe_code)]`) + Verus contracts | Verus + Z3, Kani | `V2` / `V3` |
-| **Python (Monty)** | 100% type-annotated pure deterministic functions + `@icontract` | CrossHair (Z3) | `V2` |
-| **C** | Fixed-bound arrays/pointers, structured loops, CN `/*$ ... $*/` contracts | CN (Cerberus) + ESBMC v8.9 | `V1` / `V2` |
-| **C++** | `extern "C" ... noexcept` FFI boundaries (ADR-0034), integer/struct ABI | ESBMC v8.9 (`--std c++17`) + `clang -E` | `V1` / `V2` |
-| **Zig** | Explicit integer/slice arithmetic, runtime safety ON | Zig 0.13 + Zean / Lean 4 `bv_decide` | `V3` |
-| **TypeScript (`ts_pure`)** | Soundness-locked integer-only core: **`bigint`, `boolean`, and bounded `SafeInt53`** (hard-rejects IEEE-754 float `number` / `/` / `NaN` / `Infinity`) | SMT-LIB2 `z3 -in` | `V2` |
-| **x86-64 ELF64 (V4)** | System V AMD64 ELF64 (`e_machine == 62`), pure Safe-Rust `.symtab`/`.text` decoder (0 `objdump`, 0 C FFI) | Lean 4 `CellProofX86` (`lean --trust=0` + `leanchecker`) | `V4` |
+| Language | Source Verification | Cross-Compile (Win / Linux / macOS / CellOS) | Binary Verification (`B1` + `B2` + `V4`) | Max Assurance |
+|---|---|---|---|---|
+| **Rust** | Verus + Z3, Kani | `rustc` / `cargo` + Zig cross-linker | PE32+ / ELF64 / Mach-O 64 + `CPRF` | `V2` / `V3` / `V4` |
+| **Zig** | Zig typecheck + Zean / Lean 4 `bv_decide` | `zig build-exe` / `zig build-lib` (`-OReleaseSafe`) | PE32+ / ELF64 / Mach-O 64 + `CPRF` | `V3` / `V4` |
+| **C** | CN (Cerberus) + ESBMC v8.9 | `zig cc` (host fallback `clang`/`gcc`) | PE32+ / ELF64 / Mach-O 64 + `CPRF` | `V2` / `V3` / `V4` |
+| **C++** | ESBMC v8.9 (`--std c++17`) + `clang++ -E` | `zig c++` (host fallback `clang++`/`g++`) | PE32+ / ELF64 / Mach-O 64 + `CPRF` | `V2` / `V3` / `V4` |
+| **Python (Monty)** | 100% type-annotated pure functions + CrossHair (Z3) | Source-only (refused for binary build) | Source-only (refused for binary check) | `V2` |
+| **TypeScript (`ts_pure`, optional)** | Integer-only `bigint`/`boolean`/`SafeInt53` + SMT `z3` | Source-only | Source-only | `V2` |
 
-> **Platform note for V4:** Machine-code equivalence (`V4`) targets ELF64 System V AMD64 (`e_machine == 62`). On Windows (PE/COFF) and macOS (Mach-O ARM64), native builds use `V1`–`V3`; cross-built ELF64 binaries can be verified at `V4` via `WslRunner` or `ContainerRunner`.
-
----
-
-## Consumer Integration Models
-
-1. **Cellos (Bare-Metal OS):** Embeds `cellproof-core` with `default-features = false` (0 extra third-party crates in Tier-1 closure) in `libs/wire`, `/bin/cellbox`, and `hypha-tool-spec`, and talks `CPW1` to `cellproof daemon` (no MCP).
-2. **Haily Desktop:** Embeds `cellproof-core` + `cellproof-engine` directly in `haily-tools` / `haily-core` (no MCP, no C FFI), enforces `Spec-Guard` in `tool_call/gates.rs` + shadow-git post-check auto-revert, and routes heavy solvers via `ShellEnvironment` (`host` / `wsl` / `container`).
-3. **External AI Agents (Claude Code, Cursor, Codex, OpenCode, Antigravity):**
-   - **CLI-First CEGIS loop:** Agents call `cellproof scan`, `cellproof verify --json`, and `cellproof explain-spec` without MCP schema bloat or short RPC timeouts.
-   - **Anti-Bypass Spec-Guard (Same-UID Threat Model):** `cellproof lock-spec --sign` signs `spec.lock` using either a **passphrase-encrypted Ed25519 key** (`Argon2id` + `AES-256-GCM` + `zeroize`, stored outside the repo at `~/.config/cellproof/signing.key.enc` mode `0600`) or **OpenSSH/FIDO2 (`ssh-keygen -Y sign`)** — never relying on `/dev/tty` (`y/n`) or auto-unlocked OS keyrings.
-   - **Independent Harness & Git Gates:** Enforcement lives outside the AI's own CLI flags in `skills/cellproof/hooks/`:
-     - `claude-code-pre-tool-use.sh` (`PreToolUse` blocking writes to `.agents/specs/**`, `.cellproof/**`, `.git/hooks/**`, `.claude/**`)
-     - `agent-stop-verify-gate.sh` (`Stop` / `TaskCompleted` gate invoking `cellproof verify-lock` + `cellproof receipt --require V2` with pinned `--pubkey` and no `--allow-partial`)
-     - `git-pre-commit.sh` (Git pre-commit refusal on invalid signatures or `StaleSource` receipts)
-     - `haily-hooks.json` (Haily hook template)
-   - **Optional Host-Pinned MCP (`--features mcp`):** For MCP-only IDEs, compile with `--features mcp` and launch `cellproof mcp --project-root <DIR> --lock <SPEC_LOCK> --pubkey <PUBKEY> --strict-spec`. Only 4 read/verify tools are exposed (`proof_scan`, `proof_verify`, `proof_check_receipt`, `proof_explain_spec`); `lock-spec` is never exposed and AI callers cannot inject `allow_partial`, `pubkey`, `lock_path`, or `strict_spec`.
+### Multi-Layer Binary Verification (`B1` + `B2` + `V4`)
+- **Layer B1 (`cellproof inspect-bin`, `< 5 ms`, 0 external deps):** Pure Safe-Rust parser inspecting **ELF64** (Linux/CellOS), **PE32+** (Windows `.exe`/`.dll`), and **Mach-O 64** (macOS `x86_64`/`arm64` + Universal Fat) headers, symbol demangling (C, Rust, C++ Itanium/MSVC, Zig), security hardening (`NX`/`DEP`, `PIE`/`ASLR`, `RELRO`/`CFG`, banned unsafe imports), and embedded 64-byte `CPRF` proof notes.
+- **Layer B2 (Automated Machine-Code `QF_BV` SMT):** Pure Safe-Rust `x86_64` (`SysVAmd64` & `Win64`) and `aarch64` (`Aapcs64`) ISA lifter translating compiled function bytes + `.spec.toml` contracts directly to SMT-LIB2 `QF_BV` (`z3 -in`, `V3` `binary_equiv`), with a deterministic Pure-Rust ISA bitvector boundary simulator fallback when `z3` is not installed.
+- **Layer V4 (Foundational Kernel Replay):** Lean 4 `CellProofX86` (`lean --trust=0` + `#print axioms` + `leanchecker`) extracting x86-64 machine code from ELF64, PE32+, or Mach-O 64 binaries.
 
 ---
 
-## 3-Tier Progressive Installation
+## Dual-Mode Cross-Platform Compilation (`fast-native` Zero-LLVM vs `max-opt` LLVM/Tier-3)
 
-1. **Tier 0 (0 MB external deps, `< 1 ms`):**
-   ```bash
-   cargo install cellproof
-   cellproof scan src/lib.rs --json
-   ```
-2. **Tier 1 (SMT Non-Vacuity, WeakSpec Mutation Sanity & Monty-Python):**
-   Install `z3` and optionally `crosshair-tool` (`pip install crosshair-tool icontract`).
-3. **Tier 2 (Full Multi-Language Provers — Verus, Lean 4, ESBMC, CN, Zig/Zean):**
-   Run solvers natively on Linux or transparently from Windows/macOS via `cellproof verify --runner wsl` or `--runner docker` (using a `cellproof-toolchains` container image with `--network=none`).
+CellProof separates fast, LLVM-free Tier-2 native builds from max-optimization LLVM release builds — and protects **both** with `B1 + B2` binary translation validation:
 
----
-
-## Standalone Repository Split (`git subtree split`)
-
-CellProof is developed in-tree under `cellproof/` and continuously gated out-of-tree by `scripts/check-cellproof-standalone.sh`. To publish `cellproof/` as an independent Git repository:
+- **`--mode fast-native` (Zero-LLVM, CellOS Tier-2 Ready):** Uses `zig -fno-llvm` (self-hosted ELF/Mach-O linkers), `rustc-clif`/`cargo-clif` (Pure-Rust Cranelift + `wild`/`zig-ld`), `tcc` (`x86_64-win32-tcc`), and `cproc`+`qbe` (see [docker/Dockerfile.zero-llvm](docker/Dockerfile.zero-llvm)). Add `--strict-zero-llvm` to forbid any LLVM fallback.
+- **`--mode max-opt` (Max-Optimization Release / Tier-3 `CPW1`):** Uses full LLVM `-O2`/`-O3`/`-OReleaseSafe` and full C++17 locally or auto-offloaded over `CPW1` to `cellproof daemon` (see [docker/Dockerfile.toolchains](docker/Dockerfile.toolchains)).
 
 ```bash
-git subtree split --prefix=cellproof -b cellproof-standalone
-git push git@github.com:dxsl-org/cellproof.git cellproof-standalone:main
+# Fast/Native Zero-LLVM build + B1/B2 binary translation validation + CPRF embedding
+cellproof build src/math.c --mode fast-native --strict-zero-llvm --spec .agents/specs/math.spec.toml --json
+
+# Max-Optimization cross-platform matrix (Windows + Linux + macOS) in one command
+cellproof build src/lib.rs --mode max-opt --all-platforms --spec .agents/specs/math.spec.toml --json
+
+# Minimal CellOS Tier-2 offload over CPW1 (VirtIO watch-dir or TCP daemon)
+cellproof build src/app.cpp --mode max-opt --target windows-x64 --runner daemon --watch-dir /var/run/cellproof --json
+
+# Inspect Zero-LLVM Tier-2 & LLVM compiler/verifier readiness
+cellproof toolchain status
 ```
 
-After publishing a tagged release (e.g., `v0.1.0`), Cellos consumers can switch `path = "../../cellproof/crates/cellproof-core"` to the pinned Git tag or crates.io version without changing any Rust source code.
+---
+
+## Universal OS & AI Agent Integration (`CellOS`, `Haily`, `Omy`, `Claude`, `OpenCode`, `Cursor`, `Codex`, `Antigravity`)
+
+Install cross-platform skills and **Rust-native** Spec-Guard / Stop / Git gates (zero `bash` or `python3` hook dependency on Windows & CellOS):
+
+```bash
+cellproof agent list
+cellproof agent install --target all
+# Or target individually: --target cellos,haily,omy,claude
+```
+
+- **CellOS:** Embeds `cellproof-core` (`default-features = false`, 0 external deps) and talks `CPW1` (`SubmitJob` + `SubmitBuildJob`) to `cellproof daemon` over VirtIO `--watch-dir` or TCP.
+- **Haily / Omy / Claude Code / OpenCode / Codex / Cursor / Antigravity:** Single-binary Rust gates (`cellproof gate pre-tool`, `cellproof gate stop`, `cellproof gate pre-commit`) enforce human-signed `spec.lock` (passphrase-encrypted Ed25519 or OpenSSH/FIDO2) identically across Windows, macOS, Linux, and CellOS.
+- **Optional Host-Pinned MCP (`--features mcp`):** Exposes strictly 4 host-pinned read/verify tools (`proof_scan`, `proof_verify`, `proof_check_receipt`, `proof_explain_spec`); never exposes `lock-spec` or `keygen`.
 
 ---
 

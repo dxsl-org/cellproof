@@ -5,9 +5,8 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use cellproof_core::receipt::{
-    assurance_code, extract_elf64_proof_note, hex_encode, unpack_elf_note,
-};
+use cellproof_core::binary::{extract_binary_proof_note, inspect_binary, looks_like_binary};
+use cellproof_core::receipt::{assurance_code, hex_encode, unpack_elf_note};
 use cellproof_engine::freshness::{load_receipt, verify_receipt_freshness};
 
 use crate::cmd_lock::verify_lock_file;
@@ -27,14 +26,17 @@ pub fn check_receipt_target(
     let raw_bytes =
         std::fs::read(target).map_err(|e| format!("cannot read {}: {e}", target.display()))?;
 
-    // Check binary 64B `.note.cellproof` or ELF64 containing `.note.cellproof`
-    if raw_bytes.len() == 64 && &raw_bytes[0..4] == b"CPRF" {
-        return check_binary_note(&raw_bytes, require, allow_partial);
+    // Check raw 64B `CPRF` note or ELF64 / PE32+ / Mach-O 64 binary containing embedded `CPRF`
+    if let Some(note) = extract_binary_proof_note(&raw_bytes) {
+        return check_binary_note(&note, require, allow_partial);
     }
-    if raw_bytes.len() >= 64 && &raw_bytes[0..4] == b"\x7fELF" {
-        let note = extract_elf64_proof_note(&raw_bytes)
-            .ok_or_else(|| String::from("ELF binary has no .note.cellproof section"))?;
-        return check_binary_note(note, require, allow_partial);
+    if looks_like_binary(&raw_bytes) {
+        let fmt = inspect_binary(&raw_bytes)
+            .map(|i| i.format.as_str())
+            .unwrap_or("binary");
+        return Err(format!(
+            "binary ({fmt}) has no embedded CellProof CPRF proof note"
+        ));
     }
 
     // JSON ProofReceipt

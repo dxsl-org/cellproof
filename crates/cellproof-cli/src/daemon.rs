@@ -13,19 +13,26 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use cellproof_core::receipt::sha256_hex;
+use cellproof_core::binary::{extract_binary_proof_note, TargetTriple};
+use cellproof_core::receipt::{hex_decode_exact, sha256_hex};
 use cellproof_core::vacuity_ast::ContractSpec;
 use cellproof_core::wire::{
-    AssuranceLevelWire, CancelVerifyJob, ObligationKindWire, ObligationStatusRecord,
-    ObligationStatusWire, VerifyJobReply, VerifyJobRequest, VerifyLanguage, VerifyVerdict, MAGIC,
-    MAX_SOURCE_BUNDLE_BYTES, PROOF_NOTE_LEN,
+    AssuranceLevelWire, BuildJobReply, BuildJobRequest, CancelVerifyJob, FrameKind,
+    ObligationKindWire, ObligationStatusRecord, ObligationStatusWire, VerifyJobReply,
+    VerifyJobRequest, VerifyLanguage, VerifyVerdict, MAGIC, MAX_SOURCE_BUNDLE_BYTES,
+    PROOF_NOTE_LEN,
 };
 use cellproof_engine::adapters::{AdapterRegistry, AdapterStatus, VerifyRequestContext};
 use cellproof_engine::bundle_guard::audit_bundle_entries;
+use cellproof_engine::compiler::{
+    build_and_verify, ArtifactKind, BuildAndVerifyOpts, BuildMode, BuildRequest, CompilerBackend,
+};
 use cellproof_engine::runner::local::LocalSandboxedRunner;
 use cellproof_engine::runner::{CommandRunner, RunnerLimits};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
+
+use crate::cmd_verify::load_spec_toml;
 
 const DEFAULT_WORKER_KEY: &[u8] = b"cellproof-dev-worker-key-v1";
 const MAX_FRAME_WIRE_BYTES: usize = MAX_SOURCE_BUNDLE_BYTES + 65_536;
@@ -74,8 +81,303 @@ fn signed_error_reply(
     }
 }
 
-/// Process a single raw `CPW1` request frame (`VerifyJobRequest` or `CancelVerifyJob`) and
-/// return an encoded `VerifyJobReply` frame.
+fn signed_build_error_reply(
+    worker_key: &[u8],
+    job_id: u64,
+    verdict: VerifyVerdict,
+    summary: impl Into<String>,
+    elapsed_ms: u32,
+) -> BuildJobReply {
+    let summary_s: String = summary.into().chars().take(480).collect();
+    let sig = compute_worker_sig(worker_key, job_id, verdict, &summary_s);
+    BuildJobReply {
+        job_id,
+        verdict,
+        assurance: AssuranceLevelWire::V0,
+        proved_count: 0,
+        total_count: 0,
+        elapsed_ms,
+        artifact_name: String::new(),
+        artifact_sha256: [0u8; 32],
+        proof_note: [0u8; PROOF_NOTE_LEN],
+        worker_sig_tag: sig,
+        summary: summary_s,
+        artifact_bytes: Vec::new(),
+    }
+}
+
+fn handle_cpw1_build_frame(
+    frame: &[u8],
+    runner: &dyn CommandRunner,
+    worker_key: &[u8],
+    start: Instant,
+) -> Vec<u8> {
+    let req = match BuildJobRequest::decode(frame) {
+        Ok(r) => r,
+        Err(err) => {
+            return signed_build_error_reply(
+                worker_key,
+                0,
+                VerifyVerdict::Failed,
+                format!("malformed CPW1 build request: {err:?}"),
+                start.elapsed().as_millis() as u32,
+            )
+            .encode()
+            .unwrap_or_default();
+        }
+    };
+    let target = match TargetTriple::parse(&req.target_triple) {
+        Ok(t) => t,
+        Err(e) => {
+            return signed_build_error_reply(
+                worker_key,
+                req.job_id,
+                VerifyVerdict::Failed,
+                e,
+                start.elapsed().as_millis() as u32,
+            )
+            .encode()
+            .unwrap_or_default();
+        }
+    };
+    let bundle_val: serde_json::Value = match serde_json::from_slice(&req.bundle) {
+        Ok(v) => v,
+        Err(e) => {
+            return signed_build_error_reply(
+                worker_key,
+                req.job_id,
+                VerifyVerdict::Failed,
+                format!("invalid JSON build bundle: {e}"),
+                start.elapsed().as_millis() as u32,
+            )
+            .encode()
+            .unwrap_or_default();
+        }
+    };
+    let Some(files_obj) = bundle_val.get("files").and_then(|f| f.as_object()) else {
+        return signed_build_error_reply(
+            worker_key,
+            req.job_id,
+            VerifyVerdict::Failed,
+            "build bundle missing 'files' map",
+            start.elapsed().as_millis() as u32,
+        )
+        .encode()
+        .unwrap_or_default();
+    };
+
+    let mut bundle_entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(files_obj.len());
+    for (rel, content_v) in files_obj {
+        let content_str = content_v.as_str().unwrap_or("");
+        bundle_entries.push((rel.clone(), content_str.as_bytes().to_vec()));
+    }
+    if let Err(vios) = audit_bundle_entries(&bundle_entries) {
+        let summary = vios
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; ");
+        return signed_build_error_reply(
+            worker_key,
+            req.job_id,
+            VerifyVerdict::SecurityRefused,
+            summary,
+            start.elapsed().as_millis() as u32,
+        )
+        .encode()
+        .unwrap_or_default();
+    }
+
+    let Ok(tmp) = tempfile::tempdir() else {
+        return signed_build_error_reply(
+            worker_key,
+            req.job_id,
+            VerifyVerdict::Failed,
+            "tempdir creation failed",
+            start.elapsed().as_millis() as u32,
+        )
+        .encode()
+        .unwrap_or_default();
+    };
+    for (rel, bytes) in &bundle_entries {
+        let dest = tmp.path().join(rel);
+        if let Some(p) = dest.parent() {
+            let _ = std::fs::create_dir_all(p);
+        }
+        if let Err(e) = std::fs::write(&dest, bytes) {
+            return signed_build_error_reply(
+                worker_key,
+                req.job_id,
+                VerifyVerdict::Failed,
+                format!("write bundle file failed: {e}"),
+                start.elapsed().as_millis() as u32,
+            )
+            .encode()
+            .unwrap_or_default();
+        }
+    }
+
+    let mut contract_opt = None;
+    let mut param_order = Vec::new();
+    let mut return_type = String::from("u64");
+    let mut spec_path_opt = None;
+    if let Some(spec_rel) = bundle_val.get("spec_file").and_then(|v| v.as_str()) {
+        let sp = tmp.path().join(spec_rel);
+        if let Ok(spec_bytes) = std::fs::read(&sp) {
+            let live_hex = sha256_hex(&spec_bytes);
+            let pinned_hex = cellproof_core::receipt::hex_encode(&req.spec_sha256);
+            if req.spec_sha256 != [0u8; 32] && live_hex != pinned_hex {
+                return signed_build_error_reply(
+                    worker_key,
+                    req.job_id,
+                    VerifyVerdict::SecurityRefused,
+                    "spec_file digest mismatch against CPW1 pinned spec_sha256",
+                    start.elapsed().as_millis() as u32,
+                )
+                .encode()
+                .unwrap_or_default();
+            }
+            if let Ok(doc) = load_spec_toml(&sp) {
+                let fn_name = if !req.function.is_empty() {
+                    req.function.clone()
+                } else {
+                    doc.function
+                        .or(doc.target)
+                        .unwrap_or_else(|| String::from("main"))
+                };
+                param_order = doc.param_order;
+                return_type = doc.return_type;
+                contract_opt = Some(ContractSpec {
+                    function: fn_name,
+                    params: doc.params,
+                    requires_expr: doc.requires,
+                    ensures_expr: doc.ensures,
+                });
+                spec_path_opt = Some(sp);
+            }
+        }
+    }
+
+    let entry_rel = bundle_val
+        .get("entry_file")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let lang_str = req.language.as_str();
+    let out_dir = tmp.path().join("dist");
+    let (report, _receipt) = build_and_verify(
+        runner,
+        &BuildAndVerifyOpts {
+            build: BuildRequest {
+                language: String::from(lang_str),
+                entry_path: tmp.path().join(entry_rel),
+                targets: vec![target],
+                kind: if req.shared_lib {
+                    ArtifactKind::SharedLib
+                } else {
+                    ArtifactKind::Auto
+                },
+                mode: if req.zero_llvm {
+                    BuildMode::FastNative
+                } else {
+                    BuildMode::MaxOpt
+                },
+                backend: CompilerBackend::Auto,
+                strict_zero_llvm: req.zero_llvm,
+                release: req.release_opt,
+                out_dir,
+                limits: RunnerLimits {
+                    timeout_ms: req.timeout_ms,
+                    ..RunnerLimits::default()
+                },
+            },
+            contract: contract_opt,
+            param_order,
+            return_type,
+            spec_path: spec_path_opt,
+            strict_spec: false,
+            verify_source: req.verify_source,
+            source_optional: true,
+            verify_binary: req.verify_binary,
+            embed_cprf: true,
+            project_root: tmp.path().to_path_buf(),
+        },
+    );
+
+    let elapsed_ms = start.elapsed().as_millis() as u32;
+    if !report.ok || report.artifacts.is_empty() {
+        let err_msg = report.errors.join("; ");
+        let verdict = if err_msg.contains("ToolchainUnavailable") {
+            VerifyVerdict::ToolUnavailable
+        } else if err_msg.contains("Counterexample") {
+            VerifyVerdict::Counterexample
+        } else {
+            VerifyVerdict::Failed
+        };
+        return signed_build_error_reply(worker_key, req.job_id, verdict, err_msg, elapsed_ms)
+            .encode()
+            .unwrap_or_default();
+    }
+
+    let art = &report.artifacts[0];
+    let art_bytes = std::fs::read(&art.artifact_path).unwrap_or_default();
+    let art_name = Path::new(&art.artifact_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("artifact")
+        .to_string();
+    let art_sha = hex_decode_exact::<32>(&art.artifact_sha256).unwrap_or([0u8; 32]);
+    let note = extract_binary_proof_note(&art_bytes).unwrap_or([0u8; PROOF_NOTE_LEN]);
+    let assurance = match art.binary_assurance.as_str() {
+        "V1" => AssuranceLevelWire::V1,
+        "V2" => AssuranceLevelWire::V2,
+        "V3" => AssuranceLevelWire::V3,
+        "V4" => AssuranceLevelWire::V4,
+        _ => AssuranceLevelWire::V1,
+    };
+    let proved = report
+        .obligations
+        .iter()
+        .filter(|o| o.status == "Proved")
+        .count() as u16;
+    let total = report.obligations.len() as u16;
+    let summary = format!(
+        "built {} via {} ({} {}, cprf={})",
+        art.target_slug,
+        art.compiler_used,
+        art.inspection.format,
+        art.inspection.arch,
+        art.cprf_embedded
+    );
+    let sig = compute_worker_sig(worker_key, req.job_id, VerifyVerdict::Proved, &summary);
+    let reply = BuildJobReply {
+        job_id: req.job_id,
+        verdict: VerifyVerdict::Proved,
+        assurance,
+        proved_count: proved,
+        total_count: total,
+        elapsed_ms,
+        artifact_name: art_name,
+        artifact_sha256: art_sha,
+        proof_note: note,
+        worker_sig_tag: sig,
+        summary,
+        artifact_bytes: art_bytes,
+    };
+    reply.encode().unwrap_or_else(|_| {
+        signed_build_error_reply(
+            worker_key,
+            req.job_id,
+            VerifyVerdict::PayloadTooLarge,
+            "compiled artifact exceeds 16 MiB CPW1 wire ceiling",
+            elapsed_ms,
+        )
+        .encode()
+        .unwrap_or_default()
+    })
+}
+
+/// Process a single raw `CPW1` request frame (`VerifyJobRequest`, `CancelVerifyJob`, or
+/// `BuildJobRequest`) and return an encoded reply frame.
 pub fn handle_cpw1_frame(frame: &[u8], runner: &dyn CommandRunner, worker_key: &[u8]) -> Vec<u8> {
     let start = Instant::now();
     if frame.len() > MAX_FRAME_WIRE_BYTES {
@@ -87,6 +389,12 @@ pub fn handle_cpw1_frame(frame: &[u8], runner: &dyn CommandRunner, worker_key: &
             start.elapsed().as_millis() as u32,
         );
         return rep.encode().unwrap_or_default();
+    }
+    if frame.len() >= 6
+        && frame[0..4] == MAGIC
+        && FrameKind::from_wire(frame[5]) == Some(FrameKind::SubmitBuildJob)
+    {
+        return handle_cpw1_build_frame(frame, runner, worker_key, start);
     }
     if let Ok(cancel) = CancelVerifyJob::decode(frame) {
         let rep = signed_error_reply(
@@ -230,17 +538,34 @@ pub fn handle_cpw1_frame(frame: &[u8], runner: &dyn CommandRunner, worker_key: &
         VerifyLanguage::Lean4Manual => "lean4",
     };
 
+    let mut contract = ContractSpec {
+        function: fn_name.clone(),
+        params: BTreeMap::new(),
+        requires_expr: String::from("true"),
+        ensures_expr: String::from("true"),
+    };
+    let mut param_order = Vec::new();
+    let mut return_type = String::from("u64");
+    if let Some(spec_rel) = bundle_val.get("spec_file").and_then(|v| v.as_str()) {
+        if let Ok(doc) = load_spec_toml(&tmp.path().join(spec_rel)) {
+            contract = ContractSpec {
+                function: fn_name.clone(),
+                params: doc.params,
+                requires_expr: doc.requires,
+                ensures_expr: doc.ensures,
+            };
+            param_order = doc.param_order;
+            return_type = doc.return_type;
+        }
+    }
+
     let ctx = VerifyRequestContext {
         language: String::from(lang_str),
         entry_file: tmp.path().join(entry_rel),
-        function_name: fn_name.clone(),
-        contract: ContractSpec {
-            function: fn_name,
-            params: BTreeMap::new(),
-            requires_expr: String::from("true"),
-            ensures_expr: String::from("true"),
-        },
-        return_type: String::from("u64"),
+        function_name: fn_name,
+        contract,
+        param_order,
+        return_type,
         strict_spec: false,
         unwind: 16,
         lean_model_path: None,
@@ -249,6 +574,7 @@ pub fn handle_cpw1_frame(frame: &[u8], runner: &dyn CommandRunner, worker_key: &
         v4_spec_sha256: None,
         v4_proof_path: None,
         x86_lean_pkg_dir: None,
+        binary_artifact: None,
         limits: RunnerLimits {
             timeout_ms: req.timeout_ms,
             ..RunnerLimits::default()

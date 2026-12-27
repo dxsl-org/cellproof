@@ -6,11 +6,13 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use cellproof_core::binary::{is_compiled_binary_language, looks_like_binary};
 use cellproof_core::receipt::ProofReceipt;
 use cellproof_core::vacuity_ast::ContractSpec;
 use cellproof_engine::adapters::{
     AdapterRegistry, AdapterStatus, AdapterVerifyResult, VerifyRequestContext,
 };
+use cellproof_engine::binary_verify::verify_binary_b2_smt;
 use cellproof_engine::freshness::{compute_closure_digest, sha256_file};
 use cellproof_engine::runner::container::ContainerRunner;
 use cellproof_engine::runner::local::LocalSandboxedRunner;
@@ -34,6 +36,8 @@ pub struct SpecTomlDoc {
     pub ensures: String,
     #[serde(default)]
     pub params: BTreeMap<String, String>,
+    #[serde(default)]
+    pub param_order: Vec<String>,
     pub lean_model: Option<PathBuf>,
     pub theorem: Option<String>,
     pub v4_spec: Option<PathBuf>,
@@ -62,6 +66,7 @@ pub fn load_spec_toml(path: &Path) -> Result<SpecTomlDoc, String> {
 pub struct VerifyCliOpts {
     pub entry: PathBuf,
     pub spec: PathBuf,
+    pub binary: Option<PathBuf>,
     pub lock: Option<PathBuf>,
     pub pubkey: Option<PathBuf>,
     pub lang: Option<String>,
@@ -78,12 +83,31 @@ pub fn execute_verify(opts: &VerifyCliOpts) -> Result<AdapterVerifyResult, Strin
         verify_lock_file(lock_path, opts.pubkey.as_deref(), None, Path::new("."))?;
     }
     let spec_doc = load_spec_toml(&opts.spec)?;
+    let entry_is_binary = std::fs::read(&opts.entry)
+        .map(|b| looks_like_binary(&b))
+        .unwrap_or(false);
     let lang = opts
         .lang
         .clone()
+        .or_else(|| {
+            if entry_is_binary {
+                if spec_doc.v4_spec.is_some() {
+                    Some(String::from("x86-elf-v4"))
+                } else {
+                    Some(String::from("binary"))
+                }
+            } else {
+                None
+            }
+        })
         .or(spec_doc.language)
         .or_else(|| infer_language(&opts.entry).map(String::from))
         .ok_or_else(|| format!("cannot determine language for {}", opts.entry.display()))?;
+    if opts.binary.is_some() && !entry_is_binary && !is_compiled_binary_language(&lang) {
+        return Err(format!(
+            "SourceOnlyLanguage: '--binary' is not supported for '{lang}' (binary verification applies only to rust, zig, c, cpp)"
+        ));
+    }
     let fn_name = opts
         .function
         .clone()
@@ -102,8 +126,9 @@ pub fn execute_verify(opts: &VerifyCliOpts) -> Result<AdapterVerifyResult, Strin
         language: lang.clone(),
         entry_file: opts.entry.clone(),
         function_name: fn_name.clone(),
-        contract,
-        return_type: spec_doc.return_type,
+        contract: contract.clone(),
+        param_order: spec_doc.param_order.clone(),
+        return_type: spec_doc.return_type.clone(),
         strict_spec: opts.strict_spec,
         unwind: spec_doc.unwind,
         lean_model_path: spec_doc.lean_model,
@@ -112,6 +137,7 @@ pub fn execute_verify(opts: &VerifyCliOpts) -> Result<AdapterVerifyResult, Strin
         v4_spec_sha256: spec_doc.v4_spec_sha256,
         v4_proof_path: spec_doc.v4_proof,
         x86_lean_pkg_dir: None,
+        binary_artifact: opts.binary.clone(),
         limits: RunnerLimits::default(),
     };
 
@@ -129,7 +155,39 @@ pub fn execute_verify(opts: &VerifyCliOpts) -> Result<AdapterVerifyResult, Strin
         }
     };
 
-    let res = AdapterRegistry::verify(runner.as_ref(), &ctx);
+    let mut res = AdapterRegistry::verify(runner.as_ref(), &ctx);
+
+    if let Some(bin_path) = &opts.binary {
+        if res.status == AdapterStatus::Proved {
+            let bin_res = verify_binary_b2_smt(
+                runner.as_ref(),
+                bin_path,
+                &contract,
+                &spec_doc.param_order,
+                &spec_doc.return_type,
+                opts.strict_spec,
+                None,
+                &ctx.limits,
+            );
+            if bin_res.status != AdapterStatus::Proved {
+                return Ok(bin_res);
+            }
+            for ob in bin_res.obligations {
+                if !res
+                    .obligations
+                    .iter()
+                    .any(|existing| existing.obligation_id == ob.obligation_id)
+                {
+                    res.obligations.push(ob);
+                }
+            }
+            if bin_res.assurance_level == "V3" && res.assurance_level != "V4" {
+                res.assurance_level = String::from("V3");
+            }
+            res.artifact_path = bin_res.artifact_path;
+            res.artifact_sha256 = bin_res.artifact_sha256;
+        }
+    }
 
     if let Some(out_path) = &opts.out {
         if res.status == AdapterStatus::Proved

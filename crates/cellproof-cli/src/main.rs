@@ -4,10 +4,15 @@
 
 #![forbid(unsafe_code)]
 
+mod cmd_agent;
+mod cmd_binary;
+mod cmd_build;
 mod cmd_explain;
+mod cmd_gate;
 mod cmd_lock;
 mod cmd_receipt;
 mod cmd_scan;
+mod cmd_toolchain;
 mod cmd_verify;
 mod daemon;
 #[cfg(feature = "mcp")]
@@ -107,13 +112,16 @@ enum Commands {
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
-    /// Run full formal verification pipeline and optionally emit a `ProofReceipt` JSON.
+    /// Run full formal verification pipeline (source and/or binary) and emit a `ProofReceipt` JSON.
     Verify {
-        /// Source entry file (or ELF64 binary for `--lang x86-elf-v4`).
+        /// Source entry file or compiled binary (ELF64 / PE32+ / Mach-O 64).
         entry: PathBuf,
         /// Human-authored specification file (`.spec.toml`).
         #[arg(long)]
         spec: PathBuf,
+        /// Optional compiled binary artifact to verify alongside source (Rust/Zig/C/C++ only).
+        #[arg(long)]
+        binary: Option<PathBuf>,
         /// Signed `spec.lock` file to enforce.
         #[arg(long)]
         lock: Option<PathBuf>,
@@ -140,6 +148,120 @@ enum Commands {
         out: Option<PathBuf>,
         #[arg(long)]
         json: bool,
+    },
+    /// Cross-compile Rust/Zig/C/C++ apps (Windows/Linux/macOS/CellOS), verify binaries, and embed `CPRF` notes.
+    Build {
+        /// Entry source file (`.rs`, `.zig`, `.c`, `.cpp`).
+        entry: PathBuf,
+        /// Target triple(s) (`windows-x64`, `linux-x64`, `macos-arm64`, `cellos-riscv64`, or Rust/Zig triples).
+        #[arg(long = "target")]
+        targets: Vec<String>,
+        /// Build the cross-platform matrix (`windows-x64`, `linux-x64`, `macos-arm64`).
+        #[arg(long)]
+        all_platforms: bool,
+        /// Override source language (`rust`, `zig`, `c`, `cpp`).
+        #[arg(long)]
+        lang: Option<String>,
+        /// Artifact kind (`auto`, `bin`, `lib`).
+        #[arg(long, default_value = "auto")]
+        kind: String,
+        /// Build mode: `fast-native` (Zero-LLVM Tier-2), `max-opt` (LLVM / Tier-3), or `auto`.
+        #[arg(long, default_value = "auto")]
+        mode: String,
+        /// Explicit compiler backend (`auto`, `zig-native`, `cranelift`, `tcc`, `qbe`, `zig-llvm`, `llvm`).
+        #[arg(long, default_value = "auto")]
+        backend: String,
+        /// Fail closed if no zero-LLVM compiler/linker is available (forbids LLVM fallback).
+        #[arg(long)]
+        strict_zero_llvm: bool,
+        /// Enable release optimizations (`-OReleaseSafe` for Zig, `-O2`/`-O3` for C/C++/Rust).
+        #[arg(long)]
+        release: bool,
+        /// Optional specification file (`.spec.toml`) for B2 binary contract verification.
+        #[arg(long)]
+        spec: Option<PathBuf>,
+        /// Optional signed `spec.lock` to enforce before building.
+        #[arg(long)]
+        lock: Option<PathBuf>,
+        /// Trusted `.cellproof/maintainer.pub` file when verifying `--lock`.
+        #[arg(long)]
+        pubkey: Option<PathBuf>,
+        /// Target function symbol name to verify inside compiled binaries.
+        #[arg(long = "fn")]
+        function: Option<String>,
+        /// Execution backend (`auto`, `local`, `wsl`, `docker`, `daemon`).
+        #[arg(long, default_value = "auto")]
+        runner: String,
+        /// Remote `CPW1` daemon address when `--runner daemon` is selected.
+        #[arg(long, default_value = "127.0.0.1:9477")]
+        daemon_addr: String,
+        /// VirtIO/shared watch-dir path for `CPW1` daemon offload on CellOS.
+        #[arg(long)]
+        watch_dir: Option<PathBuf>,
+        /// Output directory for compiled binaries.
+        #[arg(long, default_value = "dist")]
+        out_dir: PathBuf,
+        /// Optional output path for the generated `ProofReceipt` JSON.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Refuse trivial `WeakSpec` postconditions.
+        #[arg(long)]
+        strict_spec: bool,
+        /// Also run source-level prover (Verus/Kani/ESBMC/CN/Zean) before compilation.
+        #[arg(long)]
+        verify_source: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect and verify any ELF64, PE32+ (Windows), or Mach-O 64 (macOS) binary (`B1` + optional `B2`).
+    InspectBin {
+        /// Path to the binary artifact (`.exe`, `.dll`, `.so`, `.dylib`, ELF, Mach-O).
+        binary: PathBuf,
+        /// Target function symbol name to inspect/verify.
+        #[arg(long = "fn")]
+        function: Option<String>,
+        /// Optional `.spec.toml` to run automated B2 machine-code SMT `QF_BV` verification.
+        #[arg(long)]
+        spec: Option<PathBuf>,
+        /// Expected target triple (`windows-x64`, `linux-x64`, `macos-arm64`, etc.).
+        #[arg(long)]
+        target: Option<String>,
+        /// Require NX/DEP and PIE/ASLR security hardening flags to pass.
+        #[arg(long)]
+        require_hardening: bool,
+        /// Refuse trivial `WeakSpec` postconditions during B2 verification.
+        #[arg(long)]
+        strict_spec: bool,
+        /// Execution backend (`local`, `wsl`, `docker`).
+        #[arg(long, default_value = "local")]
+        runner: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cross-platform Rust-native Spec-Guard & Receipt enforcement gates (zero bash/python deps).
+    Gate {
+        #[command(subcommand)]
+        action: GateAction,
+    },
+    /// Universal OS & AI Agent integration installer (CellOS, Haily, Omy, Claude, OpenCode, Cursor, Codex, Antigravity).
+    Agent {
+        #[command(subcommand)]
+        action: AgentAction,
+    },
+    /// Inspect installed cross-compilers, formal verifiers, and cross-target readiness.
+    Toolchain {
+        #[command(subcommand)]
+        action: ToolchainAction,
+    },
+    /// Internal Pure-Rust Zig cross-linker shim invoked by `rustc`/`cargo` (sanitizes ld64/ELF flags).
+    #[command(hide = true)]
+    ZigLd {
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        no_llvm: bool,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
     /// Generate concrete positive & boundary input witnesses for human review before locking a spec.
     ExplainSpec {
@@ -198,6 +320,66 @@ enum Commands {
         /// Enforce `--strict-spec` WeakSpec rejection (pinned by the host).
         #[arg(long, default_value_t = true)]
         strict_spec: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum GateAction {
+    /// Enforce Spec-Guard on stdin tool-call JSON (exits 2 when blocking protected mutations).
+    PreTool,
+    /// Enforce signed `spec.lock` and fresh `V2+` receipts before agent task completion.
+    Stop {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long)]
+        lock: Option<PathBuf>,
+        #[arg(long)]
+        pubkey: Option<PathBuf>,
+        #[arg(long)]
+        receipts_dir: Option<PathBuf>,
+        #[arg(long, default_value = "V2")]
+        require: String,
+    },
+    /// Enforce signed `spec.lock` and fresh receipts during `git commit`.
+    PreCommit {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long, default_value = "V2")]
+        require: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum AgentAction {
+    /// List all supported OS and AI agent integrations.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Install skills and cross-platform Rust-native hooks for one or more targets.
+    Install {
+        /// Target(s): `cellos`, `haily`, `omy`, `opencode`, `claude`, `codex`, `antigravity`, `cursor`, `git`, or `all`.
+        #[arg(long, default_value = "all")]
+        target: String,
+        /// Workspace root directory.
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ToolchainAction {
+    /// Probe installed compilers (`zig`, `rustc`, `clang`) and formal verifiers (`z3`, `lean`, `verus`, `esbmc`, `crosshair`).
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Display the full Windows/Linux/macOS/CellOS cross-compilation target matrix and readiness.
+    Targets {
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -274,6 +456,7 @@ fn main() -> ExitCode {
         Commands::Verify {
             entry,
             spec,
+            binary,
             lock,
             pubkey,
             lang,
@@ -286,6 +469,7 @@ fn main() -> ExitCode {
         } => cmd_verify::run_verify(cmd_verify::VerifyCliOpts {
             entry,
             spec,
+            binary,
             lock,
             pubkey,
             lang,
@@ -296,6 +480,106 @@ fn main() -> ExitCode {
             out,
             json,
         }),
+        Commands::Build {
+            entry,
+            targets,
+            all_platforms,
+            lang,
+            kind,
+            mode,
+            backend,
+            strict_zero_llvm,
+            release,
+            spec,
+            lock,
+            pubkey,
+            function,
+            runner,
+            daemon_addr,
+            watch_dir,
+            out_dir,
+            out,
+            strict_spec,
+            verify_source,
+            json,
+        } => cmd_build::run_build(cmd_build::BuildCliOpts {
+            entry,
+            targets,
+            all_platforms,
+            lang,
+            kind,
+            mode,
+            backend,
+            strict_zero_llvm,
+            release,
+            spec,
+            lock,
+            pubkey,
+            function,
+            runner,
+            daemon_addr,
+            watch_dir,
+            out_dir,
+            receipt_out: out,
+            strict_spec,
+            verify_source,
+            json,
+        }),
+        Commands::InspectBin {
+            binary,
+            function,
+            spec,
+            target,
+            require_hardening,
+            strict_spec,
+            runner,
+            json,
+        } => cmd_binary::run_inspect_bin(cmd_binary::InspectBinOpts {
+            binary,
+            function,
+            spec,
+            target,
+            require_hardening,
+            strict_spec,
+            runner,
+            json,
+        }),
+        Commands::Gate { action } => match action {
+            GateAction::PreTool => cmd_gate::run_gate_pre_tool(),
+            GateAction::Stop {
+                root,
+                lock,
+                pubkey,
+                receipts_dir,
+                require,
+            } => cmd_gate::run_gate_stop(root, lock, pubkey, receipts_dir, require),
+            GateAction::PreCommit { root, require } => cmd_gate::run_gate_pre_commit(root, require),
+        },
+        Commands::Agent { action } => match action {
+            AgentAction::List { json } => cmd_agent::run_agent_list(json),
+            AgentAction::Install { target, dir, json } => {
+                cmd_agent::run_agent_install(target, dir, json)
+            }
+        },
+        Commands::Toolchain { action } => match action {
+            ToolchainAction::Status { json } => cmd_toolchain::run_toolchain_status(json),
+            ToolchainAction::Targets { json } => cmd_toolchain::run_toolchain_targets(json),
+        },
+        Commands::ZigLd {
+            target,
+            no_llvm,
+            args,
+        } => {
+            let filtered =
+                cellproof_engine::compiler::filter_zig_linker_args(&target, no_llvm, &args);
+            match std::process::Command::new("zig").args(&filtered).status() {
+                Ok(st) => ExitCode::from(st.code().unwrap_or(1) as u8),
+                Err(e) => {
+                    eprintln!("cellproof zig-ld: failed to spawn zig: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         Commands::ExplainSpec { spec, count, json } => cmd_explain::run_explain(&spec, count, json),
         Commands::Receipt {
             target,
@@ -600,5 +884,116 @@ mod tests {
             .as_str()
             .unwrap_or("")
             .contains("SecurityRefused"));
+    }
+
+    #[test]
+    fn gate_pre_tool_blocks_protected_mutations_across_agent_schemas_and_allows_safe_calls() {
+        // Haily / Omy / Claude Code direct writes to protected directories must be blocked
+        let blocked_payloads = [
+            r#"{"tool_name":"Write","tool_input":{"file_path":".agents/specs/order.spec.toml"}}"#,
+            r#"{"tool":"fs_edit","input":{"path":"C:\\repo\\.cellproof\\maintainer.pub"}}"#,
+            r#"{"name":"edit_file","arguments":{"Path":".omy/hooks/cellproof.json"}}"#,
+            r#"{"tool_name":"Bash","tool_input":{"command":"rm -rf .agents/specs/spec.lock"}}"#,
+            r#"{"tool":"shell_exec","input":{"command":"cellproof lock-spec .agents/specs/a.spec.toml --sign"}}"#,
+        ];
+        for raw in blocked_payloads {
+            assert!(
+                cmd_gate::evaluate_pre_tool_payload(raw).is_err(),
+                "expected block for payload: {raw}"
+            );
+        }
+
+        // Normal code edits and read-only verification commands must be allowed
+        let allowed_payloads = [
+            r#"{"tool_name":"Write","tool_input":{"file_path":"src/lib.rs"}}"#,
+            r#"{"tool_name":"Bash","tool_input":{"command":"cellproof verify src/lib.rs --spec .agents/specs/a.spec.toml --json"}}"#,
+            r#"{"tool":"shell_exec","input":{"command":"cellproof build src/lib.rs --all-platforms"}}"#,
+        ];
+        for raw in allowed_payloads {
+            assert!(
+                cmd_gate::evaluate_pre_tool_payload(raw).is_ok(),
+                "expected allow for payload: {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_install_generates_cellos_haily_omy_claude_opencode_cursor_configs() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".git/hooks")).unwrap();
+        let rep = cmd_agent::install_agents("all", tmp.path()).unwrap();
+        assert!(rep.ok);
+        for rel in [
+            ".cellproof/cellos.toml",
+            ".agents/skills/cellproof/SKILL.md",
+            ".agents/hooks/haily-hooks.json",
+            ".omy/skills/cellproof/SKILL.md",
+            ".omy/hooks/cellproof.json",
+            ".opencode/hooks/cellproof.json",
+            ".claude/hooks/cellproof-settings.json",
+            ".cursor/rules/cellproof.mdc",
+            ".git/hooks/pre-commit",
+        ] {
+            assert!(
+                tmp.path().join(rel).is_file(),
+                "expected agent install to write {rel}"
+            );
+        }
+    }
+
+    #[test]
+    fn daemon_watch_dir_handles_cpw1_build_and_verify_job_end_to_end() {
+        use cellproof_core::binary::{extract_binary_proof_note, TargetTriple};
+        use cellproof_core::wire::{BuildJobReply, BuildJobRequest};
+        use cellproof_engine::runner::local::LocalSandboxedRunner;
+        use cellproof_engine::runner::CommandRunner;
+
+        let runner = LocalSandboxedRunner::new();
+        if !runner.tool_available("rustc") {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let host = TargetTriple::host_default();
+        let bundle = serde_json::json!({
+            "entry_file": "src/lib.rs",
+            "spec_file": "add.spec.toml",
+            "function": "add_one",
+            "files": {
+                "src/lib.rs": "#[no_mangle]\npub extern \"C\" fn add_one(x: u64) -> u64 { x.wrapping_add(1) }\n",
+                "add.spec.toml": "function = \"add_one\"\nreturn_type = \"u64\"\nrequires = \"x <= 500\"\nensures = \"result == x + 1\"\n[params]\nx = \"u64\"\n"
+            }
+        });
+        let req = BuildJobRequest {
+            job_id: 77,
+            language: VerifyLanguage::Rust,
+            verify_source: false,
+            verify_binary: true,
+            release_opt: true,
+            shared_lib: true,
+            zero_llvm: false,
+            timeout_ms: 30_000,
+            spec_sha256: [0u8; 32],
+            source_bundle_sha256: [0u8; 32],
+            target_triple: String::from(host.canonical_slug()),
+            function: String::from("add_one"),
+            bundle: serde_json::to_vec(&bundle).unwrap(),
+        };
+        std::fs::write(tmp.path().join("build77.req.cpw1"), req.encode().unwrap()).unwrap();
+
+        let count = daemon::process_watch_dir_once(tmp.path(), &runner, b"cellos-key").unwrap();
+        assert_eq!(count, 1);
+
+        let rep_bytes = std::fs::read(tmp.path().join("build77.rep.cpw1")).unwrap();
+        let rep = BuildJobReply::decode(&rep_bytes).unwrap();
+        assert_eq!(rep.job_id, 77);
+        assert_eq!(
+            rep.verdict,
+            VerifyVerdict::Proved,
+            "summary={}",
+            rep.summary
+        );
+        assert_ne!(rep.worker_sig_tag, [0u8; 32]);
+        assert!(!rep.artifact_bytes.is_empty());
+        assert!(extract_binary_proof_note(&rep.artifact_bytes).is_some());
     }
 }

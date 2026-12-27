@@ -10,7 +10,9 @@
 #![forbid(unsafe_code)]
 
 pub mod adapters;
+pub mod binary_verify;
 pub mod bundle_guard;
+pub mod compiler;
 pub mod freshness;
 pub mod lean_replay;
 pub mod manual_fallback;

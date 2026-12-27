@@ -4,9 +4,11 @@
 [![docs.rs](https://docs.rs/cellproof/badge.svg)](https://docs.rs/cellproof)
 
 Standalone pure Safe-Rust (`#![forbid(unsafe_code)]`, 0 C/C++ FFI) formal
-verification CLI, anti-cheat **Spec-Guard** (`spec.lock` signed with Argon2id +
-Ed25519 or OpenSSH/FIDO2), `CPW1` worker daemon, and optional host-pinned MCP
-server (`--features mcp`) built for AI coding agents and critical software.
+verification CLI, multi-format binary auditor (`ELF64` / `PE32+` / `Mach-O 64`),
+hybrid cross-platform compiler (`build --all-platforms`), Rust-native Spec-Guard
+gates (`gate`), universal agent installer (`agent install` for CellOS, Haily,
+Omy, Claude Code, OpenCode, Cursor, Codex, Antigravity), `CPW1` worker daemon,
+and optional host-pinned MCP server (`--features mcp`).
 
 ## Install
 
@@ -16,7 +18,6 @@ cargo install cellproof
 cargo install cellproof --features mcp
 ```
 
-See the [workspace README](https://github.com/dxsl-org/cellproof) for full CLI
-commands, AI agent hooks (Claude Code, Cursor, Codex, Antigravity), and verifier
-setup. Extracted from **[Cellos](https://github.com/dxsl-org/cellos)** and part
-of the DXSL ecosystem alongside **[Lipos](https://github.com/dxsl-org/lipos)**.
+See the [workspace README](https://github.com/dxsl-org/cellproof) and
+[v0.2 architecture](https://github.com/dxsl-org/cellproof/blob/main/docs/architecture-v0.2.md)
+for full usage.

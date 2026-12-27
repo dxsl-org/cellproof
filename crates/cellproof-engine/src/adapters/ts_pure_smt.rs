@@ -393,6 +393,7 @@ mod tests {
                 requires_expr: String::from("x >= 0 && cap >= 0"),
                 ensures_expr: String::from("result <= cap && result >= 0"),
             },
+            param_order: Vec::new(),
             return_type: String::from("bigint"),
             strict_spec: false,
             unwind: 16,
@@ -402,6 +403,7 @@ mod tests {
             v4_spec_sha256: None,
             v4_proof_path: None,
             x86_lean_pkg_dir: None,
+            binary_artifact: None,
             limits: RunnerLimits::default(),
         };
         let mock = MockRunner::new(

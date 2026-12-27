@@ -24,6 +24,21 @@ pub struct ScanReportDto {
 }
 
 pub fn infer_language(path: &Path) -> Option<&'static str> {
+    if path.is_dir() {
+        if path.join("Cargo.toml").is_file() {
+            return Some("rust");
+        }
+        if path.join("build.zig").is_file() {
+            return Some("zig");
+        }
+        return None;
+    }
+    if path.file_name().is_some_and(|n| n == "Cargo.toml") {
+        return Some("rust");
+    }
+    if path.file_name().is_some_and(|n| n == "build.zig") {
+        return Some("zig");
+    }
     match path
         .extension()
         .and_then(|e| e.to_str())

@@ -26,6 +26,9 @@ const ENV_ALLOWLIST: &[&str] = &[
     "SYSTEMROOT",
     "WINDIR",
     "COMSPEC",
+    "CELLPROOF_TOOLCHAIN_DIR",
+    "ZIG_GLOBAL_CACHE_DIR",
+    "ZIG_LOCAL_CACHE_DIR",
 ];
 
 #[derive(Clone, Debug, Default)]
@@ -36,9 +39,27 @@ pub struct LocalSandboxedRunner {
 impl LocalSandboxedRunner {
     pub fn new() -> Self {
         let mut extra = Vec::new();
+        if let Some(tc_dir) = std::env::var_os("CELLPROOF_TOOLCHAIN_DIR") {
+            let p = PathBuf::from(tc_dir);
+            let bin = p.join("bin");
+            if bin.is_dir() {
+                extra.push(bin);
+            }
+            if p.is_dir() {
+                extra.push(p);
+            }
+        }
+        for sys_dir in ["/opt/cellproof/toolchains/bin", "/system/toolchains/bin"] {
+            let p = PathBuf::from(sys_dir);
+            if p.is_dir() {
+                extra.push(p);
+            }
+        }
         if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
             let home_p = PathBuf::from(home);
             for rel in [
+                ".cellproof/toolchains/bin",
+                ".cellproof/toolchains/zig",
                 ".local/cellproof-venv/bin",
                 ".local/bin",
                 ".elan/bin",

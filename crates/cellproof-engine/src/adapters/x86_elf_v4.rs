@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use cellproof_core::anticheat::{
     audit_lean_axioms, scan_source, ScanOptions, DEFAULT_ALLOWED_LEAN_AXIOMS,
 };
+use cellproof_core::binary::{extract_binary_function, BinaryArch};
 use cellproof_core::receipt::{sha256_hex, ObligationRecord};
 
 use crate::adapters::{AdapterStatus, AdapterVerifyResult, VerifierAdapter, VerifyRequestContext};
@@ -707,6 +708,131 @@ fn decode_lea_mem(
     Some((len, base, idx_opt, scale, disp))
 }
 
+const ARM64_REG_NAMES: [&str; 32] = [
+    ".x0", ".x1", ".x2", ".x3", ".x4", ".x5", ".x6", ".x7", ".x8", ".x9", ".x10", ".x11", ".x12",
+    ".x13", ".x14", ".x15", ".x16", ".x17", ".x18", ".x19", ".x20", ".x21", ".x22", ".x23", ".x24",
+    ".x25", ".x26", ".x27", ".x28", ".x29", ".x30", ".xzr",
+];
+
+fn arm64_cond_lean(cc: u8) -> Option<&'static str> {
+    match cc & 0xf {
+        0x0 => Some(".eq"),
+        0x1 => Some(".ne"),
+        0x2 => Some(".cs"),
+        0x3 => Some(".cc"),
+        0x8 => Some(".hi"),
+        0x9 => Some(".ls"),
+        0xa => Some(".ge"),
+        0xb => Some(".lt"),
+        0xc => Some(".gt"),
+        0xd => Some(".le"),
+        _ => None,
+    }
+}
+
+/// Pure Safe-Rust AArch64 (ARM64) machine-code lifter to `CellProofArm64.Instr` Lean 4 expressions.
+/// Fails closed via `.unsupported <offset>` on any unmodeled instruction.
+pub fn lift_aarch64_bytes_to_lean(code: &[u8]) -> Vec<String> {
+    if code.len() % 4 != 0 || code.is_empty() {
+        return vec![String::from(".unsupported 0")];
+    }
+    let count = code.len() / 4;
+    let mut out = Vec::with_capacity(count);
+    for idx in 0..count {
+        let off = idx * 4;
+        let insn = read_u32(code, off).unwrap_or(0);
+        let w_str = if (insn >> 31) != 0 { ".w64" } else { ".w32" };
+        let rd = (insn & 0x1f) as usize;
+        let rn = ((insn >> 5) & 0x1f) as usize;
+        let rm = ((insn >> 16) & 0x1f) as usize;
+
+        if insn == 0xd503_201f {
+            out.push(String::from(".nop"));
+        } else if insn == 0xd65f_03c0 {
+            out.push(String::from(".ret"));
+        } else if (insn & 0x1f00_0000) == 0x1100_0000 {
+            let is_sub = (insn & 0x4000_0000) != 0;
+            let set_flags = (insn & 0x2000_0000) != 0;
+            let sh = (insn >> 22) & 3;
+            let imm12 = u64::from((insn >> 10) & 0xfff) << (if sh == 1 { 12 } else { 0 });
+            if set_flags && is_sub && rd == 31 {
+                out.push(format!(
+                    ".cmpImm {w_str} {} {imm12}#64",
+                    ARM64_REG_NAMES[rn]
+                ));
+            } else {
+                let op = if is_sub { ".subImm" } else { ".addImm" };
+                out.push(format!(
+                    "{op} {w_str} {} {} {imm12}#64",
+                    ARM64_REG_NAMES[rd], ARM64_REG_NAMES[rn]
+                ));
+            }
+        } else if (insn & 0x1f20_0000) == 0x0b00_0000 && ((insn >> 10) & 0x3f) == 0 {
+            let is_sub = (insn & 0x4000_0000) != 0;
+            let set_flags = (insn & 0x2000_0000) != 0;
+            if set_flags && is_sub && rd == 31 {
+                out.push(format!(
+                    ".cmpReg {w_str} {} {}",
+                    ARM64_REG_NAMES[rn], ARM64_REG_NAMES[rm]
+                ));
+            } else {
+                let op = if is_sub { ".subReg" } else { ".addReg" };
+                out.push(format!(
+                    "{op} {w_str} {} {} {}",
+                    ARM64_REG_NAMES[rd], ARM64_REG_NAMES[rn], ARM64_REG_NAMES[rm]
+                ));
+            }
+        } else if (insn & 0x1f80_0000) == 0x1280_0000 && ((insn >> 29) & 3) == 2 {
+            let hw = (insn >> 21) & 3;
+            let imm = u64::from((insn >> 5) & 0xffff) << (hw * 16);
+            out.push(format!(".movz {w_str} {} {imm}#64", ARM64_REG_NAMES[rd]));
+        } else if (insn & 0x1f00_0000) == 0x0a00_0000
+            && ((insn >> 10) & 0x3f) == 0
+            && ((insn >> 21) & 1) == 0
+        {
+            match (insn >> 29) & 3 {
+                0 => out.push(format!(
+                    ".andReg {w_str} {} {} {}",
+                    ARM64_REG_NAMES[rd], ARM64_REG_NAMES[rn], ARM64_REG_NAMES[rm]
+                )),
+                1 if rn == 31 => out.push(format!(
+                    ".mov {w_str} {} {}",
+                    ARM64_REG_NAMES[rd], ARM64_REG_NAMES[rm]
+                )),
+                1 => out.push(format!(
+                    ".orrReg {w_str} {} {} {}",
+                    ARM64_REG_NAMES[rd], ARM64_REG_NAMES[rn], ARM64_REG_NAMES[rm]
+                )),
+                2 => out.push(format!(
+                    ".eorReg {w_str} {} {} {}",
+                    ARM64_REG_NAMES[rd], ARM64_REG_NAMES[rn], ARM64_REG_NAMES[rm]
+                )),
+                _ => {
+                    out.push(format!(".unsupported {off}"));
+                    break;
+                }
+            }
+        } else if (insn & 0x3fe0_0000) == 0x1a80_0000
+            && ((insn >> 30) & 1) == 0
+            && ((insn >> 10) & 1) == 0
+        {
+            if let Some(cc) = arm64_cond_lean(((insn >> 12) & 0xf) as u8) {
+                out.push(format!(
+                    ".csel {cc} {w_str} {} {} {}",
+                    ARM64_REG_NAMES[rd], ARM64_REG_NAMES[rn], ARM64_REG_NAMES[rm]
+                ));
+            } else {
+                out.push(format!(".unsupported {off}"));
+                break;
+            }
+        } else {
+            out.push(format!(".unsupported {off}"));
+            break;
+        }
+    }
+    out
+}
+
 impl VerifierAdapter for X86ElfLeanV4Adapter {
     fn name(&self) -> &'static str {
         "x86-elf-lean4-v4"
@@ -819,11 +945,46 @@ impl VerifierAdapter for X86ElfLeanV4Adapter {
             }
         };
 
-        let sym = match extract_elf64_x86_symbol(&elf_bytes, &ctx.function_name) {
-            Ok(s) => s,
-            Err(e) => return AdapterVerifyResult::blocked(AdapterStatus::Failed, "x86-elf-v4", e),
+        let (sym_raw_name, sym_arch, sym_bytes): (String, BinaryArch, &[u8]) =
+            match extract_elf64_x86_symbol(&elf_bytes, &ctx.function_name) {
+                Ok(s) => (s.raw_name, BinaryArch::X86_64, s.bytes),
+                Err(_) => match extract_binary_function(&elf_bytes, &ctx.function_name) {
+                    Ok(f) if matches!(f.arch, BinaryArch::X86_64 | BinaryArch::Aarch64) => {
+                        (f.raw_name, f.arch, f.bytes)
+                    }
+                    Ok(f) => {
+                        return AdapterVerifyResult::blocked(
+                            AdapterStatus::SubsetRefused,
+                            "x86-elf-v4",
+                            format!(
+                                "V4 Lean requires x86_64 or aarch64 binary (got {} {})",
+                                f.format.as_str(),
+                                f.arch.as_str()
+                            ),
+                        );
+                    }
+                    Err(e) => {
+                        return AdapterVerifyResult::blocked(
+                            AdapterStatus::Failed,
+                            "x86-elf-v4",
+                            e.to_string(),
+                        );
+                    }
+                },
+            };
+        let (lean_pkg, instr_ty, lifted) = match sym_arch {
+            BinaryArch::X86_64 => (
+                "CellProofX86",
+                "CellProofX86.Instr",
+                lift_x86_64_bytes_to_lean(sym_bytes),
+            ),
+            BinaryArch::Aarch64 => (
+                "CellProofArm64",
+                "CellProofArm64.Instr",
+                lift_aarch64_bytes_to_lean(sym_bytes),
+            ),
+            _ => unreachable!(),
         };
-        let lifted = lift_x86_64_bytes_to_lean(sym.bytes);
         if lifted.is_empty() {
             return AdapterVerifyResult::blocked(
                 AdapterStatus::Failed,
@@ -840,12 +1001,12 @@ impl VerifierAdapter for X86ElfLeanV4Adapter {
             );
         };
         let prog_def = format!(
-            "def extractedProg : List CellProofX86.Instr := [\n  {}\n]\n",
+            "def extractedProg : List {instr_ty} := [\n  {}\n]\n",
             lifted.join(",\n  ")
         );
         let driver = tmp.path().join("v4_driver.lean");
         let driver_src = format!(
-            "import CellProofX86\n{prog_def}\n{spec_text}\n{proof_text}\n#print axioms {theorem_name}\n"
+            "import {lean_pkg}\n{prog_def}\n{spec_text}\n{proof_text}\n#print axioms {theorem_name}\n"
         );
         if std::fs::write(&driver, driver_src).is_err() {
             return AdapterVerifyResult::blocked(
@@ -941,7 +1102,7 @@ impl VerifierAdapter for X86ElfLeanV4Adapter {
                     detail: format!(
                         "lifted {} x86-64 instructions from {}",
                         lifted.len(),
-                        sym.raw_name
+                        sym_raw_name
                     ),
                     elapsed_ms: lean_out.elapsed_ms + replay.elapsed_ms,
                     function: ctx.function_name.clone(),
@@ -1053,5 +1214,10 @@ mod tests {
         // Unmodeled opcode `syscall` (0F 05) must fail closed via `.unsupported`
         let bad = lift_x86_64_bytes_to_lean(&[0x0f, 0x05, 0xc3]);
         assert!(bad.iter().any(|s| s.starts_with(".unsupported")));
+
+        // AArch64 `add x0, x0, x1; ret` lifts cleanly to CellProofArm64.Instr
+        let arm_lifted =
+            lift_aarch64_bytes_to_lean(&[0x00, 0x00, 0x01, 0x8b, 0xc0, 0x03, 0x5f, 0xd6]);
+        assert_eq!(arm_lifted, vec![".addReg .w64 .x0 .x0 .x1", ".ret"]);
     }
 }

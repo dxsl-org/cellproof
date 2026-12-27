@@ -1,0 +1,52 @@
+# CellProof v0.2.0 Cross-Compilation & Formal Verification Toolchain Image
+# Build with: docker build -f docker/Dockerfile.toolchains -t cellproof-toolchains:latest .
+FROM debian:bookworm-slim
+
+ARG ZIG_VERSION=0.13.0
+ARG RUST_TOOLCHAIN=stable
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    RUSTUP_HOME=/opt/cellproof/rustup \
+    CARGO_HOME=/opt/cellproof/cargo \
+    CELLPROOF_TOOLCHAIN_DIR=/opt/cellproof/toolchains \
+    PATH="/opt/cellproof/toolchains/bin:/opt/cellproof/cargo/bin:${PATH}"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    xz-utils \
+    clang \
+    lld \
+    z3 \
+    python3 \
+    python3-venv \
+    git \
+    && rm -rf /var/lib/apt/lists/*
+
+# 1. Install Zig unified cross-compiler/linker (Windows PE, Linux ELF musl/gnu, macOS Mach-O, CellOS freestanding)
+RUN mkdir -p /opt/cellproof/toolchains/bin \
+    && ARCH="$(uname -m)" \
+    && curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-linux-${ARCH}-${ZIG_VERSION}.tar.xz" \
+       | tar -xJ -C /opt/cellproof/toolchains \
+    && ln -s "/opt/cellproof/toolchains/zig-linux-${ARCH}-${ZIG_VERSION}/zig" /opt/cellproof/toolchains/bin/zig
+
+# 2. Install Rust toolchain + cross-compilation std targets (Windows, Linux musl, macOS, CellOS bare-metal)
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+    | sh -s -- -y --default-toolchain "${RUST_TOOLCHAIN}" --profile minimal \
+    && rustup target add \
+       x86_64-pc-windows-gnu \
+       x86_64-unknown-linux-musl \
+       aarch64-unknown-linux-musl \
+       x86_64-apple-darwin \
+       aarch64-apple-darwin \
+       x86_64-unknown-none \
+       aarch64-unknown-none \
+       riscv64gc-unknown-none-elf
+
+# 3. Install Python Monty verifier (CrossHair + icontract) in isolated venv
+RUN python3 -m venv /opt/cellproof/venv \
+    && /opt/cellproof/venv/bin/pip install --no-cache-dir crosshair-tool icontract \
+    && ln -s /opt/cellproof/venv/bin/crosshair /opt/cellproof/toolchains/bin/crosshair
+
+WORKDIR /work
+CMD ["zig", "version"]

@@ -91,6 +91,7 @@ pub struct VerifyRequestContext {
     pub entry_file: PathBuf,
     pub function_name: String,
     pub contract: ContractSpec,
+    pub param_order: Vec<String>,
     pub return_type: String,
     pub strict_spec: bool,
     pub unwind: u32,
@@ -100,6 +101,7 @@ pub struct VerifyRequestContext {
     pub v4_spec_sha256: Option<String>,
     pub v4_proof_path: Option<PathBuf>,
     pub x86_lean_pkg_dir: Option<PathBuf>,
+    pub binary_artifact: Option<PathBuf>,
     pub limits: RunnerLimits,
 }
 
@@ -144,7 +146,16 @@ impl AdapterRegistry {
             }
             "cpp" | "c++" => c_cpp_esbmc::EsbmcAdapter.verify(runner, ctx),
             "zig" => zig_zean::ZeanLeanAdapter.verify(runner, ctx),
-            "x86-elf-v4" | "v4" | "elf64" => x86_elf_v4::X86ElfLeanV4Adapter.verify(runner, ctx),
+            "binary" | "bin" | "pe64" | "macho64" | "elf64-b2" => {
+                crate::binary_verify::BinarySmtAdapter.verify(runner, ctx)
+            }
+            "x86-elf-v4" | "v4" | "elf64" => {
+                if ctx.v4_spec_path.is_some() {
+                    x86_elf_v4::X86ElfLeanV4Adapter.verify(runner, ctx)
+                } else {
+                    crate::binary_verify::BinarySmtAdapter.verify(runner, ctx)
+                }
+            }
             "typescript" | "ts" => ts_pure_smt::TsPureSmtAdapter.verify(runner, ctx),
             other => AdapterVerifyResult::blocked(
                 AdapterStatus::Failed,

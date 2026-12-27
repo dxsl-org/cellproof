@@ -17,9 +17,12 @@ pub const VERSION: u8 = 1;
 pub const REQUEST_HEADER_LEN: usize = 96;
 pub const CANCEL_FRAME_LEN: usize = 16;
 pub const REPLY_HEADER_LEN: usize = 128;
+pub const BUILD_REQUEST_HEADER_LEN: usize = 96;
+pub const BUILD_REPLY_HEADER_LEN: usize = 160;
 pub const PROOF_NOTE_LEN: usize = 64;
 
 pub const MAX_SOURCE_BUNDLE_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_ARTIFACT_WIRE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_TIMEOUT_MS: u32 = 300_000;
 pub const MAX_OBLIGATIONS: usize = 256;
 pub const MAX_IDENT_BYTES: usize = 128;
@@ -28,12 +31,25 @@ pub const MAX_DETAIL_BYTES: usize = 512;
 pub const REQ_FLAG_ALLOW_PARTIAL_MANUAL: u16 = 1 << 0;
 const REQ_FLAGS_KNOWN: u16 = REQ_FLAG_ALLOW_PARTIAL_MANUAL;
 
+pub const BUILD_FLAG_VERIFY_SOURCE: u16 = 1 << 0;
+pub const BUILD_FLAG_VERIFY_BINARY: u16 = 1 << 1;
+pub const BUILD_FLAG_RELEASE_OPT: u16 = 1 << 2;
+pub const BUILD_FLAG_SHARED_LIB: u16 = 1 << 3;
+pub const BUILD_FLAG_ZERO_LLVM: u16 = 1 << 4;
+const BUILD_FLAGS_KNOWN: u16 = BUILD_FLAG_VERIFY_SOURCE
+    | BUILD_FLAG_VERIFY_BINARY
+    | BUILD_FLAG_RELEASE_OPT
+    | BUILD_FLAG_SHARED_LIB
+    | BUILD_FLAG_ZERO_LLVM;
+
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameKind {
     SubmitJob = 1,
     CancelJob = 2,
     JobReply = 3,
+    SubmitBuildJob = 4,
+    BuildReply = 5,
 }
 
 impl FrameKind {
@@ -42,6 +58,8 @@ impl FrameKind {
             1 => Some(Self::SubmitJob),
             2 => Some(Self::CancelJob),
             3 => Some(Self::JobReply),
+            4 => Some(Self::SubmitBuildJob),
+            5 => Some(Self::BuildReply),
             _ => None,
         }
     }
@@ -683,6 +701,295 @@ impl VerifyJobReply {
     }
 }
 
+/// Cross-platform compile + verify request (`FrameKind::SubmitBuildJob = 4`) allowing minimal
+/// CellOS nodes to compile and verify Rust/Zig/C/C++ apps targeting Windows, Linux, or macOS.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildJobRequest {
+    pub job_id: u64,
+    pub language: VerifyLanguage,
+    pub verify_source: bool,
+    pub verify_binary: bool,
+    pub release_opt: bool,
+    pub shared_lib: bool,
+    pub zero_llvm: bool,
+    pub timeout_ms: u32,
+    pub spec_sha256: [u8; 32],
+    pub source_bundle_sha256: [u8; 32],
+    pub target_triple: String,
+    pub function: String,
+    pub bundle: Vec<u8>,
+}
+
+impl BuildJobRequest {
+    pub fn validate(&self) -> Result<(), WireError> {
+        if matches!(
+            self.language,
+            VerifyLanguage::Python | VerifyLanguage::Lean4Manual
+        ) {
+            return Err(WireError::InvalidInvariant);
+        }
+        if self.timeout_ms == 0 || self.timeout_ms > MAX_TIMEOUT_MS {
+            return Err(WireError::InvalidInvariant);
+        }
+        if self.target_triple.is_empty() || self.target_triple.len() > MAX_IDENT_BYTES {
+            return Err(WireError::OversizedField);
+        }
+        if self.function.len() > MAX_IDENT_BYTES {
+            return Err(WireError::OversizedField);
+        }
+        if self.bundle.is_empty() || self.bundle.len() > MAX_SOURCE_BUNDLE_BYTES {
+            return Err(WireError::OversizedField);
+        }
+        Ok(())
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, WireError> {
+        self.validate()?;
+        let triple_b = self.target_triple.as_bytes();
+        let fn_b = self.function.as_bytes();
+        let total = BUILD_REQUEST_HEADER_LEN + triple_b.len() + fn_b.len() + self.bundle.len();
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&MAGIC);
+        out.push(VERSION);
+        out.push(FrameKind::SubmitBuildJob as u8);
+        out.push(self.language as u8);
+        out.push(0u8); // reserved_u8
+        let mut flags: u16 = 0;
+        if self.verify_source {
+            flags |= BUILD_FLAG_VERIFY_SOURCE;
+        }
+        if self.verify_binary {
+            flags |= BUILD_FLAG_VERIFY_BINARY;
+        }
+        if self.release_opt {
+            flags |= BUILD_FLAG_RELEASE_OPT;
+        }
+        if self.shared_lib {
+            flags |= BUILD_FLAG_SHARED_LIB;
+        }
+        if self.zero_llvm {
+            flags |= BUILD_FLAG_ZERO_LLVM;
+        }
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&(triple_b.len() as u16).to_le_bytes());
+        out.extend_from_slice(&self.timeout_ms.to_le_bytes());
+        out.extend_from_slice(&self.job_id.to_le_bytes());
+        out.extend_from_slice(&self.spec_sha256);
+        out.extend_from_slice(&self.source_bundle_sha256);
+        out.extend_from_slice(&(fn_b.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(self.bundle.len() as u32).to_le_bytes());
+        out.extend_from_slice(&[0u8, 0u8]);
+        debug_assert_eq!(out.len(), BUILD_REQUEST_HEADER_LEN);
+        out.extend_from_slice(triple_b);
+        out.extend_from_slice(fn_b);
+        out.extend_from_slice(&self.bundle);
+        Ok(out)
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, WireError> {
+        if buf.len() < BUILD_REQUEST_HEADER_LEN {
+            return Err(WireError::Truncated);
+        }
+        if buf[0..4] != MAGIC {
+            return Err(WireError::BadMagic);
+        }
+        if buf[4] != VERSION {
+            return Err(WireError::UnsupportedVersion);
+        }
+        if FrameKind::from_wire(buf[5]) != Some(FrameKind::SubmitBuildJob) {
+            return Err(WireError::UnknownTag);
+        }
+        let language = VerifyLanguage::from_wire(buf[6]).ok_or(WireError::UnknownTag)?;
+        if buf[7] != 0 || buf[94] != 0 || buf[95] != 0 {
+            return Err(WireError::ReservedNonZero);
+        }
+        let flags = u16::from_le_bytes([buf[8], buf[9]]);
+        if (flags & !BUILD_FLAGS_KNOWN) != 0 {
+            return Err(WireError::ReservedNonZero);
+        }
+        let triple_len = u16::from_le_bytes([buf[10], buf[11]]) as usize;
+        let timeout_ms = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
+        let job_id = u64::from_le_bytes(buf[16..24].try_into().unwrap());
+        let spec_sha256: [u8; 32] = buf[24..56].try_into().unwrap();
+        let source_bundle_sha256: [u8; 32] = buf[56..88].try_into().unwrap();
+        let fn_len = u16::from_le_bytes([buf[88], buf[89]]) as usize;
+        let bundle_len = u32::from_le_bytes([buf[90], buf[91], buf[92], buf[93]]) as usize;
+
+        if triple_len == 0
+            || triple_len > MAX_IDENT_BYTES
+            || fn_len > MAX_IDENT_BYTES
+            || bundle_len == 0
+            || bundle_len > MAX_SOURCE_BUNDLE_BYTES
+        {
+            return Err(WireError::OversizedField);
+        }
+        let expected_total = BUILD_REQUEST_HEADER_LEN
+            .checked_add(triple_len)
+            .and_then(|v| v.checked_add(fn_len))
+            .and_then(|v| v.checked_add(bundle_len))
+            .ok_or(WireError::OversizedField)?;
+        if buf.len() < expected_total {
+            return Err(WireError::Truncated);
+        }
+        if buf.len() > expected_total {
+            return Err(WireError::TrailingBytes);
+        }
+        let mut cursor = BUILD_REQUEST_HEADER_LEN;
+        let target_triple = core::str::from_utf8(&buf[cursor..cursor + triple_len])
+            .map_err(|_| WireError::InvalidUtf8)?;
+        cursor += triple_len;
+        let function = core::str::from_utf8(&buf[cursor..cursor + fn_len])
+            .map_err(|_| WireError::InvalidUtf8)?;
+        cursor += fn_len;
+        let bundle = buf[cursor..expected_total].to_vec();
+
+        let req = Self {
+            job_id,
+            language,
+            verify_source: (flags & BUILD_FLAG_VERIFY_SOURCE) != 0,
+            verify_binary: (flags & BUILD_FLAG_VERIFY_BINARY) != 0,
+            release_opt: (flags & BUILD_FLAG_RELEASE_OPT) != 0,
+            shared_lib: (flags & BUILD_FLAG_SHARED_LIB) != 0,
+            zero_llvm: (flags & BUILD_FLAG_ZERO_LLVM) != 0,
+            timeout_ms,
+            spec_sha256,
+            source_bundle_sha256,
+            target_triple: String::from(target_triple),
+            function: String::from(function),
+            bundle,
+        };
+        req.validate()?;
+        Ok(req)
+    }
+}
+
+/// Signed cross-platform build + verification reply (`FrameKind::BuildReply = 5`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildJobReply {
+    pub job_id: u64,
+    pub verdict: VerifyVerdict,
+    pub assurance: AssuranceLevelWire,
+    pub proved_count: u16,
+    pub total_count: u16,
+    pub elapsed_ms: u32,
+    pub artifact_name: String,
+    pub artifact_sha256: [u8; 32],
+    pub proof_note: [u8; PROOF_NOTE_LEN],
+    pub worker_sig_tag: [u8; 32],
+    pub summary: String,
+    pub artifact_bytes: Vec<u8>,
+}
+
+impl BuildJobReply {
+    pub fn validate(&self) -> Result<(), WireError> {
+        if self.artifact_name.len() > MAX_IDENT_BYTES
+            || self.summary.len() > MAX_DETAIL_BYTES
+            || self.artifact_bytes.len() > MAX_ARTIFACT_WIRE_BYTES
+        {
+            return Err(WireError::OversizedField);
+        }
+        Ok(())
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, WireError> {
+        self.validate()?;
+        let name_b = self.artifact_name.as_bytes();
+        let sum_b = self.summary.as_bytes();
+        let total = BUILD_REPLY_HEADER_LEN + name_b.len() + sum_b.len() + self.artifact_bytes.len();
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&MAGIC);
+        out.push(VERSION);
+        out.push(FrameKind::BuildReply as u8);
+        out.push(self.verdict as u8);
+        out.push(self.assurance as u8);
+        out.extend_from_slice(&self.proved_count.to_le_bytes());
+        out.extend_from_slice(&self.total_count.to_le_bytes());
+        out.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(sum_b.len() as u16).to_le_bytes());
+        out.extend_from_slice(&self.job_id.to_le_bytes());
+        out.extend_from_slice(&self.elapsed_ms.to_le_bytes());
+        out.extend_from_slice(&(self.artifact_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.artifact_sha256);
+        out.extend_from_slice(&self.proof_note);
+        out.extend_from_slice(&self.worker_sig_tag);
+        debug_assert_eq!(out.len(), BUILD_REPLY_HEADER_LEN);
+        out.extend_from_slice(name_b);
+        out.extend_from_slice(sum_b);
+        out.extend_from_slice(&self.artifact_bytes);
+        Ok(out)
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, WireError> {
+        if buf.len() < BUILD_REPLY_HEADER_LEN {
+            return Err(WireError::Truncated);
+        }
+        if buf[0..4] != MAGIC {
+            return Err(WireError::BadMagic);
+        }
+        if buf[4] != VERSION {
+            return Err(WireError::UnsupportedVersion);
+        }
+        if FrameKind::from_wire(buf[5]) != Some(FrameKind::BuildReply) {
+            return Err(WireError::UnknownTag);
+        }
+        let verdict = VerifyVerdict::from_wire(buf[6]).ok_or(WireError::UnknownTag)?;
+        let assurance = AssuranceLevelWire::from_wire(buf[7]).ok_or(WireError::UnknownTag)?;
+        let proved_count = u16::from_le_bytes([buf[8], buf[9]]);
+        let total_count = u16::from_le_bytes([buf[10], buf[11]]);
+        let name_len = u16::from_le_bytes([buf[12], buf[13]]) as usize;
+        let sum_len = u16::from_le_bytes([buf[14], buf[15]]) as usize;
+        let job_id = u64::from_le_bytes(buf[16..24].try_into().unwrap());
+        let elapsed_ms = u32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]]);
+        let art_len = u32::from_le_bytes([buf[28], buf[29], buf[30], buf[31]]) as usize;
+        let artifact_sha256: [u8; 32] = buf[32..64].try_into().unwrap();
+        let proof_note: [u8; PROOF_NOTE_LEN] = buf[64..128].try_into().unwrap();
+        let worker_sig_tag: [u8; 32] = buf[128..160].try_into().unwrap();
+
+        if name_len > MAX_IDENT_BYTES
+            || sum_len > MAX_DETAIL_BYTES
+            || art_len > MAX_ARTIFACT_WIRE_BYTES
+        {
+            return Err(WireError::OversizedField);
+        }
+        let expected_total = BUILD_REPLY_HEADER_LEN
+            .checked_add(name_len)
+            .and_then(|v| v.checked_add(sum_len))
+            .and_then(|v| v.checked_add(art_len))
+            .ok_or(WireError::OversizedField)?;
+        if buf.len() < expected_total {
+            return Err(WireError::Truncated);
+        }
+        if buf.len() > expected_total {
+            return Err(WireError::TrailingBytes);
+        }
+        let mut cursor = BUILD_REPLY_HEADER_LEN;
+        let artifact_name = core::str::from_utf8(&buf[cursor..cursor + name_len])
+            .map_err(|_| WireError::InvalidUtf8)?;
+        cursor += name_len;
+        let summary = core::str::from_utf8(&buf[cursor..cursor + sum_len])
+            .map_err(|_| WireError::InvalidUtf8)?;
+        cursor += sum_len;
+        let artifact_bytes = buf[cursor..expected_total].to_vec();
+
+        let rep = Self {
+            job_id,
+            verdict,
+            assurance,
+            proved_count,
+            total_count,
+            elapsed_ms,
+            artifact_name: String::from(artifact_name),
+            artifact_sha256,
+            proof_note,
+            worker_sig_tag,
+            summary: String::from(summary),
+            artifact_bytes,
+        };
+        rep.validate()?;
+        Ok(rep)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -776,5 +1083,48 @@ mod tests {
         };
         let p_bytes = partial_reply.encode().expect("encode partial reply");
         assert_eq!(VerifyJobReply::decode(&p_bytes).unwrap(), partial_reply);
+    }
+
+    #[test]
+    fn build_request_and_reply_roundtrip_and_reject_python() {
+        let req = BuildJobRequest {
+            job_id: 101,
+            language: VerifyLanguage::Rust,
+            verify_source: true,
+            verify_binary: true,
+            release_opt: true,
+            shared_lib: false,
+            zero_llvm: true,
+            timeout_ms: 30_000,
+            spec_sha256: [0x11; 32],
+            source_bundle_sha256: [0x22; 32],
+            target_triple: String::from("windows-x64"),
+            function: String::from("add_one"),
+            bundle: alloc::vec![b'{', b'}'],
+        };
+        let encoded = req.encode().expect("encode build request");
+        assert_eq!(BuildJobRequest::decode(&encoded).unwrap(), req);
+
+        // Python is interpreted / source-only and must be rejected for binary build jobs
+        let mut py_req = req.clone();
+        py_req.language = VerifyLanguage::Python;
+        assert_eq!(py_req.encode(), Err(WireError::InvalidInvariant));
+
+        let rep = BuildJobReply {
+            job_id: 101,
+            verdict: VerifyVerdict::Proved,
+            assurance: AssuranceLevelWire::V3,
+            proved_count: 2,
+            total_count: 2,
+            elapsed_ms: 412,
+            artifact_name: String::from("app.exe"),
+            artifact_sha256: [0x33; 32],
+            proof_note: [0x55; PROOF_NOTE_LEN],
+            worker_sig_tag: [0xaa; 32],
+            summary: String::from("compiled windows-x64 + verified B1/B2"),
+            artifact_bytes: alloc::vec![b'M', b'Z', 0x90, 0x00],
+        };
+        let rep_bytes = rep.encode().expect("encode build reply");
+        assert_eq!(BuildJobReply::decode(&rep_bytes).unwrap(), rep);
     }
 }
