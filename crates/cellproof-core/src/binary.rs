@@ -1585,6 +1585,8 @@ fn infer_missing_symbol_sizes(symbols: &mut [BinarySymbol], file_len: usize, arc
             let mut sz = next.saturating_sub(sym.file_offset);
             if arch == BinaryArch::Aarch64 {
                 sz &= !3usize;
+            } else if arch == BinaryArch::Riscv64 {
+                sz &= !1usize;
             }
             sym.size = sz;
         }
@@ -1741,6 +1743,68 @@ pub fn extract_binary_function<'a>(
         raw_name: sym.raw_name.clone(),
         normalized_name: sym.normalized_name.clone(),
         addr: sym.addr,
+        bytes,
+    })
+}
+
+/// Extract an executable function (or internal entry point) by its virtual address `target_addr`
+/// for intra-binary `CALL`/`BL`/`JAL` inlining across ELF64, PE32+, and Mach-O 64.
+pub fn extract_binary_function_by_addr<'a>(
+    data: &'a [u8],
+    target_addr: u64,
+) -> Result<ExtractedBinaryFunction<'a>, BinaryError> {
+    let (base, _) = strip_proof_trailer(data);
+    let slice = if base.len() >= 4 && base[0..4] == [0xca, 0xfe, 0xba, 0xbe] {
+        unwrap_macho_slice(base)
+            .ok_or_else(|| BinaryError::new("MalformedMachO", "no 64-bit slice in Fat Mach-O"))?
+    } else {
+        base
+    };
+
+    let inspection = inspect_binary(data)?;
+    let exact = inspection
+        .symbols
+        .iter()
+        .find(|s| s.is_executable && s.size > 0 && s.addr == target_addr);
+    let sym = exact
+        .or_else(|| {
+            inspection.symbols.iter().find(|s| {
+                s.is_executable
+                    && s.size > 0
+                    && s.addr <= target_addr
+                    && target_addr < s.addr.saturating_add(s.size as u64)
+            })
+        })
+        .ok_or_else(|| {
+            BinaryError::new(
+                "SymbolNotFound",
+                format!(
+                    "no executable symbol at address {target_addr:#x} in {} ({})",
+                    inspection.format.as_str(),
+                    inspection.arch.as_str()
+                ),
+            )
+        })?;
+
+    let delta = target_addr.saturating_sub(sym.addr) as usize;
+    let start = sym.file_offset.saturating_add(delta);
+    let end = sym.file_offset.saturating_add(sym.size);
+    let bytes = slice.get(start..end).ok_or_else(|| {
+        BinaryError::new(
+            "SymbolOutOfBounds",
+            format!(
+                "symbol '{}' bytes at {target_addr:#x} exceed binary bounds",
+                sym.raw_name
+            ),
+        )
+    })?;
+    Ok(ExtractedBinaryFunction {
+        format: inspection.format,
+        arch: inspection.arch,
+        abi: inspection.abi,
+        raw_name: sym.raw_name.clone(),
+        normalized_name: sym.normalized_name.clone(),
+        addr: target_addr,
         bytes,
     })
 }
@@ -2063,5 +2127,106 @@ mod tests {
         let patched = embed_binary_proof_note(&macho_slot, &note).unwrap();
         assert_eq!(patched.len(), macho_slot.len());
         assert_eq!(extract_binary_proof_note(&patched), Some(note));
+    }
+
+    #[test]
+    fn extract_binary_function_by_addr_resolves_x86_and_riscv64_helpers() {
+        // Build a 2-symbol RISC-V 64 ELF64 (e_machine = 243) containing `caller` at 0x1000 and `helper` at 0x1008
+        let caller_code = [0xef, 0x00, 0x80, 0x00, 0x82, 0x80, 0x01, 0x00]; // jal ra, +8; c.ret; c.nop
+        let helper_code = [0x13, 0x05, 0x15, 0x00, 0x82, 0x80]; // addi a0, a0, 1; c.ret
+        let mut text = Vec::new();
+        text.extend_from_slice(&caller_code);
+        text.extend_from_slice(&helper_code);
+
+        let mut buf = vec![0u8; 64];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2;
+        buf[5] = 1;
+        buf[6] = 1;
+        buf[16..18].copy_from_slice(&3u16.to_le_bytes());
+        buf[18..20].copy_from_slice(&243u16.to_le_bytes()); // EM_RISCV
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        buf[58..60].copy_from_slice(&64u16.to_le_bytes());
+        buf[60..62].copy_from_slice(&5u16.to_le_bytes());
+        buf[62..64].copy_from_slice(&4u16.to_le_bytes());
+
+        let text_off = buf.len();
+        buf.extend_from_slice(&text);
+
+        let mut strtab = vec![0u8];
+        let n_caller = strtab.len() as u32;
+        strtab.extend_from_slice(b"caller\0");
+        let n_helper = strtab.len() as u32;
+        strtab.extend_from_slice(b"helper\0");
+        let strtab_off = buf.len();
+        buf.extend_from_slice(&strtab);
+
+        let mut symtab = vec![0u8; 24];
+        let mut add_sym = |name_idx: u32, addr: u64, sz: u64| {
+            let mut s = [0u8; 24];
+            s[0..4].copy_from_slice(&name_idx.to_le_bytes());
+            s[4] = 0x12;
+            s[6..8].copy_from_slice(&1u16.to_le_bytes());
+            s[8..16].copy_from_slice(&addr.to_le_bytes());
+            s[16..24].copy_from_slice(&sz.to_le_bytes());
+            symtab.extend_from_slice(&s);
+        };
+        add_sym(n_caller, 0x1000, caller_code.len() as u64);
+        add_sym(n_helper, 0x1008, helper_code.len() as u64);
+        let symtab_off = buf.len();
+        buf.extend_from_slice(&symtab);
+
+        let mut shstrtab = vec![0u8];
+        let s_text = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".text\0");
+        let s_sym = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".symtab\0");
+        let s_str = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".strtab\0");
+        let s_shstr = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".shstrtab\0");
+        let shstr_off = buf.len();
+        buf.extend_from_slice(&shstrtab);
+
+        let shoff = buf.len();
+        buf[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+        let mk_sh = |name: u32,
+                     ty: u32,
+                     flags: u64,
+                     addr: u64,
+                     off: usize,
+                     sz: usize,
+                     link: u32,
+                     entsz: u64| {
+            let mut h = [0u8; 64];
+            h[0..4].copy_from_slice(&name.to_le_bytes());
+            h[4..8].copy_from_slice(&ty.to_le_bytes());
+            h[8..16].copy_from_slice(&flags.to_le_bytes());
+            h[16..24].copy_from_slice(&addr.to_le_bytes());
+            h[24..32].copy_from_slice(&(off as u64).to_le_bytes());
+            h[32..40].copy_from_slice(&(sz as u64).to_le_bytes());
+            h[40..44].copy_from_slice(&link.to_le_bytes());
+            h[56..64].copy_from_slice(&entsz.to_le_bytes());
+            h
+        };
+        buf.extend_from_slice(&[0u8; 64]);
+        buf.extend_from_slice(&mk_sh(s_text, 1, 0x6, 0x1000, text_off, text.len(), 0, 0));
+        buf.extend_from_slice(&mk_sh(s_sym, 2, 0, 0, symtab_off, symtab.len(), 3, 24));
+        buf.extend_from_slice(&mk_sh(s_str, 3, 0, 0, strtab_off, strtab.len(), 0, 0));
+        buf.extend_from_slice(&mk_sh(s_shstr, 3, 0, 0, shstr_off, shstrtab.len(), 0, 0));
+
+        let extracted = extract_binary_function_by_addr(&buf, 0x1008).unwrap();
+        assert_eq!(extracted.arch, BinaryArch::Riscv64);
+        assert_eq!(extracted.abi, CallingAbi::Riscv64Lp64);
+        assert_eq!(extracted.normalized_name, "helper");
+        assert_eq!(extracted.bytes, &helper_code);
+        assert!(extract_binary_function_by_addr(&buf, 0x9999).is_err());
+
+        // Also test x86_64 lookup by address
+        let x86_elf = build_minimal_elf64(62, "entry_fn", &[0x48, 0x89, 0xf8, 0xc3]);
+        let ext_x86 = extract_binary_function_by_addr(&x86_elf, 0x1000).unwrap();
+        assert_eq!(ext_x86.arch, BinaryArch::X86_64);
+        assert_eq!(ext_x86.normalized_name, "entry_fn");
     }
 }

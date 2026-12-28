@@ -112,6 +112,15 @@ pub fn collect_toolchain_status() -> ToolchainStatusDto {
         probe_tool(&runner, "g++", "compiler", "--version"),
     ];
     let verifiers = vec![
+        ToolProbeDto {
+            name: "cellproof-qfbv-cdcl",
+            category: "verifier",
+            available: true,
+            version: Some(format!(
+                "built-in {} (Zero-Z3 QF_BV + CDCL V3)",
+                env!("CARGO_PKG_VERSION")
+            )),
+        },
         probe_tool(&runner, "z3", "verifier", "--version"),
         probe_tool(&runner, "lean", "verifier", "--version"),
         probe_tool(&runner, "leanchecker", "verifier", "--help"),

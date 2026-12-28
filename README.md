@@ -29,7 +29,7 @@ See [docs/architecture-v0.2.md](docs/architecture-v0.2.md) for the full v0.2 sys
 
 ### Multi-Layer Binary Verification (`B1` + `B2` + `V4`)
 - **Layer B1 (`cellproof inspect-bin`, `< 5 ms`, 0 external deps):** Pure Safe-Rust parser inspecting **ELF64** (Linux/CellOS), **PE32+** (Windows `.exe`/`.dll`), and **Mach-O 64** (macOS `x86_64`/`arm64` + Universal Fat) headers, symbol demangling (C, Rust, C++ Itanium/MSVC, Zig), security hardening (`NX`/`DEP`, `PIE`/`ASLR`, `RELRO`/`CFG`, banned unsafe imports), and embedded 64-byte `CPRF` proof notes.
-- **Layer B2 (Automated Machine-Code `QF_BV` SMT):** Pure Safe-Rust `x86_64` (`SysVAmd64` & `Win64`) and `aarch64` (`Aapcs64`) ISA lifter translating compiled function bytes + `.spec.toml` contracts directly to SMT-LIB2 `QF_BV` (`z3 -in`, `V3` `binary_equiv`), with a deterministic Pure-Rust ISA bitvector boundary simulator fallback when `z3` is not installed.
+- **Layer B2 (Automated Machine-Code `QF_BV` / `QF_ABV` — Zero-Z3 Built-in `V3`):** Pure Safe-Rust `x86_64` (`SysVAmd64` & `Win64`), `aarch64` (`Aapcs64`), and **`riscv64` (`RV64IMAC` + 16-bit `RVC`, `Riscv64Lp64`)** ISA lifters with hash-consed `SymDag`, **bounded loop unrolling (`MAX_LOOP_UNROLL = 16`) with sound unwinding assertions**, **intra-binary `CALL`/`BL`/`JAL` inlining**, and **symbolic stack/array memory (`QF_ABV`)**. Solves via `z3 -in` when installed, or **built-in Pure-Rust `cellproof-qfbv-cdcl`** (`V3` `binary_equiv` with zero external Z3 binary required!).
 - **Layer V4 (Foundational Kernel Replay):** Lean 4 `CellProofX86` (`lean --trust=0` + `#print axioms` + `leanchecker`) extracting x86-64 machine code from ELF64, PE32+, or Mach-O 64 binaries.
 
 ---
@@ -80,6 +80,16 @@ cellproof agent install --target all
 - **Multi-File `CPW1` Build Bundling & Extended `RT-03` Guard:** `cellproof build --runner daemon` packages full multi-file source closures (e.g. `Cargo.toml` + `src/*.rs`); `bundle_guard` blocks malicious `build.zig` (`addSystemCommand`, `std.process.Child`, `@embedFile("/` / `"../`) as `RT03_ZIG_BUILD_EXEC` and external `Makefile`/`CMakeLists.txt`/`configure` scripts as `RT03_EXTERNAL_BUILD_SCRIPT`.
 - **End-to-End Manual Proof Fallback (`--allow-partial`):** `cellproof verify --allow-partial --residuals residuals.toml --manual-lean proof.manual.lean` routes `SubsetRefused` targets through `verify_with_manual_fallback` (`lean --trust=0` + `#print axioms` + `leanchecker`) to emit honest `PartialVerified` receipts.
 - **Hardened Concurrent `CPW1` Daemon:** Refuses startup (exit `2`) without `--worker-key` / `CELLPROOF_WORKER_KEY` (or explicit `--dev-insecure-key`), serves concurrent TCP clients (capped at 8 worker threads), and wires `CancelVerifyJob` through `ActiveJobRegistry` + `CancelToken` to immediately kill in-flight prover/compiler subprocesses.
+
+---
+
+## v0.4.0 Phase-2 Zero-Z3 Built-in `QF_BV` CDCL Solver & Advanced `B2` Binary Verifier
+
+- **Embedded Pure Safe-Rust `cellproof-qfbv-cdcl` (`qfbv_solver.rs`, 0 external deps):** Complete 2-watched-literal CDCL SAT solver (1-UIP conflict learning, LBD, VSIDS heap + phase saving, Luby restarts) paired with a hash-consed AIG/Tseitin arbitrary-width bitvector bit-blaster (`add/sub/mul/udiv/urem/sdiv/srem`, barrel shifts, comparisons, `ite`). Proves `B2` binary obligations mathematically across all $2^{64}$ inputs at **`V3` (`binary_equiv`)** and runs universal `WeakSpec`/non-vacuity checks completely offline without installing `z3` (reported as built-in `OK` by `cellproof toolchain status`).
+- **RISC-V 64 (`RV64IMAC` / `Riscv64Lp64`) Binary Lifter:** Full 32-bit `RV64IM` + 16-bit compressed `RVC` instruction decoding for native CellOS `riscv64gc` binaries.
+- **Bounded Loop Unrolling + Unwinding Assertions:** Unrolls backward branches up to `MAX_LOOP_UNROLL = 16` with constant dead-branch pruning and CBMC/Kani-style unwinding assertions (`requires && (unwind_fail || !ensures)`), proving bounded loops soundly at `V3` and refuting under-constrained loops.
+- **Intra-Binary `CALL`/`BL`/`JAL` & Tail-Call Inlining:** Resolves internal helper symbols via `no_std` `extract_binary_function_by_addr` up to `MAX_CALL_DEPTH = 4` across ELF64, PE32+, and Mach-O 64.
+- **Symbolic Stack & Array Memory (`QF_ABV`):** Byte-addressed store-load forwarding with concrete-address fast path and exact McCarthy `ite`-chain symbolic indexing (`arr[idx]`) across `x86_64`, `aarch64`, and `riscv64`.
 
 ---
 

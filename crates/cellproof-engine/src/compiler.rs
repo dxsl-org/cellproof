@@ -1415,7 +1415,7 @@ pub fn build_and_verify(
                 vacuity_passed: true,
                 verified_ratio: 1.0,
                 verifier_tool: format!("cellproof-build+{compiler_used}"),
-                verifier_version: String::from("0.3"),
+                verifier_version: String::from("0.4"),
             };
             if let Ok(note) = receipt.pack_elf_note() {
                 if let Ok(raw) = std::fs::read(&out_file) {

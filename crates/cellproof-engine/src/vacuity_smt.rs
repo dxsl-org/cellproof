@@ -182,6 +182,9 @@ pub fn check_non_vacuous_smt(
     let cmd = CommandSpec::new("z3", ["-in"]).with_stdin(script.into_bytes());
     let outcome = runner.run(&cmd, limits);
     if outcome.status == RunStatus::ToolUnavailable {
+        if let Some(qfbv_res) = crate::qfbv_solver::check_contract_non_vacuous_qfbv(spec, limits) {
+            return Ok(qfbv_res);
+        }
         return check_contract_non_vacuous(spec);
     }
 

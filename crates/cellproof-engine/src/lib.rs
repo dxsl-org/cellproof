@@ -17,5 +17,6 @@ pub mod freshness;
 pub mod lean_replay;
 pub mod manual_fallback;
 pub mod mutation_sanity;
+pub mod qfbv_solver;
 pub mod runner;
 pub mod vacuity_smt;

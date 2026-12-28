@@ -147,3 +147,17 @@ Phase 1 closes six soundness and production-readiness gaps identified during the
    - Refuses startup (exit code `2`) unless `--worker-key` or `CELLPROOF_WORKER_KEY` is provided (or `--dev-insecure-key` is explicitly passed for local dev).
    - Serves concurrent TCP connections with an 8-worker concurrency cap (`Arc<(Mutex<usize>, Condvar)>`).
    - Wires `CancelVerifyJob` through `ActiveJobRegistry` and `RunnerLimits.cancel_token` (`CancelToken`) so active subprocesses are killed immediately (`RunStatus::Cancelled` -> `VerifyVerdict::Cancelled`).
+
+---
+
+## 8. v0.4.0 Phase-2 Zero-Z3 Built-in `QF_BV` CDCL Solver & Advanced `B2` Verifier
+
+1. **Pure Safe-Rust `cellproof-qfbv-cdcl` (`crates/cellproof-engine/src/qfbv_solver.rs`):**
+   - Zero external C/C++ FFI or SAT crate dependencies (`#![forbid(unsafe_code)]`).
+   - `CdclSolver`: 2-watched literals, 1-UIP conflict clause learning with LBD, VSIDS binary max-heap with phase saving, Luby restarts, periodic learnt-clause DB reduction, conflict budget (`40_000`), wall-clock timeout, and cooperative `CancelToken`.
+   - `BvSolver`: structurally hashed AIG/Tseitin bit-blaster over arbitrary-width `Bv` vectors (`add/sub/mul/udiv/urem/sdiv/srem`, barrel shifts, signed/unsigned comparisons, `ite`, zero/sign-extend, extract/concat).
+   - Automatically proves `B2` binary contracts at **`V3` (`binary_equiv`)** and powers universal `WeakSpec` (`mutation_sanity.rs`) and non-vacuity (`vacuity_smt.rs`, using 68-bit widened signed integers to avoid 64-bit modular wraparound) whenever `z3` is not installed.
+2. **RISC-V 64 (`RV64IMAC` / `Riscv64Lp64`), Bounded Loops, `CALL` Inlining, & `QF_ABV` Memory (`binary.rs`, `binary_verify.rs`):**
+   - Added `no_std` `extract_binary_function_by_addr` in `cellproof-core/src/binary.rs` (plus 2-byte `RVC` alignment for `BinaryArch::Riscv64`).
+   - Replaced string-tree symbolic execution with hash-consed `SymDag` (`SymBv(u32)` / `SymBool(u32)`), emitting linear `(define-fun __bvN ...)` SMT-LIB2 for `z3 -in` and direct DAG bit-blasting for `BvSolver`.
+   - Added `decode_riscv64_ops` (`RV64IM` 32-bit + `RVC` 16-bit compressed instructions), bounded loop unrolling (`MAX_LOOP_UNROLL = 16`) with sound unwinding assertions (`requires && (unwind_fail || !ensures)`), intra-binary `CALL`/`BL`/`JAL` & tail-call inlining (`MAX_CALL_DEPTH = 4`), and byte-addressed `SymMemory` (`QF_ABV` store-load forwarding across `x86_64`, `aarch64`, and `riscv64`).

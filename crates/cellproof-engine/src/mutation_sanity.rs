@@ -147,7 +147,14 @@ pub fn check_weak_spec(
         }
     }
 
-    // Fallback: AST boundary witness sampling
+    // Fallback 1: Built-in Pure-Rust QF_BV CDCL universal check (Zero-Z3)
+    if let Some(verdict) =
+        crate::qfbv_solver::check_weak_spec_qfbv(spec, return_type, strict_spec, limits)
+    {
+        return Ok(verdict);
+    }
+
+    // Fallback 2: AST boundary witness sampling
     let vac = check_contract_non_vacuous(spec)?;
     if let Some(msg) = vac.weak_spec_warning {
         let trivial_constant = String::from("const");
