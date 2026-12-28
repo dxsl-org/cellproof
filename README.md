@@ -93,6 +93,20 @@ cellproof agent install --target all
 
 ---
 
+## v0.5.0 Phase-3 Proof-Carrying Executables (PCE), Zero-LLVM Toolchain Pack & Auto-CEGIS
+
+- **`CPRF` v2 Ed25519-Signed Proof-Carrying Executables (`cellproof-core::pce`, `#![no_std]`):**
+  - 192-byte Ed25519-signed attestation (`.note.cellproof.v2` on ELF64, `.cprfv2`/`__cellproof_v2` or `CPRFSIG2` trailer on PE32+/Mach-O 64) cryptographically binding `assurance_level`, `receipt_sha256`, `spec_sha256_prefix`, and canonical `code_image_sha256` (covering executable segments/sections and security headers while remaining invariant to non-loadable proof notes).
+  - Bare-metal **CellOS ELF Loader Exec Gate** (`cellproof_core::pce::verify_pce_at_exec`, compiles cleanly on `riscv64gc-unknown-none-elf --no-default-features --features signing`) rejects tampered code (`CodeImageTampered`), forged notes (`InvalidPceSignature`), untrusted keys (`UntrustedPceSigner`), and note transplants.
+  - CLI commands: `cellproof sign-bin`, `cellproof verify-bin --pubkey <pub> --require V3`, `cellproof build --sign`, and `cellproof receipt <binary> --pubkey <pub>`.
+- **Portable Zero-LLVM Toolchain Pack Manager (`cellproof-engine::toolchain_pack`):**
+  - `cellproof toolchain pack <dir> --out <pack.tar.gz>` and `cellproof toolchain install --zero-llvm [--dry-run | --bundle <tar.gz> --sha256 <hex> | --url https://... --sha256 <hex>] [--cellos-system]` manage portable Tier-2 Zero-LLVM toolchains (`~/.cellproof/toolchains` or CellOS `/system/toolchains`) with mandatory SHA-256 verification, pre-extract `RT-03` Tar-Slip & symlink refusal, and generated `toolchain-pack.toml` + `env.sh` + `env.ps1`.
+- **Auto-CEGIS SDK & CLI (`cellproof-engine::cegis`):**
+  - `cellproof cegis diagnose <entry> --spec <spec.toml> [--binary <bin>] --json` emits structured, Spec-Guard-hardened `CegisFeedbackPacket` JSON (concrete counterexamples, ordered ABI params, repair directives, forbidden mutations).
+  - `cellproof cegis run <entry> --spec <spec.toml> --agent-cmd "<cmd>" --max-iters 5` orchestrates a closed `AntiCheat + Subset -> FastNative Compile + B2 (cellproof-qfbv-cdcl V3) -> Counterexample -> Synthesize -> Re-Verify` loop with automatic rollback on failure.
+
+---
+
 ## Licensing
 
 Dual-licensed under **Apache-2.0 OR MIT** ([LICENSE-APACHE](LICENSE-APACHE), [LICENSE-MIT](LICENSE-MIT)).

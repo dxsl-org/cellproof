@@ -550,8 +550,10 @@ pub fn symbol_matches(sym: &BinarySymbol, query: &str) -> bool {
     false
 }
 
-/// Strip an appended 80-byte universal `CPRFTLR1` proof trailer if present and valid.
+/// Strip an appended 80-byte universal `CPRFTLR1` proof trailer (after first peeling any
+/// outer 208-byte `CPRFSIG2` PCE v2 trailer) if present and valid.
 pub fn strip_proof_trailer(data: &[u8]) -> (&[u8], Option<[u8; NOTE_SIZE]>) {
+    let (data, _) = crate::pce::strip_pce_v2_trailer(data);
     if data.len() < PROOF_TRAILER_LEN {
         return (data, None);
     }

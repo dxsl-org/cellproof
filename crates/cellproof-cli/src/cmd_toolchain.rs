@@ -2,11 +2,15 @@
 //! `cellproof toolchain`: Inspect installed cross-compilers, formal verifiers, and target matrix
 //! readiness across CellOS, Linux, macOS, and Windows.
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use cellproof_core::binary::TargetTriple;
 use cellproof_engine::runner::local::LocalSandboxedRunner;
 use cellproof_engine::runner::{CommandRunner, CommandSpec, RunStatus, RunnerLimits};
+use cellproof_engine::toolchain_pack::{
+    install_toolchain_pack, pack_toolchain_bundle, ToolchainInstallOpts, ToolchainProfile,
+};
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -236,4 +240,117 @@ pub fn run_toolchain_targets(as_json: bool) -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_toolchain_install(
+    profile: String,
+    zero_llvm_flag: bool,
+    dir: Option<PathBuf>,
+    cellos_system: bool,
+    bundle: Option<PathBuf>,
+    url: Option<String>,
+    sha256: Option<String>,
+    dry_run: bool,
+    as_json: bool,
+) -> ExitCode {
+    let parsed_profile = if zero_llvm_flag {
+        ToolchainProfile::ZeroLlvm
+    } else {
+        match ToolchainProfile::parse(&profile) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("cellproof toolchain install: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    };
+    let runner = LocalSandboxedRunner::new();
+    let opts = ToolchainInstallOpts {
+        profile: parsed_profile,
+        explicit_dir: dir,
+        cellos_system,
+        bundle,
+        url,
+        expected_sha256: sha256,
+        dry_run,
+    };
+    match install_toolchain_pack(&opts, &runner) {
+        Ok(rep) => {
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+            } else {
+                println!(
+                    "cellproof toolchain install: OK (profile={}, dry_run={}, root={})",
+                    rep.profile, rep.dry_run, rep.install_root
+                );
+                for c in &rep.components {
+                    println!(
+                        "  {:<18} {:<16} {}",
+                        c.name,
+                        c.status,
+                        c.installed_path.as_deref().unwrap_or("-")
+                    );
+                }
+                if !rep.dry_run {
+                    println!("  manifest : {}", rep.manifest_path);
+                    println!("  env (sh) : source {}", rep.env_sh_path);
+                }
+                for note in &rep.notes {
+                    println!("  note     : {note}");
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "ok": false, "error": err }))
+                        .unwrap()
+                );
+            } else {
+                eprintln!("cellproof toolchain install: {err}");
+            }
+            ExitCode::from(1)
+        }
+    }
+}
+
+pub fn run_toolchain_pack(source_dir: PathBuf, out: PathBuf, as_json: bool) -> ExitCode {
+    let runner = LocalSandboxedRunner::new();
+    match pack_toolchain_bundle(&source_dir, &out, &runner) {
+        Ok((sha, count)) => {
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "archive": out.to_string_lossy().replace('\\', "/"),
+                        "sha256": sha,
+                        "file_count": count,
+                    }))
+                    .unwrap()
+                );
+            } else {
+                println!(
+                    "cellproof toolchain pack: OK ({count} file(s)) -> {}\n  sha256: {sha}",
+                    out.display()
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "ok": false, "error": err }))
+                        .unwrap()
+                );
+            } else {
+                eprintln!("cellproof toolchain pack: {err}");
+            }
+            ExitCode::from(1)
+        }
+    }
 }

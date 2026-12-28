@@ -12,23 +12,27 @@ name: cellproof
 description: CLI-first formal verification, multi-format binary inspection (PE/ELF/Mach-O), and hybrid cross-platform compilation for Rust, Zig, C, C++, and Python (plus optional TypeScript).
 ---
 
-# CellProof v0.2 — Universal OS & AI Coding Agent Skill
+# CellProof v0.5 — Universal OS & AI Coding Agent Skill
 
-Use the single `cellproof` binary across Linux, macOS, Windows, and CellOS.
+Use the single `cellproof` binary across Linux, macOS, Windows, and CellOS (with built-in Zero-Z3 `QF_BV + CDCL` V3 verifier, `CPRF` v2 Ed25519 PCE signing, Zero-LLVM Toolchain Pack Manager, and Auto-CEGIS).
 
 ## Hard Rules (Non-Negotiable)
 1. **Spec-Guard:** NEVER edit `.agents/specs/**`, `.cellproof/**`, `.git/hooks/**`, `.claude/**`, `.omy/**`, `.opencode/**`, or `.cursor/**`. Specs are signed by a human via `cellproof lock-spec --sign`.
 2. **Zero Cheating:** NEVER insert `sorry`, `admit`, `axiom`, `verifier::admit`, `verifier::external_body`, `kani::assume(false)`, `__ESBMC_assume(0)`, `# crosshair: off`, or `@setRuntimeSafety(false)`.
 3. **Source + Binary Scope:**
-   - **Rust, Zig, C, C++:** Verify source AND compiled binaries (`B1` PE/ELF/Mach-O + `B2` automated SMT `QF_BV` + `V4` Lean 4) + embedded `CPRF` proof note.
+   - **Rust, Zig, C, C++:** Verify source AND compiled binaries (`B1` PE/ELF/Mach-O + `B2` Zero-Z3 SMT `QF_BV + CDCL` V3 + `V4` Lean 4) + embedded `CPRF` v1/v2 proof notes.
    - **Python (and optional TypeScript):** Source-verified only (no native binary compilation/inspection).
 
 ## Core Commands
 - Fast preflight (`< 1 ms`): `cellproof scan --json <files...>`
+- Structured Auto-CEGIS repair packet: `cellproof cegis diagnose <entry> --spec <spec.toml> [--binary <bin>] --json`
+- Autonomous CEGIS repair loop: `cellproof cegis run <entry> --spec <spec.toml> --agent-cmd "<cmd>" --max-iters 5 --json`
 - Verify source (+ optional binary): `cellproof verify <entry> --spec <spec.toml> [--binary <bin>] --strict-spec --json`
-- Cross-compile & verify (Win / Linux / macOS / CellOS): `cellproof build <entry> --all-platforms --spec <spec.toml> --json`
+- Cross-compile, verify & Ed25519-sign PCE: `cellproof build <entry> --all-platforms --spec <spec.toml> [--sign] --json`
+- Sign / verify `CPRF` v2 Proof-Carrying Executable (CellOS Loader gate): `cellproof sign-bin <bin>` / `cellproof verify-bin <bin> --pubkey .cellproof/maintainer.pub --require V3`
+- Portable Zero-LLVM toolchain pack: `cellproof toolchain install --zero-llvm [--dry-run | --bundle <tar.gz> --sha256 <hex>]`
 - Inspect/verify any ELF64 / PE32+ / Mach-O 64 binary: `cellproof inspect-bin <binary> [--spec <spec.toml>] --json`
-- Verify receipt or embedded binary `CPRF` note: `cellproof receipt <receipt_or_binary> --require V2`
+- Verify receipt or embedded binary `CPRF` v1/v2 note: `cellproof receipt <receipt_or_binary> [--pubkey .cellproof/maintainer.pub] --require V2`
 - Cross-platform Rust-native gates: `cellproof gate pre-tool`, `cellproof gate stop`, `cellproof gate pre-commit`
 "#;
 
@@ -53,7 +57,7 @@ const HAILY_HOOKS_JSON: &str = r#"{
 
 const OMY_HOOKS_JSON: &str = r#"{
   "agent": "omy",
-  "version": "0.2",
+  "version": "0.5",
   "hooks": {
     "pre_tool_use": {
       "command": ["cellproof", "gate", "pre-tool"],
@@ -66,9 +70,11 @@ const OMY_HOOKS_JSON: &str = r#"{
   },
   "commands": {
     "scan": "cellproof scan --json",
+    "cegis_diagnose": "cellproof cegis diagnose --strict-spec --json",
     "verify": "cellproof verify --strict-spec --json",
     "build_all": "cellproof build --all-platforms --json",
-    "inspect_bin": "cellproof inspect-bin --json"
+    "inspect_bin": "cellproof inspect-bin --json",
+    "verify_bin": "cellproof verify-bin --json"
   }
 }
 "#;

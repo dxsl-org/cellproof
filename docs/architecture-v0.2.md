@@ -161,3 +161,19 @@ Phase 1 closes six soundness and production-readiness gaps identified during the
    - Added `no_std` `extract_binary_function_by_addr` in `cellproof-core/src/binary.rs` (plus 2-byte `RVC` alignment for `BinaryArch::Riscv64`).
    - Replaced string-tree symbolic execution with hash-consed `SymDag` (`SymBv(u32)` / `SymBool(u32)`), emitting linear `(define-fun __bvN ...)` SMT-LIB2 for `z3 -in` and direct DAG bit-blasting for `BvSolver`.
    - Added `decode_riscv64_ops` (`RV64IM` 32-bit + `RVC` 16-bit compressed instructions), bounded loop unrolling (`MAX_LOOP_UNROLL = 16`) with sound unwinding assertions (`requires && (unwind_fail || !ensures)`), intra-binary `CALL`/`BL`/`JAL` & tail-call inlining (`MAX_CALL_DEPTH = 4`), and byte-addressed `SymMemory` (`QF_ABV` store-load forwarding across `x86_64`, `aarch64`, and `riscv64`).
+
+---
+
+## 9. v0.5.0 Phase-3 `CPRF` v2 Ed25519 PCE, Zero-LLVM Toolchain Pack Manager & Auto-CEGIS SDK
+
+1. **Ed25519-Signed `CPRF` v2 Proof-Carrying Executables (`crates/cellproof-core/src/pce.rs`):**
+   - `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`; compiles on bare-metal `riscv64gc-unknown-none-elf` both with `--no-default-features` (0 deps structural codec) and `--no-default-features --features signing` (`ed25519-dalek` + `sha2`).
+   - 192-byte `PceNoteV2` binds `assurance_level`, flags (`FLAG_SIGNED_ED25519 = 0x0008`), `proved_count`/`total_count`, `receipt_sha256`, `spec_sha256_prefix`, canonical `code_image_sha256`, `signer_pubkey`, and Ed25519 `signature` over `CELLPROOF-PCE-V2\0 || payload[0..128]`.
+   - `compute_executable_image_digest` hashes loadable `PT_LOAD` (masking only non-loadable ELF header `e_shoff`/`e_shnum` when `PT_LOAD[0]` starts at offset 0), `PT_GNU_STACK`/`PT_GNU_RELRO`, and `SHF_ALLOC` non-NOBITS sections on ELF64, non-`.cprf*` sections + headers on PE32+, and non-`__cellproof*` sections + headers on Mach-O 64.
+   - CellOS Loader exec gate `verify_pce_at_exec` enforces trusted pubkey membership, Ed25519 signature validity, live `code_image_sha256` match, `allow_partial`, and `min_assurance`.
+2. **Portable Zero-LLVM Toolchain Pack Manager (`crates/cellproof-engine/src/toolchain_pack.rs`):**
+   - Supports `--profile zero-llvm|verifiers|all`, `--dry-run`, air-gapped `--bundle <tar.gz|dir>`, TLS-only `--url https://...` (requiring `--sha256`), and `--cellos-system` (`/system/toolchains`).
+   - Enforces `RT-03` pre-extract `audit_tar_listing` (blocks `..`, absolute paths, backslashes, NUL) and recursive symlink refusal before writing `toolchain-pack.toml`, `env.sh`, and `env.ps1`.
+3. **Auto-CEGIS SDK & CLI (`crates/cellproof-engine/src/cegis.rs`, `crates/cellproof-cli/src/cmd_cegis.rs`):**
+   - Emits `CegisFeedbackPacket` JSON for Haily, Omy, CellOS, Claude Code, OpenCode, and custom `CegisSynthesizer` plugins (`CommandCegisSynthesizer`, `RunnerBoundSynthesizer`, `ClosureCegisSynthesizer`).
+   - `run_cegis_loop` enforces instant Layer-1 Anti-Cheat & Verifiable Subset gates before every FastNative compile + `B2` (`cellproof-qfbv-cdcl` `V3`) pass, accumulates counterexamples, emits a `ProofReceipt` upon convergence, and rolls back original source on exhaustion.

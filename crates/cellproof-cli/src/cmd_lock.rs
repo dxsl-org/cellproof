@@ -329,39 +329,17 @@ pub fn run_lock_spec(
     }
 
     if sign {
-        let kp = key_path.unwrap_or_else(default_key_path);
-        let key_json = match std::fs::read_to_string(&kp) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!(
-                    "cellproof lock-spec: cannot read encrypted key {} (run `cellproof keygen` first): {e}",
-                    kp.display()
-                );
-                return ExitCode::from(1);
-            }
-        };
-        let mut pass = match read_passphrase(
-            "Enter CellProof signing key passphrase: ",
+        let sk = match unlock_signing_key(
+            key_path.as_deref(),
             passphrase_env.as_deref(),
             passphrase_stdin,
         ) {
-            Ok(p) => p,
+            Ok(sk) => sk,
             Err(e) => {
                 eprintln!("cellproof lock-spec: {e}");
                 return ExitCode::from(1);
             }
         };
-        let mut seed = match decrypt_signing_seed(&key_json, &pass) {
-            Ok(s) => s,
-            Err(e) => {
-                pass.zeroize();
-                eprintln!("cellproof lock-spec: {e}");
-                return ExitCode::from(1);
-            }
-        };
-        pass.zeroize();
-        let sk = SigningKey::from_bytes(&seed);
-        seed.zeroize();
         let signed = SignedSpecLock::sign_ed25519(entries, &sk);
         if let Err(e) = std::fs::write(&out, signed.format()) {
             eprintln!("cellproof lock-spec: write failed: {e}");
@@ -382,6 +360,47 @@ pub fn run_lock_spec(
         out.display()
     );
     ExitCode::SUCCESS
+}
+
+/// Unlock a passphrase-encrypted Ed25519 signing key (`Argon2id` + `AES-256-GCM`) and zeroize
+/// sensitive key material immediately after constructing `SigningKey`.
+pub fn unlock_signing_key(
+    key_path: Option<&Path>,
+    passphrase_env: Option<&str>,
+    passphrase_stdin: bool,
+) -> Result<SigningKey, String> {
+    let kp = key_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_key_path);
+    let key_json = std::fs::read_to_string(&kp).map_err(|e| {
+        format!(
+            "cannot read encrypted key {} (run `cellproof keygen` first): {e}",
+            kp.display()
+        )
+    })?;
+    let mut pass = read_passphrase(
+        "Enter CellProof signing key passphrase: ",
+        passphrase_env,
+        passphrase_stdin,
+    )?;
+    let mut seed = match decrypt_signing_seed(&key_json, &pass) {
+        Ok(s) => s,
+        Err(e) => {
+            pass.zeroize();
+            return Err(e);
+        }
+    };
+    pass.zeroize();
+    let sk = SigningKey::from_bytes(&seed);
+    seed.zeroize();
+    Ok(sk)
+}
+
+/// Read a committed 32-byte hex-encoded Ed25519 public key (`.cellproof/maintainer.pub`).
+pub fn read_trusted_pubkey(pubkey_path: &Path) -> Result<[u8; 32], String> {
+    let pk_hex = std::fs::read_to_string(pubkey_path)
+        .map_err(|e| format!("MissingPubKey: cannot read {}: {e}", pubkey_path.display()))?;
+    hex_decode_exact::<32>(pk_hex.trim()).map_err(|e| format!("InvalidPubKey: {e}"))
 }
 
 /// Fail-closed verification of `spec.lock` signature (Ed25519 or OpenSSH) and live disk digests.
@@ -424,10 +443,7 @@ pub fn verify_lock_file(
             ));
         }
     } else if let Some(pk_path) = pubkey_path {
-        let pk_hex = std::fs::read_to_string(pk_path)
-            .map_err(|e| format!("MissingPubKey: cannot read {}: {e}", pk_path.display()))?;
-        let pk =
-            hex_decode_exact::<32>(pk_hex.trim()).map_err(|e| format!("InvalidPubKey: {e}"))?;
+        let pk = read_trusted_pubkey(pk_path)?;
         let parsed =
             SignedSpecLock::parse(&text).map_err(|e| format!("MalformedSpecLock: {e:?}"))?;
         parsed

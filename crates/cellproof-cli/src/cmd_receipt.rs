@@ -6,10 +6,11 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use cellproof_core::binary::{extract_binary_proof_note, inspect_binary, looks_like_binary};
+use cellproof_core::pce::{extract_binary_pce_v2, verify_pce_at_exec, PceNoteV2};
 use cellproof_core::receipt::{assurance_code, hex_encode, unpack_elf_note};
 use cellproof_engine::freshness::{load_receipt, verify_receipt_freshness};
 
-use crate::cmd_lock::verify_lock_file;
+use crate::cmd_lock::{read_trusted_pubkey, verify_lock_file};
 
 pub fn check_receipt_target(
     target: &Path,
@@ -26,7 +27,58 @@ pub fn check_receipt_target(
     let raw_bytes =
         std::fs::read(target).map_err(|e| format!("cannot read {}: {e}", target.display()))?;
 
-    // Check raw 64B `CPRF` note or ELF64 / PE32+ / Mach-O 64 binary containing embedded `CPRF`
+    // Check signed 192B `CPRF` v2 Proof-Carrying Executable attestation first
+    if let Some(raw_v2) = extract_binary_pce_v2(&raw_bytes) {
+        if let Some(pk_path) = pubkey {
+            let pk = read_trusted_pubkey(pk_path)?;
+            let note = verify_pce_at_exec(&raw_bytes, &[pk], require, allow_partial)
+                .map_err(|e| format!("{}: {}", e.code, e.detail))?;
+            return Ok(serde_json::json!({
+                "ok": true,
+                "format": "cprf-v2-signed-pce",
+                "pce_v2_verified": true,
+                "assurance_level": note.assurance_level,
+                "proved_count": note.proved_count,
+                "total_count": note.total_count,
+                "has_residuals": note.has_residuals,
+                "code_image_sha256": hex_encode(&note.code_image_sha256),
+                "signer_pubkey": hex_encode(&note.signer_pubkey),
+                "receipt_sha256": hex_encode(&note.receipt_sha256),
+                "spec_sha256_prefix": hex_encode(&note.spec_sha256_prefix),
+            }));
+        }
+        let note = PceNoteV2::unpack(&raw_v2).map_err(|e| e.to_string())?;
+        if note.assurance_level == "PartialVerified" && !allow_partial {
+            return Err(String::from(
+                "PartialNotAdmitted: CPRF v2 note is PartialVerified and --allow-partial was not set",
+            ));
+        }
+        if let Some(req) = require {
+            let req_c = assurance_code(req).ok_or_else(|| format!("unknown --require {req}"))?;
+            let got_c = assurance_code(note.assurance_level).unwrap_or(0);
+            if got_c < req_c {
+                return Err(format!(
+                    "InsufficientAssurance: note level {} < required {req}",
+                    note.assurance_level
+                ));
+            }
+        }
+        return Ok(serde_json::json!({
+            "ok": true,
+            "format": "cprf-v2-signed-pce",
+            "pce_v2_verified": false,
+            "assurance_level": note.assurance_level,
+            "proved_count": note.proved_count,
+            "total_count": note.total_count,
+            "has_residuals": note.has_residuals,
+            "code_image_sha256": hex_encode(&note.code_image_sha256),
+            "signer_pubkey": hex_encode(&note.signer_pubkey),
+            "receipt_sha256": hex_encode(&note.receipt_sha256),
+            "spec_sha256_prefix": hex_encode(&note.spec_sha256_prefix),
+        }));
+    }
+
+    // Check raw 64B `CPRF` v1 note or ELF64 / PE32+ / Mach-O 64 binary containing embedded `CPRF`
     if let Some(note) = extract_binary_proof_note(&raw_bytes) {
         return check_binary_note(&note, require, allow_partial);
     }

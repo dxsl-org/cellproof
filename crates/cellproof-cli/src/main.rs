@@ -7,6 +7,7 @@
 mod cmd_agent;
 mod cmd_binary;
 mod cmd_build;
+mod cmd_cegis;
 mod cmd_explain;
 mod cmd_gate;
 mod cmd_lock;
@@ -183,6 +184,18 @@ enum Commands {
         /// Enable release optimizations (`-OReleaseSafe` for Zig, `-O2`/`-O3` for C/C++/Rust).
         #[arg(long)]
         release: bool,
+        /// Sign each compiled binary with Ed25519 `CPRF` v2 Proof-Carrying Executable attestation.
+        #[arg(long)]
+        sign: bool,
+        /// Path to passphrase-encrypted Ed25519 private key file (used with `--sign`).
+        #[arg(long)]
+        key: Option<PathBuf>,
+        /// Read key passphrase from this environment variable (used with `--sign`).
+        #[arg(long)]
+        passphrase_env: Option<String>,
+        /// Read key passphrase from stdin (used with `--sign`).
+        #[arg(long)]
+        passphrase_stdin: bool,
         /// Optional specification file (`.spec.toml`) for B2 binary contract verification.
         #[arg(long)]
         spec: Option<PathBuf>,
@@ -243,6 +256,49 @@ enum Commands {
         runner: String,
         #[arg(long)]
         json: bool,
+    },
+    /// Sign a verified ELF64 / PE32+ / Mach-O 64 binary with an Ed25519 `CPRF` v2 PCE attestation.
+    SignBin {
+        /// Path to the binary artifact to sign.
+        binary: PathBuf,
+        /// Optional `ProofReceipt` JSON if the binary does not yet have an embedded `CPRF` v1 note.
+        #[arg(long)]
+        receipt: Option<PathBuf>,
+        /// Output path for the signed binary (defaults to updating `binary` in place).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Path to passphrase-encrypted Ed25519 private key file.
+        #[arg(long)]
+        key: Option<PathBuf>,
+        /// Read key passphrase from this environment variable.
+        #[arg(long)]
+        passphrase_env: Option<String>,
+        /// Read key passphrase from stdin.
+        #[arg(long)]
+        passphrase_stdin: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify an Ed25519-signed `CPRF` v2 Proof-Carrying Executable (CellOS ELF Loader exec gate).
+    VerifyBin {
+        /// Path to the signed binary artifact.
+        binary: PathBuf,
+        /// Trusted `.cellproof/maintainer.pub` hex public key file.
+        #[arg(long)]
+        pubkey: PathBuf,
+        /// Minimum required assurance level (`V1`, `V2`, `V3`, `V4`).
+        #[arg(long)]
+        require: Option<String>,
+        /// Permit `PartialVerified` binaries when explicitly admitted.
+        #[arg(long)]
+        allow_partial: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Auto-CEGIS structured diagnostics and bounded repair loops for AI coding agents.
+    Cegis {
+        #[command(subcommand)]
+        action: CegisAction,
     },
     /// Cross-platform Rust-native Spec-Guard & Receipt enforcement gates (zero bash/python deps).
     Gate {
@@ -390,6 +446,129 @@ enum ToolchainAction {
         #[arg(long)]
         json: bool,
     },
+    /// Install or plan a portable Zero-LLVM / verifier toolchain pack (`~/.cellproof/toolchains` or CellOS `/system/toolchains`).
+    Install {
+        /// Profile (`zero-llvm`, `verifiers`, `all`).
+        #[arg(long, default_value = "zero-llvm")]
+        profile: String,
+        /// Shorthand for `--profile zero-llvm`.
+        #[arg(long)]
+        zero_llvm: bool,
+        /// Explicit installation root directory.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Install into CellOS Tier-2 system path (`/system/toolchains`).
+        #[arg(long)]
+        cellos_system: bool,
+        /// Local `.tar.gz` bundle or directory to unpack.
+        #[arg(long)]
+        bundle: Option<PathBuf>,
+        /// HTTPS URL of a verified `.tar.gz` bundle (requires `--sha256`).
+        #[arg(long)]
+        url: Option<String>,
+        /// Expected SHA-256 hex digest of `--bundle` or `--url`.
+        #[arg(long)]
+        sha256: Option<String>,
+        /// Plan and inspect without writing files.
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Package a local directory of toolchain binaries into a verified `.tar.gz` bundle.
+    Pack {
+        /// Source directory containing toolchain binaries (no symlinks allowed).
+        source_dir: PathBuf,
+        /// Destination `.tar.gz` archive path.
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum CegisAction {
+    /// Emit a structured JSON `CegisFeedbackPacket` with concrete counterexamples & repair directives.
+    Diagnose {
+        /// Source entry file or compiled binary.
+        entry: PathBuf,
+        /// Human-authored specification file (`.spec.toml`).
+        #[arg(long)]
+        spec: PathBuf,
+        /// Optional compiled binary to diagnose via B2 `QF_BV`.
+        #[arg(long)]
+        binary: Option<PathBuf>,
+        /// Optional signed `spec.lock` to verify first.
+        #[arg(long)]
+        lock: Option<PathBuf>,
+        /// Trusted `.cellproof/maintainer.pub` for `--lock`.
+        #[arg(long)]
+        pubkey: Option<PathBuf>,
+        /// Override source language.
+        #[arg(long)]
+        lang: Option<String>,
+        /// Override target function name.
+        #[arg(long = "fn")]
+        function: Option<String>,
+        /// Refuse trivial `WeakSpec` postconditions.
+        #[arg(long)]
+        strict_spec: bool,
+        /// Current CEGIS iteration number for packet metadata.
+        #[arg(long, default_value_t = 1)]
+        iteration: u32,
+        /// Maximum CEGIS iterations for packet metadata.
+        #[arg(long, default_value_t = 5)]
+        max_iters: u32,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a bounded autonomous CEGIS synthesis & verification loop with automatic rollback on failure.
+    Run {
+        /// Source entry file to iteratively repair.
+        entry: PathBuf,
+        /// Human-authored specification file (`.spec.toml`).
+        #[arg(long)]
+        spec: PathBuf,
+        /// External synthesizer command reading `{"source", "feedback"}` on stdin and printing candidate source on stdout.
+        #[arg(long)]
+        agent_cmd: String,
+        /// Optional signed `spec.lock` to verify first.
+        #[arg(long)]
+        lock: Option<PathBuf>,
+        /// Trusted `.cellproof/maintainer.pub` for `--lock`.
+        #[arg(long)]
+        pubkey: Option<PathBuf>,
+        /// Override source language.
+        #[arg(long)]
+        lang: Option<String>,
+        /// Override target function name.
+        #[arg(long = "fn")]
+        function: Option<String>,
+        /// Target triple for FastNative compilation + B2 verification.
+        #[arg(long)]
+        target: Option<String>,
+        /// Directory for temporary compiled artifacts.
+        #[arg(long, default_value = "dist/cegis")]
+        out_dir: PathBuf,
+        /// Optional output path for the validated `ProofReceipt` JSON.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Maximum CEGIS repair iterations (1..=16).
+        #[arg(long, default_value_t = 5)]
+        max_iters: u32,
+        /// Disable FastNative binary B2 verification (source-only languages).
+        #[arg(long)]
+        no_binary: bool,
+        /// Refuse trivial `WeakSpec` postconditions.
+        #[arg(long)]
+        strict_spec: bool,
+        /// Do not restore original source file if all iterations fail.
+        #[arg(long)]
+        no_rollback: bool,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn cmd_init(lang: &str, dir: &std::path::Path) -> ExitCode {
@@ -503,6 +682,10 @@ fn main() -> ExitCode {
             backend,
             strict_zero_llvm,
             release,
+            sign,
+            key,
+            passphrase_env,
+            passphrase_stdin,
             spec,
             lock,
             pubkey,
@@ -525,6 +708,10 @@ fn main() -> ExitCode {
             backend,
             strict_zero_llvm,
             release,
+            sign,
+            key,
+            passphrase_env,
+            passphrase_stdin,
             spec,
             lock,
             pubkey,
@@ -557,6 +744,96 @@ fn main() -> ExitCode {
             runner,
             json,
         }),
+        Commands::SignBin {
+            binary,
+            receipt,
+            out,
+            key,
+            passphrase_env,
+            passphrase_stdin,
+            json,
+        } => cmd_binary::run_sign_bin(cmd_binary::SignBinOpts {
+            binary,
+            receipt,
+            out,
+            key,
+            passphrase_env,
+            passphrase_stdin,
+            json,
+        }),
+        Commands::VerifyBin {
+            binary,
+            pubkey,
+            require,
+            allow_partial,
+            json,
+        } => cmd_binary::run_verify_bin(cmd_binary::VerifyBinOpts {
+            binary,
+            pubkey,
+            require,
+            allow_partial,
+            json,
+        }),
+        Commands::Cegis { action } => match action {
+            CegisAction::Diagnose {
+                entry,
+                spec,
+                binary,
+                lock,
+                pubkey,
+                lang,
+                function,
+                strict_spec,
+                iteration,
+                max_iters,
+                json,
+            } => cmd_cegis::run_cegis_diagnose(cmd_cegis::CegisDiagnoseCliOpts {
+                entry,
+                spec,
+                binary,
+                lock,
+                pubkey,
+                lang,
+                function,
+                strict_spec,
+                iteration,
+                max_iters,
+                json,
+            }),
+            CegisAction::Run {
+                entry,
+                spec,
+                agent_cmd,
+                lock,
+                pubkey,
+                lang,
+                function,
+                target,
+                out_dir,
+                out,
+                max_iters,
+                no_binary,
+                strict_spec,
+                no_rollback,
+                json,
+            } => cmd_cegis::run_cegis_run(cmd_cegis::CegisRunCliOpts {
+                entry,
+                spec,
+                agent_cmd,
+                lock,
+                pubkey,
+                lang,
+                function,
+                target,
+                out_dir,
+                receipt_out: out,
+                max_iters,
+                verify_binary: !no_binary,
+                strict_spec,
+                no_rollback,
+                json,
+            }),
+        },
         Commands::Gate { action } => match action {
             GateAction::PreTool => cmd_gate::run_gate_pre_tool(),
             GateAction::Stop {
@@ -577,6 +854,32 @@ fn main() -> ExitCode {
         Commands::Toolchain { action } => match action {
             ToolchainAction::Status { json } => cmd_toolchain::run_toolchain_status(json),
             ToolchainAction::Targets { json } => cmd_toolchain::run_toolchain_targets(json),
+            ToolchainAction::Install {
+                profile,
+                zero_llvm,
+                dir,
+                cellos_system,
+                bundle,
+                url,
+                sha256,
+                dry_run,
+                json,
+            } => cmd_toolchain::run_toolchain_install(
+                profile,
+                zero_llvm,
+                dir,
+                cellos_system,
+                bundle,
+                url,
+                sha256,
+                dry_run,
+                json,
+            ),
+            ToolchainAction::Pack {
+                source_dir,
+                out,
+                json,
+            } => cmd_toolchain::run_toolchain_pack(source_dir, out, json),
         },
         Commands::ZigLd {
             target,
@@ -1356,5 +1659,299 @@ mod tests {
                 .code,
             "PartialNotAdmitted"
         );
+    }
+
+    #[test]
+    fn pce_v2_sign_and_verify_bin_detects_single_byte_code_tamper() {
+        use cellproof_core::binary::TargetTriple;
+        use cellproof_core::vacuity_ast::ContractSpec;
+        use cellproof_engine::compiler::{
+            build_and_verify, ArtifactKind, BuildAndVerifyOpts, BuildMode, BuildRequest,
+            CompilerBackend,
+        };
+        use cellproof_engine::runner::local::LocalSandboxedRunner;
+        use cellproof_engine::runner::{CommandRunner, RunnerLimits};
+
+        let runner = LocalSandboxedRunner::new();
+        if !runner.tool_available("rustc") {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("pce_demo.rs");
+        let spec = tmp.path().join("pce_demo.spec.toml");
+        std::fs::write(
+            &src,
+            "#[no_mangle]\npub extern \"C\" fn inc_pce(x: u64) -> u64 { x.wrapping_add(1) }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &spec,
+            "function = \"inc_pce\"\nreturn_type = \"u64\"\nrequires = \"x <= 1000\"\nensures = \"result == x + 1\"\n[params]\nx = \"u64\"\n",
+        )
+        .unwrap();
+
+        let (report, _rec) = build_and_verify(
+            &runner,
+            &BuildAndVerifyOpts {
+                build: BuildRequest {
+                    language: String::from("rust"),
+                    entry_path: src,
+                    targets: vec![TargetTriple::host_default()],
+                    kind: ArtifactKind::SharedLib,
+                    mode: BuildMode::FastNative,
+                    backend: CompilerBackend::Auto,
+                    strict_zero_llvm: false,
+                    release: true,
+                    out_dir: tmp.path().join("dist"),
+                    limits: RunnerLimits::default(),
+                },
+                contract: Some(ContractSpec {
+                    function: String::from("inc_pce"),
+                    params: std::collections::BTreeMap::from([(
+                        String::from("x"),
+                        String::from("u64"),
+                    )]),
+                    requires_expr: String::from("x <= 1000"),
+                    ensures_expr: String::from("result == x + 1"),
+                }),
+                param_order: vec![String::from("x")],
+                return_type: String::from("u64"),
+                spec_path: Some(spec),
+                strict_spec: true,
+                verify_source: false,
+                source_optional: true,
+                verify_binary: true,
+                embed_cprf: true,
+                project_root: tmp.path().to_path_buf(),
+            },
+        );
+        assert!(report.ok, "build_and_verify failed: {:?}", report.errors);
+        let bin_path = PathBuf::from(&report.artifacts[0].artifact_path);
+
+        // Create encrypted Ed25519 key + trusted pubkey
+        let seed = [0x99u8; 32];
+        let sk = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let pk = sk.verifying_key().to_bytes();
+        let pass = "cellproof-pce-test-pass";
+        let env_var = "CELLPROOF_TEST_PCE_PASS_V050";
+        std::env::set_var(env_var, pass);
+        let key_path = tmp.path().join("pce.key.enc");
+        let pub_path = tmp.path().join("maintainer.pub");
+        std::fs::write(
+            &key_path,
+            cmd_lock::encrypt_signing_seed(&seed, &pk, pass).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            &pub_path,
+            format!("{}\n", cellproof_core::receipt::hex_encode(&pk)),
+        )
+        .unwrap();
+
+        let signed_path = tmp.path().join("inc_pce.signed.so");
+        let sign_val = cmd_binary::sign_binary_file(&cmd_binary::SignBinOpts {
+            binary: bin_path,
+            receipt: None,
+            out: Some(signed_path.clone()),
+            key: Some(key_path),
+            passphrase_env: Some(String::from(env_var)),
+            passphrase_stdin: false,
+            json: true,
+        })
+        .unwrap();
+        assert_eq!(sign_val["ok"].as_bool(), Some(true));
+        assert_eq!(sign_val["format"].as_str(), Some("cprf-v2-signed-pce"));
+        assert_eq!(sign_val["assurance_level"].as_str(), Some("V3"));
+
+        // CellOS Loader exec gate & `cellproof receipt` both pass on untampered binary
+        let ver_val =
+            cmd_binary::verify_binary_pce_file(&signed_path, &pub_path, Some("V3"), false).unwrap();
+        assert_eq!(ver_val["pce_v2_verified"].as_bool(), Some(true));
+
+        let rec_val = cmd_receipt::check_receipt_target(
+            &signed_path,
+            tmp.path(),
+            None,
+            Some(&pub_path),
+            Some("V3"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(rec_val["format"].as_str(), Some("cprf-v2-signed-pce"));
+        assert_eq!(rec_val["pce_v2_verified"].as_bool(), Some(true));
+
+        // Flip 1 byte in an executable PT_LOAD / .text region and verify fail-closed CodeImageTampered
+        let mut tampered = std::fs::read(&signed_path).unwrap();
+        let sym = cellproof_core::binary::extract_binary_function(&tampered, "inc_pce").unwrap();
+        let pos = tampered
+            .windows(sym.bytes.len())
+            .position(|w| w == sym.bytes)
+            .expect("function bytes located in signed binary");
+        tampered[pos] ^= 0x01;
+        std::fs::write(&signed_path, &tampered).unwrap();
+
+        let err_verify =
+            cmd_binary::verify_binary_pce_file(&signed_path, &pub_path, Some("V3"), false)
+                .unwrap_err();
+        assert!(
+            err_verify.contains("CodeImageTampered"),
+            "expected CodeImageTampered, got: {err_verify}"
+        );
+        let err_receipt = cmd_receipt::check_receipt_target(
+            &signed_path,
+            tmp.path(),
+            None,
+            Some(&pub_path),
+            Some("V3"),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err_receipt.contains("CodeImageTampered"),
+            "expected CodeImageTampered from receipt, got: {err_receipt}"
+        );
+    }
+
+    #[test]
+    fn toolchain_cli_dry_run_and_bundle_install_roundtrip() {
+        use cellproof_engine::runner::local::LocalSandboxedRunner;
+        use cellproof_engine::toolchain_pack::{
+            install_toolchain_pack, pack_toolchain_bundle, ToolchainInstallOpts, ToolchainProfile,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dry_dir = tmp.path().join("dry");
+        assert_eq!(
+            cmd_toolchain::run_toolchain_install(
+                String::from("zero-llvm"),
+                true,
+                Some(dry_dir.clone()),
+                false,
+                None,
+                None,
+                None,
+                true,
+                true,
+            ),
+            ExitCode::SUCCESS
+        );
+        assert!(!dry_dir.exists(), "dry-run must not write files");
+
+        // Pack a portable Zero-LLVM bundle and install it with SHA-256 enforcement
+        let runner = LocalSandboxedRunner::new();
+        let stage = tmp.path().join("stage");
+        std::fs::create_dir_all(stage.join("bin")).unwrap();
+        std::fs::write(stage.join("bin/tcc"), "#!/bin/sh\necho tcc-fake\n").unwrap();
+        let archive = tmp.path().join("pack.tar.gz");
+        let (sha, count) = pack_toolchain_bundle(&stage, &archive, &runner).unwrap();
+        assert_eq!(count, 1);
+
+        let dest = tmp.path().join("installed");
+        let rep = install_toolchain_pack(
+            &ToolchainInstallOpts {
+                profile: ToolchainProfile::ZeroLlvm,
+                explicit_dir: Some(dest.clone()),
+                cellos_system: false,
+                bundle: Some(archive.clone()),
+                url: None,
+                expected_sha256: Some(sha),
+                dry_run: false,
+            },
+            &runner,
+        )
+        .unwrap();
+        assert!(rep.ok);
+        assert!(dest.join("bin/tcc").is_file());
+        assert!(dest.join("toolchain-pack.toml").is_file());
+        assert!(dest.join("env.sh").is_file());
+        assert!(dest.join("env.ps1").is_file());
+
+        // Mismatched digest must fail closed
+        let bad = install_toolchain_pack(
+            &ToolchainInstallOpts {
+                profile: ToolchainProfile::ZeroLlvm,
+                explicit_dir: Some(tmp.path().join("bad_dest")),
+                cellos_system: false,
+                bundle: Some(archive),
+                url: None,
+                expected_sha256: Some("0".repeat(64)),
+                dry_run: false,
+            },
+            &runner,
+        )
+        .unwrap_err();
+        assert!(bad.contains("BundleDigestMismatch"), "got: {bad}");
+    }
+
+    #[test]
+    fn cegis_diagnose_cli_outputs_structured_repair_packet() {
+        use cellproof_engine::cegis::CegisFailureClass;
+        use cellproof_engine::runner::local::LocalSandboxedRunner;
+        use cellproof_engine::runner::{CommandRunner, CommandSpec, RunStatus, RunnerLimits};
+
+        let runner = LocalSandboxedRunner::new();
+        if !runner.tool_available("rustc") {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("buggy.rs");
+        let spec = tmp.path().join("buggy.spec.toml");
+        let bin = tmp.path().join("libbuggy.so");
+        std::fs::write(
+            &src,
+            "#[no_mangle]\npub extern \"C\" fn calc_fee(x: u64) -> u64 { if x == 77 { 0 } else { x.wrapping_add(1) } }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &spec,
+            "function = \"calc_fee\"\nlanguage = \"rust\"\nreturn_type = \"u64\"\nrequires = \"x <= 1000\"\nensures = \"result == x + 1\"\n[params]\nx = \"u64\"\n",
+        )
+        .unwrap();
+
+        let compile = runner.run(
+            &CommandSpec::new(
+                "rustc",
+                [
+                    "--crate-type=cdylib",
+                    "-C",
+                    "opt-level=2",
+                    "-o",
+                    &bin.to_string_lossy(),
+                    &src.to_string_lossy(),
+                ],
+            ),
+            &RunnerLimits::default(),
+        );
+        assert_eq!(compile.status, RunStatus::Success, "{}", compile.stderr);
+
+        let packet = cmd_cegis::execute_cegis_diagnose_with_runner(
+            &runner,
+            &cmd_cegis::CegisDiagnoseCliOpts {
+                entry: src,
+                spec,
+                binary: Some(bin),
+                lock: None,
+                pubkey: None,
+                lang: Some(String::from("rust")),
+                function: Some(String::from("calc_fee")),
+                strict_spec: true,
+                iteration: 1,
+                max_iters: 5,
+                json: true,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(packet.status, CegisFailureClass::Counterexample);
+        assert!(!packet.counterexamples.is_empty());
+        assert_eq!(
+            packet.counterexamples[0]
+                .inputs
+                .get("x")
+                .map(String::as_str),
+            Some("77")
+        );
+        assert!(!packet.repair_directives.is_empty());
+        assert!(!packet.forbidden_mutations.is_empty());
     }
 }

@@ -12,6 +12,7 @@
 pub mod adapters;
 pub mod binary_verify;
 pub mod bundle_guard;
+pub mod cegis;
 pub mod compiler;
 pub mod freshness;
 pub mod lean_replay;
@@ -19,4 +20,5 @@ pub mod manual_fallback;
 pub mod mutation_sanity;
 pub mod qfbv_solver;
 pub mod runner;
+pub mod toolchain_pack;
 pub mod vacuity_smt;

@@ -13,6 +13,7 @@ extern crate alloc;
 pub mod anticheat;
 pub mod binary;
 pub mod lexer;
+pub mod pce;
 pub mod receipt;
 pub mod spec_guard;
 pub mod subsets;

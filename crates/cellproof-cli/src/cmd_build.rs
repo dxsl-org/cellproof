@@ -12,7 +12,8 @@ use std::process::ExitCode;
 use cellproof_core::binary::{
     extract_binary_proof_note, is_compiled_binary_language, TargetTriple,
 };
-use cellproof_core::receipt::hex_decode_exact;
+use cellproof_core::pce::sign_binary_pce_v2;
+use cellproof_core::receipt::{hex_decode_exact, unpack_elf_note};
 use cellproof_core::vacuity_ast::ContractSpec;
 use cellproof_core::wire::{BuildJobRequest, VerifyLanguage, VerifyVerdict};
 use cellproof_engine::compiler::{
@@ -25,7 +26,10 @@ use cellproof_engine::runner::local::LocalSandboxedRunner;
 use cellproof_engine::runner::wsl::WslRunner;
 use cellproof_engine::runner::{CommandRunner, RunnerLimits};
 
-use crate::cmd_lock::verify_lock_file;
+use ed25519_dalek::SigningKey;
+
+use crate::cmd_binary::resign_macho_adhoc_if_needed;
+use crate::cmd_lock::{unlock_signing_key, verify_lock_file};
 use crate::cmd_scan::infer_language;
 use crate::cmd_verify::load_spec_toml;
 
@@ -39,6 +43,10 @@ pub struct BuildCliOpts {
     pub backend: String,
     pub strict_zero_llvm: bool,
     pub release: bool,
+    pub sign: bool,
+    pub key: Option<PathBuf>,
+    pub passphrase_env: Option<String>,
+    pub passphrase_stdin: bool,
     pub spec: Option<PathBuf>,
     pub lock: Option<PathBuf>,
     pub pubkey: Option<PathBuf>,
@@ -214,6 +222,7 @@ fn run_build_via_daemon(
     targets: &[TargetTriple],
     is_shared: bool,
     zero_llvm: bool,
+    signing_key: Option<&SigningKey>,
 ) -> Result<serde_json::Value, String> {
     let client = if let Some(dir) = &opts.watch_dir {
         Cpw1Client::watch_dir(dir.clone())
@@ -256,10 +265,35 @@ fn run_build_via_daemon(
             rep.artifact_name.clone()
         });
         let mut cprf_valid = false;
+        let mut pce_v2_signed = false;
         if !rep.artifact_bytes.is_empty() {
-            std::fs::write(&out_file, &rep.artifact_bytes)
-                .map_err(|e| format!("write {}: {e}", out_file.display()))?;
-            cprf_valid = extract_binary_proof_note(&rep.artifact_bytes).is_some();
+            let note_v1 = extract_binary_proof_note(&rep.artifact_bytes);
+            cprf_valid = note_v1.is_some();
+            if ok {
+                if let Some(sk) = signing_key {
+                    let raw_v1 = note_v1.ok_or_else(|| {
+                        format!(
+                            "MissingProofNote: daemon artifact for {} lacks embedded CPRF v1 note",
+                            target.canonical_slug()
+                        )
+                    })?;
+                    let summary = unpack_elf_note(&raw_v1).map_err(|e| e.to_string())?;
+                    let signed =
+                        sign_binary_pce_v2(&rep.artifact_bytes, &summary, sk).map_err(|e| {
+                            format!("CPRF v2 sign failed for {}: {e}", target.canonical_slug())
+                        })?;
+                    std::fs::write(&out_file, &signed)
+                        .map_err(|e| format!("write {}: {e}", out_file.display()))?;
+                    resign_macho_adhoc_if_needed(&out_file, &signed);
+                    pce_v2_signed = true;
+                } else {
+                    std::fs::write(&out_file, &rep.artifact_bytes)
+                        .map_err(|e| format!("write {}: {e}", out_file.display()))?;
+                }
+            } else {
+                std::fs::write(&out_file, &rep.artifact_bytes)
+                    .map_err(|e| format!("write {}: {e}", out_file.display()))?;
+            }
         }
         results.push(serde_json::json!({
             "target": target.canonical_slug(),
@@ -267,6 +301,7 @@ fn run_build_via_daemon(
             "assurance": rep.assurance.as_str(),
             "artifact_path": out_file.to_string_lossy().replace('\\', "/"),
             "cprf_embedded": cprf_valid,
+            "pce_v2_signed": pce_v2_signed,
             "elapsed_ms": rep.elapsed_ms,
             "summary": rep.summary,
         }));
@@ -350,9 +385,32 @@ pub fn run_build(opts: BuildCliOpts) -> ExitCode {
     let zero_llvm_hint =
         opts.strict_zero_llvm || backend.is_zero_llvm() || effective_mode == BuildMode::FastNative;
 
+    let signing_key = if opts.sign {
+        match unlock_signing_key(
+            opts.key.as_deref(),
+            opts.passphrase_env.as_deref(),
+            opts.passphrase_stdin,
+        ) {
+            Ok(sk) => Some(sk),
+            Err(e) => {
+                eprintln!("cellproof build --sign: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        None
+    };
+
     if opts.runner.eq_ignore_ascii_case("daemon") {
         let is_shared = cellproof_engine::compiler::detect_is_shared_lib(&opts.entry, &lang, kind);
-        return match run_build_via_daemon(&opts, &lang, &targets, is_shared, zero_llvm_hint) {
+        return match run_build_via_daemon(
+            &opts,
+            &lang,
+            &targets,
+            is_shared,
+            zero_llvm_hint,
+            signing_key.as_ref(),
+        ) {
             Ok(val) => {
                 if opts.json {
                     println!("{}", serde_json::to_string_pretty(&val).unwrap());
@@ -431,7 +489,7 @@ pub fn run_build(opts: BuildCliOpts) -> ExitCode {
         (None, Vec::new(), String::from("u64"))
     };
 
-    let (report, receipt_opt) = build_and_verify(
+    let (mut report, mut receipt_opt) = build_and_verify(
         runner.as_ref(),
         &BuildAndVerifyOpts {
             build: BuildRequest {
@@ -474,8 +532,14 @@ pub fn run_build(opts: BuildCliOpts) -> ExitCode {
         }
         let is_shared =
             cellproof_engine::compiler::detect_is_shared_lib(&offload_opts.entry, &lang, kind);
-        return match run_build_via_daemon(&offload_opts, &lang, &targets, is_shared, zero_llvm_hint)
-        {
+        return match run_build_via_daemon(
+            &offload_opts,
+            &lang,
+            &targets,
+            is_shared,
+            zero_llvm_hint,
+            signing_key.as_ref(),
+        ) {
             Ok(val) => {
                 if offload_opts.json {
                     println!("{}", serde_json::to_string_pretty(&val).unwrap());
@@ -496,6 +560,49 @@ pub fn run_build(opts: BuildCliOpts) -> ExitCode {
                 ExitCode::from(1)
             }
         };
+    }
+
+    if let Some(sk) = &signing_key {
+        if report.ok {
+            for art in &mut report.artifacts {
+                let art_path = PathBuf::from(&art.artifact_path);
+                match std::fs::read(&art_path)
+                    .map_err(|e| format!("read {}: {e}", art_path.display()))
+                    .and_then(|bytes| {
+                        let note_v1 = extract_binary_proof_note(&bytes).ok_or_else(|| {
+                            format!(
+                                "MissingProofNote: {} has no embedded CPRF v1 note to sign",
+                                art_path.display()
+                            )
+                        })?;
+                        let summary = unpack_elf_note(&note_v1).map_err(|e| e.to_string())?;
+                        sign_binary_pce_v2(&bytes, &summary, sk).map_err(|e| e.to_string())
+                    }) {
+                    Ok(signed) => {
+                        if let Err(e) = std::fs::write(&art_path, &signed) {
+                            report.ok = false;
+                            report
+                                .errors
+                                .push(format!("write signed {}: {e}", art_path.display()));
+                        } else {
+                            resign_macho_adhoc_if_needed(&art_path, &signed);
+                            let signed_sha = cellproof_core::receipt::sha256_hex(&signed);
+                            art.artifact_sha256 = signed_sha.clone();
+                            if let Some(ref mut rec) = receipt_opt {
+                                if rec.artifact_path.as_deref() == Some(art.artifact_path.as_str())
+                                {
+                                    rec.artifact_sha256 = Some(signed_sha);
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        report.ok = false;
+                        report.errors.push(format!("CPRF v2 sign failed: {e}"));
+                    }
+                }
+            }
+        }
     }
 
     if let (Some(out_p), Some(receipt)) = (&opts.receipt_out, &receipt_opt) {
