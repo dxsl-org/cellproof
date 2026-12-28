@@ -367,6 +367,15 @@ impl VerifierAdapter for EsbmcAdapter {
             .to_string();
         match outcome.status {
             RunStatus::ToolUnavailable => {
+                if let Ok(res) = crate::source_qfbv::verify_source_function_qfbv(
+                    &src_text,
+                    lang,
+                    ctx,
+                    &vac,
+                    weak_warning.clone(),
+                ) {
+                    return res;
+                }
                 return AdapterVerifyResult::blocked(
                     AdapterStatus::ToolUnavailable,
                     "esbmc",

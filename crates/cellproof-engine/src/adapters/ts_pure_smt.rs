@@ -246,11 +246,22 @@ impl VerifierAdapter for TsPureSmtAdapter {
             match translate_pure_ts_body_to_smt(&stripped, &ctx.function_name, &contract.params) {
                 Ok(s) => s,
                 Err(e) => {
+                    let mut merged_ctx = ctx.clone();
+                    merged_ctx.contract = contract.clone();
+                    if let Ok(res) = crate::source_qfbv::verify_source_function_qfbv(
+                        &ts_text,
+                        "typescript",
+                        &merged_ctx,
+                        &vac,
+                        weak_warning.clone(),
+                    ) {
+                        return res;
+                    }
                     return AdapterVerifyResult::blocked(
                         AdapterStatus::SubsetRefused,
                         "ts-pure-smt",
                         e,
-                    )
+                    );
                 }
             };
         let decls = match build_param_declarations(&contract.params) {
@@ -290,6 +301,17 @@ impl VerifierAdapter for TsPureSmtAdapter {
             .trim()
             .to_string();
         if outcome.status == RunStatus::ToolUnavailable {
+            let mut merged_ctx = ctx.clone();
+            merged_ctx.contract = contract.clone();
+            if let Ok(res) = crate::source_qfbv::verify_source_function_qfbv(
+                &ts_text,
+                "typescript",
+                &merged_ctx,
+                &vac,
+                weak_warning.clone(),
+            ) {
+                return res;
+            }
             return AdapterVerifyResult::blocked(AdapterStatus::ToolUnavailable, "z3", combined);
         }
         let first_line = outcome.stdout.lines().next().unwrap_or("").trim();

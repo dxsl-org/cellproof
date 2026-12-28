@@ -25,10 +25,35 @@ use serde::Deserialize;
 use crate::cmd_lock::verify_lock_file;
 use crate::cmd_scan::infer_language;
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
+pub struct SpecFunctionDoc {
+    pub function: String,
+    #[serde(default = "default_ret_ty")]
+    pub return_type: String,
+    #[serde(default = "default_true")]
+    pub requires: String,
+    #[serde(default = "default_true")]
+    pub ensures: String,
+    #[serde(default)]
+    pub params: BTreeMap<String, String>,
+    #[serde(default)]
+    pub param_order: Vec<String>,
+    pub lean_model: Option<PathBuf>,
+    pub theorem: Option<String>,
+    #[serde(default)]
+    pub theorems: Vec<String>,
+    pub v4_spec: Option<PathBuf>,
+    pub v4_spec_sha256: Option<String>,
+    pub v4_proof: Option<PathBuf>,
+    #[serde(default = "default_unwind")]
+    pub unwind: u32,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct SpecTomlDoc {
     pub target: Option<String>,
     pub language: Option<String>,
+    pub entry: Option<PathBuf>,
     pub function: Option<String>,
     #[serde(default = "default_ret_ty")]
     pub return_type: String,
@@ -51,6 +76,8 @@ pub struct SpecTomlDoc {
     pub v4_proof: Option<PathBuf>,
     #[serde(default = "default_unwind")]
     pub unwind: u32,
+    #[serde(default)]
+    pub functions: Vec<SpecFunctionDoc>,
 }
 
 fn default_ret_ty() -> String {
@@ -63,6 +90,120 @@ fn default_unwind() -> u32 {
     16
 }
 
+fn extract_inline_table_keys(line: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    let Some(lb) = line.find('{') else {
+        return keys;
+    };
+    let Some(rb) = line.rfind('}') else {
+        return keys;
+    };
+    if rb <= lb {
+        return keys;
+    }
+    for part in line[lb + 1..rb].split(',') {
+        if let Some((k, _)) = part.split_once('=') {
+            let trimmed = k.trim().trim_matches('"').trim_matches('\'');
+            if !trimmed.is_empty() {
+                keys.push(trimmed.to_string());
+            }
+        }
+    }
+    keys
+}
+
+/// Extract declaration-order parameter keys for each `[[functions]]` entry in a multi-function `.spec.toml`.
+fn extract_multi_fn_param_orders(raw_toml: &str) -> Vec<Vec<String>> {
+    let mut out: Vec<Vec<String>> = Vec::new();
+    let mut in_fn = false;
+    let mut in_fn_params = false;
+    for raw in raw_toml.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line == "[[functions]]" {
+            out.push(Vec::new());
+            in_fn = true;
+            in_fn_params = false;
+            continue;
+        }
+        if line.starts_with('[') {
+            in_fn_params = in_fn && line == "[functions.params]";
+            if line.starts_with("[[") && line != "[[functions]]" {
+                in_fn = false;
+            }
+            continue;
+        }
+        if in_fn && !in_fn_params && line.starts_with("params") && line.contains('{') {
+            if let Some(last) = out.last_mut() {
+                *last = extract_inline_table_keys(line);
+            }
+            continue;
+        }
+        if in_fn_params {
+            if let Some((k, _)) = line.split_once('=') {
+                let key = k.trim().trim_matches('"').trim_matches('\'');
+                if !key.is_empty() {
+                    if let Some(last) = out.last_mut() {
+                        if !last.iter().any(|x| x == key) {
+                            last.push(key.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+impl SpecTomlDoc {
+    /// Resolve all functions declared in this `.spec.toml` (`[[functions]]` if present,
+    /// otherwise the single top-level contract), optionally filtering by `--fn <name>`.
+    pub fn resolved_functions(
+        &self,
+        fn_override: Option<&str>,
+    ) -> Result<Vec<SpecFunctionDoc>, String> {
+        if !self.functions.is_empty() {
+            if let Some(wanted) = fn_override {
+                let found: Vec<SpecFunctionDoc> = self
+                    .functions
+                    .iter()
+                    .filter(|f| f.function == wanted)
+                    .cloned()
+                    .collect();
+                if found.is_empty() {
+                    return Err(format!(
+                        "function '{wanted}' not found in [[functions]] of spec"
+                    ));
+                }
+                return Ok(found);
+            }
+            return Ok(self.functions.clone());
+        }
+        let fn_name = fn_override
+            .map(String::from)
+            .or_else(|| self.function.clone())
+            .or_else(|| self.target.clone())
+            .unwrap_or_else(|| String::from("main"));
+        Ok(vec![SpecFunctionDoc {
+            function: fn_name,
+            return_type: self.return_type.clone(),
+            requires: self.requires.clone(),
+            ensures: self.ensures.clone(),
+            params: self.params.clone(),
+            param_order: self.param_order.clone(),
+            lean_model: self.lean_model.clone(),
+            theorem: self.theorem.clone(),
+            theorems: self.theorems.clone(),
+            v4_spec: self.v4_spec.clone(),
+            v4_spec_sha256: self.v4_spec_sha256.clone(),
+            v4_proof: self.v4_proof.clone(),
+            unwind: self.unwind,
+        }])
+    }
+}
+
 pub fn load_spec_toml(path: &Path) -> Result<SpecTomlDoc, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read spec {}: {e}", path.display()))?;
@@ -70,6 +211,16 @@ pub fn load_spec_toml(path: &Path) -> Result<SpecTomlDoc, String> {
         .map_err(|e| format!("malformed spec TOML {}: {e}", path.display()))?;
     if doc.param_order.is_empty() && !doc.params.is_empty() {
         doc.param_order = extract_toml_params_key_order(&text);
+    }
+    if !doc.functions.is_empty() {
+        let per_fn_orders = extract_multi_fn_param_orders(&text);
+        for (idx, f) in doc.functions.iter_mut().enumerate() {
+            if f.param_order.is_empty() {
+                if let Some(ord) = per_fn_orders.get(idx) {
+                    f.param_order = ord.clone();
+                }
+            }
+        }
     }
     Ok(doc)
 }
@@ -126,8 +277,16 @@ pub fn execute_verify_with_runner(
     runner: &dyn CommandRunner,
     opts: &VerifyCliOpts,
 ) -> Result<AdapterVerifyResult, String> {
+    execute_verify_with_runner_in_root(runner, opts, Path::new("."))
+}
+
+pub fn execute_verify_with_runner_in_root(
+    runner: &dyn CommandRunner,
+    opts: &VerifyCliOpts,
+    root: &Path,
+) -> Result<AdapterVerifyResult, String> {
     if let Some(lock_path) = &opts.lock {
-        verify_lock_file(lock_path, opts.pubkey.as_deref(), None, Path::new("."))?;
+        verify_lock_file(lock_path, opts.pubkey.as_deref(), None, root)?;
     }
     let spec_doc = load_spec_toml(&opts.spec)?;
     let entry_is_binary = std::fs::read(&opts.entry)
@@ -147,7 +306,7 @@ pub fn execute_verify_with_runner(
                 None
             }
         })
-        .or(spec_doc.language)
+        .or_else(|| spec_doc.language.clone())
         .or_else(|| infer_language(&opts.entry).map(String::from))
         .ok_or_else(|| format!("cannot determine language for {}", opts.entry.display()))?;
     if opts.binary.is_some() && !entry_is_binary && !is_compiled_binary_language(&lang) {
@@ -155,161 +314,222 @@ pub fn execute_verify_with_runner(
             "SourceOnlyLanguage: '--binary' is not supported for '{lang}' (binary verification applies only to rust, zig, c, cpp)"
         ));
     }
-    let fn_name = opts
-        .function
-        .clone()
-        .or(spec_doc.function)
-        .or(spec_doc.target.clone())
+    let resolved_fns = spec_doc.resolved_functions(opts.function.as_deref())?;
+    let primary_fn_name = resolved_fns
+        .first()
+        .map(|f| f.function.clone())
         .unwrap_or_else(|| String::from("main"));
 
-    let mut effective_param_order = spec_doc.param_order.clone();
-    if !entry_is_binary && opts.entry.is_file() {
-        if let Ok(src_text) = std::fs::read_to_string(&opts.entry) {
-            let src_order = extract_function_param_order(&src_text, &lang, &fn_name);
+    let mut aggregate_obligations = Vec::new();
+    let mut min_rank = u8::MAX;
+    let mut last_tool = String::from("cellproof");
+    let mut last_ver = String::from(env!("CARGO_PKG_VERSION"));
+    let mut last_raw = String::new();
+    let mut last_weak: Option<String> = None;
+    let mut artifact_path: Option<String> = None;
+    let mut artifact_sha256: Option<String> = None;
+    let mut final_status = AdapterStatus::Proved;
+
+    let src_text_opt = (!entry_is_binary && opts.entry.is_file())
+        .then(|| std::fs::read_to_string(&opts.entry).ok())
+        .flatten();
+
+    for fspec in &resolved_fns {
+        let mut effective_param_order = fspec.param_order.clone();
+        if let Some(src_text) = &src_text_opt {
+            let src_order = extract_function_param_order(src_text, &lang, &fspec.function);
             if !src_order.is_empty() {
                 effective_param_order = src_order;
             }
         }
-    }
 
-    let contract = ContractSpec {
-        function: fn_name.clone(),
-        params: spec_doc.params,
-        requires_expr: spec_doc.requires,
-        ensures_expr: spec_doc.ensures,
-    };
+        let contract = ContractSpec {
+            function: fspec.function.clone(),
+            params: fspec.params.clone(),
+            requires_expr: fspec.requires.clone(),
+            ensures_expr: fspec.ensures.clone(),
+        };
 
-    let ctx = VerifyRequestContext {
-        language: lang.clone(),
-        entry_file: opts.entry.clone(),
-        function_name: fn_name.clone(),
-        contract: contract.clone(),
-        param_order: effective_param_order.clone(),
-        return_type: spec_doc.return_type.clone(),
-        strict_spec: opts.strict_spec,
-        unwind: spec_doc.unwind,
-        lean_model_path: spec_doc.lean_model,
-        theorem_name: spec_doc.theorem.clone(),
-        v4_spec_path: spec_doc.v4_spec,
-        v4_spec_sha256: spec_doc.v4_spec_sha256,
-        v4_proof_path: spec_doc.v4_proof,
-        x86_lean_pkg_dir: None,
-        binary_artifact: opts.binary.clone(),
-        limits: RunnerLimits::default(),
-    };
+        let ctx = VerifyRequestContext {
+            language: lang.clone(),
+            entry_file: opts.entry.clone(),
+            function_name: fspec.function.clone(),
+            contract: contract.clone(),
+            param_order: effective_param_order.clone(),
+            return_type: fspec.return_type.clone(),
+            strict_spec: opts.strict_spec,
+            unwind: fspec.unwind,
+            lean_model_path: fspec.lean_model.clone(),
+            theorem_name: fspec.theorem.clone(),
+            v4_spec_path: fspec.v4_spec.clone(),
+            v4_spec_sha256: fspec.v4_spec_sha256.clone(),
+            v4_proof_path: fspec.v4_proof.clone(),
+            x86_lean_pkg_dir: None,
+            binary_artifact: opts.binary.clone(),
+            limits: RunnerLimits::default(),
+        };
 
-    let mut res = AdapterRegistry::verify(runner, &ctx);
+        let mut res = AdapterRegistry::verify(runner, &ctx);
 
-    // Wire `manual_fallback` (`residuals.toml` + `.manual.lean`) when SubsetRefused + --allow-partial.
-    if res.status == AdapterStatus::SubsetRefused && opts.allow_partial {
-        let residuals_path = resolve_companion_path(
-            opts.residuals.clone().or(spec_doc.residuals.clone()),
-            &opts.spec,
-        );
-        let manual_lean_path = resolve_companion_path(
-            opts.manual_lean.clone().or(spec_doc.manual_lean.clone()),
-            &opts.spec,
-        );
-        if residuals_path.is_some() || manual_lean_path.is_some() {
-            let mut theorem_list: Vec<String> = spec_doc.theorems.clone();
-            if theorem_list.is_empty() {
-                if let Some(th) = spec_doc.theorem.clone() {
-                    theorem_list.push(th);
-                }
-            }
-            let theorem_refs: Vec<&str> = theorem_list.iter().map(String::as_str).collect();
-            let root = Path::new(".");
-            let fb = verify_with_manual_fallback(
-                runner,
-                root,
-                &opts.entry,
-                &lang,
+        // Wire `manual_fallback` (`residuals.toml` + `.manual.lean`) when SubsetRefused + --allow-partial.
+        if res.status == AdapterStatus::SubsetRefused && opts.allow_partial {
+            let residuals_path = resolve_companion_path(
+                opts.residuals.clone().or(spec_doc.residuals.clone()),
                 &opts.spec,
-                &contract,
-                manual_lean_path.as_deref(),
-                &theorem_refs,
-                residuals_path.as_deref(),
-                &ctx.limits,
             );
-            if fb.status == "PartialVerified" {
-                if let Some(receipt) = fb.receipt {
-                    if let Some(out_path) = &opts.out {
-                        receipt.validate_invariants().map_err(|e| e.to_string())?;
-                        let pretty = receipt.to_pretty_json().map_err(|e| e.to_string())?;
-                        if let Some(p) = out_path.parent() {
-                            if !p.as_os_str().is_empty() {
-                                let _ = std::fs::create_dir_all(p);
-                            }
-                        }
-                        std::fs::write(out_path, pretty)
-                            .map_err(|e| format!("write receipt: {e}"))?;
+            let manual_lean_path = resolve_companion_path(
+                opts.manual_lean.clone().or(spec_doc.manual_lean.clone()),
+                &opts.spec,
+            );
+            if residuals_path.is_some() || manual_lean_path.is_some() {
+                let mut theorem_list: Vec<String> = fspec.theorems.clone();
+                if theorem_list.is_empty() {
+                    if let Some(th) = fspec.theorem.clone() {
+                        theorem_list.push(th);
                     }
-                    return Ok(AdapterVerifyResult {
-                        status: AdapterStatus::PartialVerified,
-                        assurance_level: String::from("PartialVerified"),
-                        obligations: receipt.obligations,
-                        counterexamples: Vec::new(),
-                        subset_findings: AdapterVerifyResult::format_subset_findings(
-                            &fb.subset_findings,
-                        ),
-                        verifier_tool: receipt.verifier_tool,
-                        verifier_version: receipt.verifier_version,
-                        artifact_path: receipt.artifact_path,
-                        artifact_sha256: receipt.artifact_sha256,
-                        raw_output: fb.message,
-                        weak_spec_warning: None,
-                    });
                 }
-            } else {
-                res.raw_output = format!(
-                    "{}\nmanual_fallback ({}): {}",
-                    res.raw_output, fb.status, fb.message
+                let theorem_refs: Vec<&str> = theorem_list.iter().map(String::as_str).collect();
+                let fb = verify_with_manual_fallback(
+                    runner,
+                    root,
+                    &opts.entry,
+                    &lang,
+                    &opts.spec,
+                    &contract,
+                    manual_lean_path.as_deref(),
+                    &theorem_refs,
+                    residuals_path.as_deref(),
+                    &ctx.limits,
                 );
+                if fb.status == "PartialVerified" {
+                    if let Some(receipt) = fb.receipt {
+                        if let Some(out_path) = &opts.out {
+                            receipt.validate_invariants().map_err(|e| e.to_string())?;
+                            let pretty = receipt.to_pretty_json().map_err(|e| e.to_string())?;
+                            if let Some(p) = out_path.parent() {
+                                if !p.as_os_str().is_empty() {
+                                    let _ = std::fs::create_dir_all(p);
+                                }
+                            }
+                            std::fs::write(out_path, pretty)
+                                .map_err(|e| format!("write receipt: {e}"))?;
+                        }
+                        return Ok(AdapterVerifyResult {
+                            status: AdapterStatus::PartialVerified,
+                            assurance_level: String::from("PartialVerified"),
+                            obligations: receipt.obligations,
+                            counterexamples: Vec::new(),
+                            subset_findings: AdapterVerifyResult::format_subset_findings(
+                                &fb.subset_findings,
+                            ),
+                            verifier_tool: receipt.verifier_tool,
+                            verifier_version: receipt.verifier_version,
+                            artifact_path: receipt.artifact_path,
+                            artifact_sha256: receipt.artifact_sha256,
+                            raw_output: fb.message,
+                            weak_spec_warning: None,
+                        });
+                    }
+                } else {
+                    res.raw_output = format!(
+                        "{}\nmanual_fallback ({}): {}",
+                        res.raw_output, fb.status, fb.message
+                    );
+                }
             }
         }
+
+        if let Some(bin_path) = &opts.binary {
+            if res.status == AdapterStatus::Proved {
+                let bin_res = verify_binary_b2_smt(
+                    runner,
+                    bin_path,
+                    &contract,
+                    &effective_param_order,
+                    &fspec.return_type,
+                    opts.strict_spec,
+                    None,
+                    &ctx.limits,
+                );
+                if bin_res.status != AdapterStatus::Proved {
+                    return Ok(bin_res);
+                }
+                for ob in bin_res.obligations {
+                    if !res
+                        .obligations
+                        .iter()
+                        .any(|existing| existing.obligation_id == ob.obligation_id)
+                    {
+                        res.obligations.push(ob);
+                    }
+                }
+                if bin_res.assurance_level == "V3" && res.assurance_level != "V4" {
+                    res.assurance_level = String::from("V3");
+                }
+                res.artifact_path = bin_res.artifact_path;
+                res.artifact_sha256 = bin_res.artifact_sha256;
+            }
+        }
+
+        if res.status != AdapterStatus::Proved {
+            return Ok(res);
+        }
+
+        let r = cellproof_core::receipt::assurance_code(&res.assurance_level).unwrap_or(2);
+        min_rank = min_rank.min(r);
+        last_tool = res.verifier_tool;
+        last_ver = res.verifier_version;
+        last_raw = res.raw_output;
+        if res.weak_spec_warning.is_some() {
+            last_weak = res.weak_spec_warning;
+        }
+        if res.artifact_path.is_some() {
+            artifact_path = res.artifact_path;
+            artifact_sha256 = res.artifact_sha256;
+        }
+        for ob in res.obligations {
+            if !aggregate_obligations
+                .iter()
+                .any(|e: &cellproof_core::receipt::ObligationRecord| {
+                    e.obligation_id == ob.obligation_id
+                })
+            {
+                aggregate_obligations.push(ob);
+            }
+        }
+        final_status = AdapterStatus::Proved;
     }
 
-    if let Some(bin_path) = &opts.binary {
-        if res.status == AdapterStatus::Proved {
-            let bin_res = verify_binary_b2_smt(
-                runner,
-                bin_path,
-                &contract,
-                &effective_param_order,
-                &spec_doc.return_type,
-                opts.strict_spec,
-                None,
-                &ctx.limits,
-            );
-            if bin_res.status != AdapterStatus::Proved {
-                return Ok(bin_res);
-            }
-            for ob in bin_res.obligations {
-                if !res
-                    .obligations
-                    .iter()
-                    .any(|existing| existing.obligation_id == ob.obligation_id)
-                {
-                    res.obligations.push(ob);
-                }
-            }
-            if bin_res.assurance_level == "V3" && res.assurance_level != "V4" {
-                res.assurance_level = String::from("V3");
-            }
-            res.artifact_path = bin_res.artifact_path;
-            res.artifact_sha256 = bin_res.artifact_sha256;
-        }
-    }
+    let res = AdapterVerifyResult {
+        status: final_status,
+        assurance_level: String::from(
+            cellproof_core::receipt::assurance_from_code(min_rank).unwrap_or("V2"),
+        ),
+        obligations: aggregate_obligations,
+        counterexamples: Vec::new(),
+        subset_findings: Vec::new(),
+        verifier_tool: last_tool,
+        verifier_version: last_ver,
+        artifact_path,
+        artifact_sha256,
+        raw_output: last_raw,
+        weak_spec_warning: last_weak,
+    };
 
     if let Some(out_path) = &opts.out {
         if res.status == AdapterStatus::Proved
             || (res.status == AdapterStatus::PartialVerified && opts.allow_partial)
         {
-            let root = Path::new(".");
             let closure_files = discover_source_closure(&opts.entry).map_err(|e| e.to_string())?;
             let (file_map, closure) =
                 compute_closure_digest(root, &closure_files).map_err(|e| e.to_string())?;
             let spec_sha = sha256_file(&opts.spec).map_err(|e| e.to_string())?;
+            let spec_rel = opts
+                .spec
+                .strip_prefix(root)
+                .unwrap_or(&opts.spec)
+                .to_string_lossy()
+                .replace('\\', "/");
             let proved_count = res
                 .obligations
                 .iter()
@@ -331,12 +551,12 @@ pub fn execute_verify_with_runner(
                 proved_count,
                 residual_assumptions: Vec::new(),
                 schema_version: 1,
-                smt_seed: ctx.limits.smt_seed,
+                smt_seed: RunnerLimits::default().smt_seed,
                 source_closure_sha256: closure,
                 source_files: file_map,
-                spec_path: opts.spec.to_string_lossy().replace('\\', "/"),
+                spec_path: spec_rel,
                 spec_sha256: spec_sha,
-                target_name: spec_doc.target.unwrap_or(fn_name),
+                target_name: spec_doc.target.unwrap_or(primary_fn_name),
                 total_count,
                 vacuity_passed: true,
                 verified_ratio: ratio,

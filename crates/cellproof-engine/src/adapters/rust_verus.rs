@@ -281,6 +281,15 @@ impl VerifierAdapter for VerusAdapter {
             .to_string();
         match outcome.status {
             RunStatus::ToolUnavailable => {
+                if let Ok(res) = crate::source_qfbv::verify_source_function_qfbv(
+                    &src_text,
+                    "rust",
+                    ctx,
+                    &vac,
+                    weak_warning.clone(),
+                ) {
+                    return res;
+                }
                 return AdapterVerifyResult::blocked(
                     AdapterStatus::ToolUnavailable,
                     "verus",
@@ -460,6 +469,19 @@ impl VerifierAdapter for KaniAdapter {
             .to_string();
         match outcome.status {
             RunStatus::ToolUnavailable => {
+                if let Ok(vac) = check_non_vacuous_smt(runner, &ctx.contract, &ctx.limits) {
+                    if vac.satisfiable {
+                        if let Ok(res) = crate::source_qfbv::verify_source_function_qfbv(
+                            &src_text,
+                            "rust",
+                            ctx,
+                            &vac,
+                            vac.weak_spec_warning.clone(),
+                        ) {
+                            return res;
+                        }
+                    }
+                }
                 AdapterVerifyResult::blocked(AdapterStatus::ToolUnavailable, "kani", combined)
             }
             RunStatus::Timeout | RunStatus::Cancelled => {

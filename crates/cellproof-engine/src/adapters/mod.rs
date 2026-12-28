@@ -149,7 +149,7 @@ impl AdapterRegistry {
             "binary" | "bin" | "pe64" | "macho64" | "elf64-b2" => {
                 crate::binary_verify::BinarySmtAdapter.verify(runner, ctx)
             }
-            "x86-elf-v4" | "v4" | "elf64" => {
+            "x86-elf-v4" | "arm64-v4" | "riscv64-elf-v4" | "v4" | "elf64" => {
                 if ctx.v4_spec_path.is_some() {
                     x86_elf_v4::X86ElfLeanV4Adapter.verify(runner, ctx)
                 } else {

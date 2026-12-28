@@ -549,6 +549,7 @@ pub fn run_cegis_loop(
                     contract: Some(opts.contract.clone()),
                     param_order: param_names.clone(),
                     return_type: opts.return_type.clone(),
+                    extra_contracts: Vec::new(),
                     spec_path: Some(opts.spec_path.clone()),
                     strict_spec: opts.strict_spec,
                     verify_source: false,

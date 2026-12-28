@@ -27,6 +27,7 @@ use cellproof_engine::adapters::{AdapterRegistry, AdapterStatus, VerifyRequestCo
 use cellproof_engine::bundle_guard::audit_bundle_entries;
 use cellproof_engine::compiler::{
     build_and_verify, ArtifactKind, BuildAndVerifyOpts, BuildMode, BuildRequest, CompilerBackend,
+    FunctionVerifyTarget,
 };
 use cellproof_engine::runner::local::LocalSandboxedRunner;
 use cellproof_engine::runner::{CancelToken, CommandRunner, RunnerLimits};
@@ -281,6 +282,7 @@ fn handle_cpw1_build_frame(
     let mut param_order = Vec::new();
     let mut return_type = String::from("u64");
     let mut spec_path_opt = None;
+    let mut extra_contracts: Vec<FunctionVerifyTarget> = Vec::new();
     if let Some(spec_rel) = bundle_val.get("spec_file").and_then(|v| v.as_str()) {
         let sp = tmp.path().join(spec_rel);
         if let Ok(spec_bytes) = std::fs::read(&sp) {
@@ -297,23 +299,33 @@ fn handle_cpw1_build_frame(
                 .encode()
                 .unwrap_or_default();
             }
-            if let Ok(doc) = load_spec_toml(&sp) {
-                let fn_name = if !req.function.is_empty() {
-                    req.function.clone()
-                } else {
-                    doc.function
-                        .or(doc.target)
-                        .unwrap_or_else(|| String::from("main"))
-                };
-                param_order = doc.param_order;
-                return_type = doc.return_type;
-                contract_opt = Some(ContractSpec {
-                    function: fn_name,
-                    params: doc.params,
-                    requires_expr: doc.requires,
-                    ensures_expr: doc.ensures,
-                });
-                spec_path_opt = Some(sp);
+            let fn_filter = (!req.function.is_empty()).then_some(req.function.as_str());
+            if let Ok(mut fns) = load_spec_toml(&sp).and_then(|d| d.resolved_functions(fn_filter)) {
+                if !fns.is_empty() {
+                    let first = fns.remove(0);
+                    param_order = first.param_order;
+                    return_type = first.return_type;
+                    contract_opt = Some(ContractSpec {
+                        function: first.function,
+                        params: first.params,
+                        requires_expr: first.requires,
+                        ensures_expr: first.ensures,
+                    });
+                    extra_contracts = fns
+                        .into_iter()
+                        .map(|f| FunctionVerifyTarget {
+                            contract: ContractSpec {
+                                function: f.function,
+                                params: f.params,
+                                requires_expr: f.requires,
+                                ensures_expr: f.ensures,
+                            },
+                            param_order: f.param_order,
+                            return_type: f.return_type,
+                        })
+                        .collect();
+                    spec_path_opt = Some(sp);
+                }
             }
         }
     }
@@ -359,6 +371,7 @@ fn handle_cpw1_build_frame(
             contract: contract_opt,
             param_order,
             return_type,
+            extra_contracts,
             spec_path: spec_path_opt,
             strict_spec: false,
             verify_source: req.verify_source,

@@ -177,3 +177,18 @@ Phase 1 closes six soundness and production-readiness gaps identified during the
 3. **Auto-CEGIS SDK & CLI (`crates/cellproof-engine/src/cegis.rs`, `crates/cellproof-cli/src/cmd_cegis.rs`):**
    - Emits `CegisFeedbackPacket` JSON for Haily, Omy, CellOS, Claude Code, OpenCode, and custom `CegisSynthesizer` plugins (`CommandCegisSynthesizer`, `RunnerBoundSynthesizer`, `ClosureCegisSynthesizer`).
    - `run_cegis_loop` enforces instant Layer-1 Anti-Cheat & Verifiable Subset gates before every FastNative compile + `B2` (`cellproof-qfbv-cdcl` `V3`) pass, accumulates counterexamples, emits a `ProofReceipt` upon convergence, and rolls back original source on exhaustion.
+
+---
+
+## 10. v0.6.0 Phase-4 Built-in Source Symbolic Verifier (`V2`), `CellProofRiscv64` (`V4`), & Incremental `cellproof check`
+
+1. **Multi-Language Offline Source Symbolic Verifier (`crates/cellproof-engine/src/source_qfbv.rs`):**
+   - Pure Safe-Rust (`#![forbid(unsafe_code)]`, 0 external deps) AST lexer/parser and path-sensitive symbolic executor backed by `qfbv_solver::BvSolver` (`cellproof-qfbv-cdcl`) across **Rust**, **Zig**, **C**, **C++**, **Python (`Monty`)**, and **TypeScript (`ts_pure`)**.
+   - Models fixed-width two's-complement arithmetic (with checked overflow traps on Rust, Zig, and signed C/C++, modular wrapping on `.wrapping_*`, Zig `+%/-%/*%`, and unsigned C/C++), Python floor-division `//`/`%`, widened 68-bit signed `int`/`bigint` with 66-bit envelope overflow fail-closed checks and `SafeInt53` bounds, bounded `while`/`for` loop unrolling with sound unwinding assertions, and intra-file pure helper calls (`MAX_SOURCE_CALL_DEPTH = 4`).
+   - Wired as automatic `V2` fallback across `python_monty.rs`, `ts_pure_smt.rs`, `rust_verus.rs`, `c_cpp_esbmc.rs`, and `zig_zean.rs` (for Zig without `.zean.lean`), while preserving external provers whenever installed.
+2. **Foundational `CellProofRiscv64` Lean 4 `V4` Package (`lean/cellproof-riscv64/`, `x86_elf_v4.rs`):**
+   - Adds `CellProofRiscv64.IsaSubset` (RV64IMAC state with hardwired `x0 = 0`, 32-bit sign-extending `*w` semantics, LP64 callee-saved `sp`/`s0..s11` enforcement, fail-closed `.unsupported`) and `CellProofRiscv64.Lp64Abi`.
+   - Adds `lift_riscv64_bytes_to_lean` (`RV64IM` + 16-bit `RVC` compressed instructions + branch PC resolution) and upgrades `lift_aarch64_bytes_to_lean` with `b`/`b.cond` branch lifting, giving `X86ElfLeanV4Adapter` full 3-architecture parity (`x86_64`, `aarch64`, `riscv64`).
+3. **Multi-Function `.spec.toml` (`[[functions]]`) & Incremental `cellproof check` (`cmd_verify.rs`, `compiler.rs`, `cmd_check.rs`):**
+   - Extends `SpecTomlDoc` with `[[functions]]` and `BuildAndVerifyOpts` with `extra_contracts: Vec<FunctionVerifyTarget>` so multi-function binaries/modules prove every contract and embed aggregate `proved_count`/`total_count` in `CPRF` v1/v2 notes.
+   - Adds `cellproof.toml` workspace manifest (scaffolded by `cellproof init`) and `cellproof check` with Merkle-freshness incremental proof caching (`verify_receipt_freshness` + optional `CPRF` v2 PCE verification).

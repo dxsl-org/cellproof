@@ -1177,11 +1177,19 @@ pub fn compile_single_target(
 }
 
 #[derive(Clone, Debug)]
+pub struct FunctionVerifyTarget {
+    pub contract: ContractSpec,
+    pub param_order: Vec<String>,
+    pub return_type: String,
+}
+
+#[derive(Clone, Debug)]
 pub struct BuildAndVerifyOpts {
     pub build: BuildRequest,
     pub contract: Option<ContractSpec>,
     pub param_order: Vec<String>,
     pub return_type: String,
+    pub extra_contracts: Vec<FunctionVerifyTarget>,
     pub spec_path: Option<PathBuf>,
     pub strict_spec: bool,
     pub verify_source: bool,
@@ -1231,17 +1239,29 @@ pub fn build_and_verify(
         return (report, None);
     }
 
-    // 1. Optional Source Verification
+    let mut all_contracts: Vec<FunctionVerifyTarget> = Vec::new();
+    if let Some(contract) = &opts.contract {
+        all_contracts.push(FunctionVerifyTarget {
+            contract: contract.clone(),
+            param_order: opts.param_order.clone(),
+            return_type: opts.return_type.clone(),
+        });
+    }
+    all_contracts.extend(opts.extra_contracts.clone());
+
+    // 1. Optional Source Verification (covers all specified functions)
     let mut best_assurance = String::from("V1");
-    if opts.verify_source {
-        if let Some(contract) = &opts.contract {
+    if opts.verify_source && !all_contracts.is_empty() {
+        let mut any_proved = false;
+        let mut min_rank = u8::MAX;
+        for ftarget in &all_contracts {
             let ctx = VerifyRequestContext {
                 language: opts.build.language.clone(),
                 entry_file: opts.build.entry_path.clone(),
-                function_name: contract.function.clone(),
-                contract: contract.clone(),
-                param_order: opts.param_order.clone(),
-                return_type: opts.return_type.clone(),
+                function_name: ftarget.contract.function.clone(),
+                contract: ftarget.contract.clone(),
+                param_order: ftarget.param_order.clone(),
+                return_type: ftarget.return_type.clone(),
                 strict_spec: opts.strict_spec,
                 unwind: 16,
                 lean_model_path: None,
@@ -1257,7 +1277,10 @@ pub fn build_and_verify(
             report.source_status = format!("{:?}", src_res.status);
             match src_res.status {
                 AdapterStatus::Proved => {
-                    best_assurance = src_res.assurance_level.clone();
+                    any_proved = true;
+                    let r = cellproof_core::receipt::assurance_code(&src_res.assurance_level)
+                        .unwrap_or(2);
+                    min_rank = min_rank.min(r);
                     report.obligations.extend(src_res.obligations);
                 }
                 AdapterStatus::ToolUnavailable if opts.source_optional => {
@@ -1266,12 +1289,17 @@ pub fn build_and_verify(
                 }
                 _ => {
                     report.errors.push(format!(
-                        "Source verification blocked ({:?}): {}",
-                        src_res.status, src_res.raw_output
+                        "Source verification blocked for '{}' ({:?}): {}",
+                        ftarget.contract.function, src_res.status, src_res.raw_output
                     ));
                     return (report, None);
                 }
             }
+        }
+        if any_proved {
+            best_assurance = String::from(
+                cellproof_core::receipt::assurance_from_code(min_rank).unwrap_or("V2"),
+            );
         }
     }
 
@@ -1312,32 +1340,52 @@ pub fn build_and_verify(
         let mut target_assurance = best_assurance.clone();
 
         if opts.verify_binary {
-            if let Some(contract) = &opts.contract {
-                let bin_res = verify_binary_b2_smt(
-                    runner,
-                    &out_file,
-                    contract,
-                    &opts.param_order,
-                    &opts.return_type,
-                    opts.strict_spec,
-                    Some(target),
-                    &opts.build.limits,
-                );
-                if bin_res.status != AdapterStatus::Proved {
-                    report.errors.push(format!(
-                        "[{}] binary verification failed ({:?}): {}",
-                        target.canonical_slug(),
-                        bin_res.status,
-                        bin_res.raw_output
-                    ));
+            if !all_contracts.is_empty() {
+                let mut bin_min_rank = u8::MAX;
+                let mut bin_failed = false;
+                for ftarget in &all_contracts {
+                    let bin_res = verify_binary_b2_smt(
+                        runner,
+                        &out_file,
+                        &ftarget.contract,
+                        &ftarget.param_order,
+                        &ftarget.return_type,
+                        opts.strict_spec,
+                        Some(target),
+                        &opts.build.limits,
+                    );
+                    if bin_res.status != AdapterStatus::Proved {
+                        report.errors.push(format!(
+                            "[{}] binary verification failed for '{}' ({:?}): {}",
+                            target.canonical_slug(),
+                            ftarget.contract.function,
+                            bin_res.status,
+                            bin_res.raw_output
+                        ));
+                        bin_failed = true;
+                        break;
+                    }
+                    let r = cellproof_core::receipt::assurance_code(&bin_res.assurance_level)
+                        .unwrap_or(2);
+                    bin_min_rank = bin_min_rank.min(r);
+                    for ob in bin_res.obligations {
+                        if !target_obligations
+                            .iter()
+                            .any(|e| e.obligation_id == ob.obligation_id)
+                        {
+                            target_obligations.push(ob);
+                        }
+                    }
+                }
+                if bin_failed {
                     continue;
                 }
-                if bin_res.assurance_level == "V3"
-                    || (bin_res.assurance_level == "V2" && target_assurance == "V1")
-                {
-                    target_assurance = bin_res.assurance_level.clone();
+                let bin_level =
+                    cellproof_core::receipt::assurance_from_code(bin_min_rank).unwrap_or("V2");
+                let cur_r = cellproof_core::receipt::assurance_code(&target_assurance).unwrap_or(2);
+                if bin_min_rank > cur_r {
+                    target_assurance = String::from(bin_level);
                 }
-                target_obligations.extend(bin_res.obligations);
             } else {
                 match verify_binary_b1(
                     &out_file,
@@ -1415,7 +1463,7 @@ pub fn build_and_verify(
                 vacuity_passed: true,
                 verified_ratio: 1.0,
                 verifier_tool: format!("cellproof-build+{compiler_used}"),
-                verifier_version: String::from("0.5"),
+                verifier_version: String::from("0.6"),
             };
             if let Ok(note) = receipt.pack_elf_note() {
                 if let Ok(raw) = std::fs::read(&out_file) {
@@ -1729,6 +1777,7 @@ mod tests {
                     contract: Some(contract.clone()),
                     param_order: vec![String::from("x")],
                     return_type: String::from("u64"),
+                    extra_contracts: Vec::new(),
                     spec_path: None,
                     strict_spec: false,
                     verify_source: false,
@@ -1771,6 +1820,7 @@ mod tests {
                     contract: Some(contract),
                     param_order: vec![String::from("x")],
                     return_type: String::from("u64"),
+                    extra_contracts: Vec::new(),
                     spec_path: None,
                     strict_spec: false,
                     verify_source: false,
@@ -1843,6 +1893,7 @@ mod tests {
                 contract: Some(contract),
                 param_order: vec![String::from("x")],
                 return_type: String::from("u64"),
+                extra_contracts: Vec::new(),
                 spec_path: None,
                 strict_spec: false,
                 verify_source: false,

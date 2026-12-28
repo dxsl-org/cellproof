@@ -825,12 +825,509 @@ pub fn lift_aarch64_bytes_to_lean(code: &[u8]) -> Vec<String> {
                 out.push(format!(".unsupported {off}"));
                 break;
             }
+        } else if (insn & 0xfc00_0000) == 0x1400_0000 {
+            // Unconditional `b imm26`
+            let mut imm = (insn & 0x03ff_ffff) as i32;
+            if (imm & (1 << 25)) != 0 {
+                imm |= !0x03ff_ffff;
+            }
+            let tgt_pc = (idx as i64) + i64::from(imm);
+            if tgt_pc >= 0 && (tgt_pc as usize) < count {
+                out.push(format!(".b {}", tgt_pc as usize));
+            } else {
+                out.push(format!(".unsupported {off}"));
+                break;
+            }
+        } else if (insn & 0xff00_0010) == 0x5400_0000 {
+            // Conditional `b.cond imm19`
+            let mut imm = ((insn >> 5) & 0x7ffff) as i32;
+            if (imm & (1 << 18)) != 0 {
+                imm |= !0x7ffff;
+            }
+            let tgt_pc = (idx as i64) + i64::from(imm);
+            if let Some(cc) = arm64_cond_lean((insn & 0xf) as u8) {
+                if tgt_pc >= 0 && (tgt_pc as usize) < count {
+                    out.push(format!(".bcond {cc} {}", tgt_pc as usize));
+                } else {
+                    out.push(format!(".unsupported {off}"));
+                    break;
+                }
+            } else {
+                out.push(format!(".unsupported {off}"));
+                break;
+            }
         } else {
             out.push(format!(".unsupported {off}"));
             break;
         }
     }
     out
+}
+
+const RV64_REG_NAMES: [&str; 32] = [
+    ".x0", ".x1", ".x2", ".x3", ".x4", ".x5", ".x6", ".x7", ".x8", ".x9", ".x10", ".x11", ".x12",
+    ".x13", ".x14", ".x15", ".x16", ".x17", ".x18", ".x19", ".x20", ".x21", ".x22", ".x23", ".x24",
+    ".x25", ".x26", ".x27", ".x28", ".x29", ".x30", ".x31",
+];
+
+fn rv_sext(val: u32, bits: u32) -> i64 {
+    let shift = 64 - bits;
+    ((u64::from(val) << shift) as i64) >> shift
+}
+
+#[derive(Clone, Debug)]
+enum RvDecodedOp {
+    Lean(String),
+    Jump(i64),
+    Branch(&'static str, usize, usize, i64),
+}
+
+/// Pure Safe-Rust RISC-V 64 (`RV64IMAC`: 32-bit `RV64IM` + 16-bit compressed `RVC`)
+/// machine-code lifter to `CellProofRiscv64.Instr` Lean 4 expressions.
+/// Fails closed via `.unsupported <offset>` on any unmodeled opcode (`ecall`, memory, etc.)
+/// or out-of-symbol / mid-instruction branch target.
+pub fn lift_riscv64_bytes_to_lean(code: &[u8]) -> Vec<String> {
+    if code.is_empty() || code.len() % 2 != 0 {
+        return vec![String::from(".unsupported 0")];
+    }
+    let mut decoded: Vec<(usize, RvDecodedOp)> = Vec::new();
+    let mut i = 0usize;
+    let n = code.len();
+
+    while i < n {
+        let start = i;
+        let lo16 = read_u16(code, i).unwrap_or(0);
+
+        if (lo16 & 0b11) != 0b11 {
+            // 16-bit RVC compressed instruction
+            i += 2;
+            let q = lo16 & 0b11;
+            let funct3 = (lo16 >> 13) & 0b111;
+            let rd_full = ((lo16 >> 7) & 0x1f) as usize;
+            let rs2_full = ((lo16 >> 2) & 0x1f) as usize;
+            let rdp = 8 + (((lo16 >> 7) & 0x7) as usize);
+            let rs2p = 8 + (((lo16 >> 2) & 0x7) as usize);
+
+            match (q, funct3) {
+                (0b01, 0b000) => {
+                    // c.nop / c.addi
+                    let imm =
+                        rv_sext((((lo16 >> 12) & 1) << 5 | ((lo16 >> 2) & 0x1f)) as u32, 6) as u64;
+                    if rd_full == 0 {
+                        decoded.push((start, RvDecodedOp::Lean(String::from(".nop"))));
+                    } else {
+                        decoded.push((
+                            start,
+                            RvDecodedOp::Lean(format!(
+                                ".addImm .w64 {} {} {imm}#64",
+                                RV64_REG_NAMES[rd_full], RV64_REG_NAMES[rd_full]
+                            )),
+                        ));
+                    }
+                }
+                (0b01, 0b001) if rd_full != 0 => {
+                    // c.addiw
+                    let imm =
+                        rv_sext((((lo16 >> 12) & 1) << 5 | ((lo16 >> 2) & 0x1f)) as u32, 6) as u64;
+                    decoded.push((
+                        start,
+                        RvDecodedOp::Lean(format!(
+                            ".addImm .w32 {} {} {imm}#64",
+                            RV64_REG_NAMES[rd_full], RV64_REG_NAMES[rd_full]
+                        )),
+                    ));
+                }
+                (0b01, 0b010) => {
+                    // c.li
+                    let imm =
+                        rv_sext((((lo16 >> 12) & 1) << 5 | ((lo16 >> 2) & 0x1f)) as u32, 6) as u64;
+                    decoded.push((
+                        start,
+                        RvDecodedOp::Lean(format!(".li {} {imm}#64", RV64_REG_NAMES[rd_full])),
+                    ));
+                }
+                (0b01, 0b011) if rd_full != 0 && rd_full != 2 => {
+                    // c.lui
+                    let raw = (((lo16 >> 12) & 1) << 5 | ((lo16 >> 2) & 0x1f)) as u32;
+                    let imm = (rv_sext(raw, 6) << 12) as u64;
+                    decoded.push((
+                        start,
+                        RvDecodedOp::Lean(format!(".li {} {imm}#64", RV64_REG_NAMES[rd_full])),
+                    ));
+                }
+                (0b01, 0b100) => {
+                    let sub = (lo16 >> 10) & 0b11;
+                    let shamt = u64::from(((lo16 >> 12) & 1) << 5 | ((lo16 >> 2) & 0x1f));
+                    match sub {
+                        0b00 => decoded.push((
+                            start,
+                            RvDecodedOp::Lean(format!(
+                                ".srlImm .w64 {} {} {shamt}#64",
+                                RV64_REG_NAMES[rdp], RV64_REG_NAMES[rdp]
+                            )),
+                        )),
+                        0b01 => decoded.push((
+                            start,
+                            RvDecodedOp::Lean(format!(
+                                ".sraImm .w64 {} {} {shamt}#64",
+                                RV64_REG_NAMES[rdp], RV64_REG_NAMES[rdp]
+                            )),
+                        )),
+                        0b10 => {
+                            let imm = rv_sext(shamt as u32, 6) as u64;
+                            decoded.push((
+                                start,
+                                RvDecodedOp::Lean(format!(
+                                    ".andImm {} {} {imm}#64",
+                                    RV64_REG_NAMES[rdp], RV64_REG_NAMES[rdp]
+                                )),
+                            ));
+                        }
+                        0b11 => {
+                            let bit12 = (lo16 >> 12) & 1;
+                            let f2 = (lo16 >> 5) & 0b11;
+                            let op_s = match (bit12, f2) {
+                                (0, 0b00) => Some(format!(
+                                    ".subReg .w64 {} {} {}",
+                                    RV64_REG_NAMES[rdp], RV64_REG_NAMES[rdp], RV64_REG_NAMES[rs2p]
+                                )),
+                                (0, 0b01) => Some(format!(
+                                    ".xorReg {} {} {}",
+                                    RV64_REG_NAMES[rdp], RV64_REG_NAMES[rdp], RV64_REG_NAMES[rs2p]
+                                )),
+                                (0, 0b10) => Some(format!(
+                                    ".orReg {} {} {}",
+                                    RV64_REG_NAMES[rdp], RV64_REG_NAMES[rdp], RV64_REG_NAMES[rs2p]
+                                )),
+                                (0, 0b11) => Some(format!(
+                                    ".andReg {} {} {}",
+                                    RV64_REG_NAMES[rdp], RV64_REG_NAMES[rdp], RV64_REG_NAMES[rs2p]
+                                )),
+                                (1, 0b00) => Some(format!(
+                                    ".subReg .w32 {} {} {}",
+                                    RV64_REG_NAMES[rdp], RV64_REG_NAMES[rdp], RV64_REG_NAMES[rs2p]
+                                )),
+                                (1, 0b01) => Some(format!(
+                                    ".addReg .w32 {} {} {}",
+                                    RV64_REG_NAMES[rdp], RV64_REG_NAMES[rdp], RV64_REG_NAMES[rs2p]
+                                )),
+                                _ => None,
+                            };
+                            if let Some(s) = op_s {
+                                decoded.push((start, RvDecodedOp::Lean(s)));
+                            } else {
+                                decoded.push((
+                                    start,
+                                    RvDecodedOp::Lean(format!(".unsupported {start}")),
+                                ));
+                                break;
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                (0b01, 0b101) => {
+                    // c.j imm[11|4|9:8|10|6|7|3:1|5]
+                    let u = u32::from(lo16);
+                    let imm = (((u >> 12) & 1) << 11)
+                        | (((u >> 11) & 1) << 4)
+                        | (((u >> 9) & 0x3) << 8)
+                        | (((u >> 8) & 1) << 10)
+                        | (((u >> 7) & 1) << 6)
+                        | (((u >> 6) & 1) << 7)
+                        | (((u >> 3) & 0x7) << 1)
+                        | (((u >> 2) & 1) << 5);
+                    decoded.push((start, RvDecodedOp::Jump((start as i64) + rv_sext(imm, 12))));
+                }
+                (0b01, 0b110 | 0b111) => {
+                    // c.beqz / c.bnez
+                    let u = u32::from(lo16);
+                    let imm = (((u >> 12) & 1) << 8)
+                        | (((u >> 10) & 0x3) << 3)
+                        | (((u >> 5) & 0x3) << 6)
+                        | (((u >> 3) & 0x3) << 1)
+                        | (((u >> 2) & 1) << 5);
+                    let cc = if funct3 == 0b110 { ".eq" } else { ".ne" };
+                    decoded.push((
+                        start,
+                        RvDecodedOp::Branch(cc, rdp, 0, (start as i64) + rv_sext(imm, 9)),
+                    ));
+                }
+                (0b10, 0b000) => {
+                    let shamt = u64::from(((lo16 >> 12) & 1) << 5 | ((lo16 >> 2) & 0x1f));
+                    decoded.push((
+                        start,
+                        RvDecodedOp::Lean(format!(
+                            ".sllImm .w64 {} {} {shamt}#64",
+                            RV64_REG_NAMES[rd_full], RV64_REG_NAMES[rd_full]
+                        )),
+                    ));
+                }
+                (0b10, 0b100) => {
+                    let bit12 = (lo16 >> 12) & 1;
+                    if bit12 == 0 && rs2_full == 0 && rd_full == 1 {
+                        // c.jr ra -> ret
+                        decoded.push((start, RvDecodedOp::Lean(String::from(".ret"))));
+                    } else if bit12 == 0 && rs2_full != 0 {
+                        // c.mv
+                        decoded.push((
+                            start,
+                            RvDecodedOp::Lean(format!(
+                                ".mv {} {}",
+                                RV64_REG_NAMES[rd_full], RV64_REG_NAMES[rs2_full]
+                            )),
+                        ));
+                    } else if bit12 == 1 && rs2_full != 0 {
+                        // c.add
+                        decoded.push((
+                            start,
+                            RvDecodedOp::Lean(format!(
+                                ".addReg .w64 {} {} {}",
+                                RV64_REG_NAMES[rd_full],
+                                RV64_REG_NAMES[rd_full],
+                                RV64_REG_NAMES[rs2_full]
+                            )),
+                        ));
+                    } else {
+                        decoded.push((start, RvDecodedOp::Lean(format!(".unsupported {start}"))));
+                        break;
+                    }
+                }
+                _ => {
+                    decoded.push((start, RvDecodedOp::Lean(format!(".unsupported {start}"))));
+                    break;
+                }
+            }
+            continue;
+        }
+
+        // 32-bit RV64IM instruction
+        let Some(insn) = read_u32(code, i) else {
+            decoded.push((start, RvDecodedOp::Lean(format!(".unsupported {start}"))));
+            break;
+        };
+        i += 4;
+        let opcode = insn & 0x7f;
+        let rd = ((insn >> 7) & 0x1f) as usize;
+        let funct3 = (insn >> 12) & 0x7;
+        let rs1 = ((insn >> 15) & 0x1f) as usize;
+        let rs2 = ((insn >> 20) & 0x1f) as usize;
+        let funct7 = (insn >> 25) & 0x7f;
+
+        match opcode {
+            0x37 => {
+                // LUI
+                let imm = rv_sext(insn & 0xffff_f000, 32) as u64;
+                decoded.push((
+                    start,
+                    RvDecodedOp::Lean(format!(".li {} {imm}#64", RV64_REG_NAMES[rd])),
+                ));
+            }
+            0x13 | 0x1b => {
+                // OP-IMM / OP-IMM-32
+                let w = if opcode == 0x1b { ".w32" } else { ".w64" };
+                let imm_i = rv_sext(insn >> 20, 12) as u64;
+                let shamt = u64::from((insn >> 20) & if opcode == 0x1b { 0x1f } else { 0x3f });
+                let op_s = match (opcode, funct3) {
+                    (_, 0b000) if rd == 0 && rs1 == 0 && imm_i == 0 => Some(String::from(".nop")),
+                    (0x13, 0b000) if rs1 == 0 => {
+                        Some(format!(".li {} {imm_i}#64", RV64_REG_NAMES[rd]))
+                    }
+                    (0x13, 0b000) if imm_i == 0 => Some(format!(
+                        ".mv {} {}",
+                        RV64_REG_NAMES[rd], RV64_REG_NAMES[rs1]
+                    )),
+                    (_, 0b000) => Some(format!(
+                        ".addImm {w} {} {} {imm_i}#64",
+                        RV64_REG_NAMES[rd], RV64_REG_NAMES[rs1]
+                    )),
+                    (0x13, 0b010) => Some(format!(
+                        ".sltImm {} {} {imm_i}#64",
+                        RV64_REG_NAMES[rd], RV64_REG_NAMES[rs1]
+                    )),
+                    (0x13, 0b011) => Some(format!(
+                        ".sltuImm {} {} {imm_i}#64",
+                        RV64_REG_NAMES[rd], RV64_REG_NAMES[rs1]
+                    )),
+                    (0x13, 0b100) => Some(format!(
+                        ".xorImm {} {} {imm_i}#64",
+                        RV64_REG_NAMES[rd], RV64_REG_NAMES[rs1]
+                    )),
+                    (0x13, 0b110) => Some(format!(
+                        ".orImm {} {} {imm_i}#64",
+                        RV64_REG_NAMES[rd], RV64_REG_NAMES[rs1]
+                    )),
+                    (0x13, 0b111) => Some(format!(
+                        ".andImm {} {} {imm_i}#64",
+                        RV64_REG_NAMES[rd], RV64_REG_NAMES[rs1]
+                    )),
+                    (_, 0b001) => Some(format!(
+                        ".sllImm {w} {} {} {shamt}#64",
+                        RV64_REG_NAMES[rd], RV64_REG_NAMES[rs1]
+                    )),
+                    (_, 0b101) if (insn & 0x4000_0000) != 0 => Some(format!(
+                        ".sraImm {w} {} {} {shamt}#64",
+                        RV64_REG_NAMES[rd], RV64_REG_NAMES[rs1]
+                    )),
+                    (_, 0b101) => Some(format!(
+                        ".srlImm {w} {} {} {shamt}#64",
+                        RV64_REG_NAMES[rd], RV64_REG_NAMES[rs1]
+                    )),
+                    _ => None,
+                };
+                if let Some(s) = op_s {
+                    decoded.push((start, RvDecodedOp::Lean(s)));
+                } else {
+                    decoded.push((start, RvDecodedOp::Lean(format!(".unsupported {start}"))));
+                    break;
+                }
+            }
+            0x33 | 0x3b => {
+                // OP / OP-32 (RV64IM)
+                let w = if opcode == 0x3b { ".w32" } else { ".w64" };
+                let op_s = match (funct7, funct3) {
+                    (0x00, 0b000) => Some(format!(
+                        ".addReg {w} {} {} {}",
+                        RV64_REG_NAMES[rd], RV64_REG_NAMES[rs1], RV64_REG_NAMES[rs2]
+                    )),
+                    (0x20, 0b000) => Some(format!(
+                        ".subReg {w} {} {} {}",
+                        RV64_REG_NAMES[rd], RV64_REG_NAMES[rs1], RV64_REG_NAMES[rs2]
+                    )),
+                    (0x00, 0b001) => Some(format!(
+                        ".sllReg {w} {} {} {}",
+                        RV64_REG_NAMES[rd], RV64_REG_NAMES[rs1], RV64_REG_NAMES[rs2]
+                    )),
+                    (0x00, 0b010) if opcode == 0x33 => Some(format!(
+                        ".sltReg {} {} {}",
+                        RV64_REG_NAMES[rd], RV64_REG_NAMES[rs1], RV64_REG_NAMES[rs2]
+                    )),
+                    (0x00, 0b011) if opcode == 0x33 => Some(format!(
+                        ".sltuReg {} {} {}",
+                        RV64_REG_NAMES[rd], RV64_REG_NAMES[rs1], RV64_REG_NAMES[rs2]
+                    )),
+                    (0x00, 0b100) if opcode == 0x33 => Some(format!(
+                        ".xorReg {} {} {}",
+                        RV64_REG_NAMES[rd], RV64_REG_NAMES[rs1], RV64_REG_NAMES[rs2]
+                    )),
+                    (0x00, 0b101) => Some(format!(
+                        ".srlReg {w} {} {} {}",
+                        RV64_REG_NAMES[rd], RV64_REG_NAMES[rs1], RV64_REG_NAMES[rs2]
+                    )),
+                    (0x20, 0b101) => Some(format!(
+                        ".sraReg {w} {} {} {}",
+                        RV64_REG_NAMES[rd], RV64_REG_NAMES[rs1], RV64_REG_NAMES[rs2]
+                    )),
+                    (0x00, 0b110) if opcode == 0x33 => Some(format!(
+                        ".orReg {} {} {}",
+                        RV64_REG_NAMES[rd], RV64_REG_NAMES[rs1], RV64_REG_NAMES[rs2]
+                    )),
+                    (0x00, 0b111) if opcode == 0x33 => Some(format!(
+                        ".andReg {} {} {}",
+                        RV64_REG_NAMES[rd], RV64_REG_NAMES[rs1], RV64_REG_NAMES[rs2]
+                    )),
+                    (0x01, 0b000) => Some(format!(
+                        ".mulReg {w} {} {} {}",
+                        RV64_REG_NAMES[rd], RV64_REG_NAMES[rs1], RV64_REG_NAMES[rs2]
+                    )),
+                    (0x01, 0b100) => Some(format!(
+                        ".divReg {w} {} {} {}",
+                        RV64_REG_NAMES[rd], RV64_REG_NAMES[rs1], RV64_REG_NAMES[rs2]
+                    )),
+                    (0x01, 0b101) => Some(format!(
+                        ".divuReg {w} {} {} {}",
+                        RV64_REG_NAMES[rd], RV64_REG_NAMES[rs1], RV64_REG_NAMES[rs2]
+                    )),
+                    (0x01, 0b110) => Some(format!(
+                        ".remReg {w} {} {} {}",
+                        RV64_REG_NAMES[rd], RV64_REG_NAMES[rs1], RV64_REG_NAMES[rs2]
+                    )),
+                    (0x01, 0b111) => Some(format!(
+                        ".remuReg {w} {} {} {}",
+                        RV64_REG_NAMES[rd], RV64_REG_NAMES[rs1], RV64_REG_NAMES[rs2]
+                    )),
+                    _ => None,
+                };
+                if let Some(s) = op_s {
+                    decoded.push((start, RvDecodedOp::Lean(s)));
+                } else {
+                    decoded.push((start, RvDecodedOp::Lean(format!(".unsupported {start}"))));
+                    break;
+                }
+            }
+            0x63 => {
+                // BRANCH (beq, bne, blt, bge, bltu, bgeu)
+                let imm = (((insn >> 31) & 1) << 12)
+                    | (((insn >> 7) & 1) << 11)
+                    | (((insn >> 25) & 0x3f) << 5)
+                    | (((insn >> 8) & 0xf) << 1);
+                let cc = match funct3 {
+                    0b000 => Some(".eq"),
+                    0b001 => Some(".ne"),
+                    0b100 => Some(".lt"),
+                    0b101 => Some(".ge"),
+                    0b110 => Some(".ltu"),
+                    0b111 => Some(".geu"),
+                    _ => None,
+                };
+                if let Some(c) = cc {
+                    decoded.push((
+                        start,
+                        RvDecodedOp::Branch(c, rs1, rs2, (start as i64) + rv_sext(imm, 13)),
+                    ));
+                } else {
+                    decoded.push((start, RvDecodedOp::Lean(format!(".unsupported {start}"))));
+                    break;
+                }
+            }
+            0x6f if rd == 0 => {
+                // JAL x0, offset (unconditional jump `j`)
+                let imm = (((insn >> 31) & 1) << 20)
+                    | (((insn >> 12) & 0xff) << 12)
+                    | (((insn >> 20) & 1) << 11)
+                    | (((insn >> 21) & 0x3ff) << 1);
+                decoded.push((start, RvDecodedOp::Jump((start as i64) + rv_sext(imm, 21))));
+            }
+            0x67 if rd == 0 && rs1 == 1 && funct3 == 0 && (insn >> 20) == 0 => {
+                // JALR x0, 0(ra) -> `ret`
+                decoded.push((start, RvDecodedOp::Lean(String::from(".ret"))));
+            }
+            _ => {
+                decoded.push((start, RvDecodedOp::Lean(format!(".unsupported {start}"))));
+                break;
+            }
+        }
+    }
+
+    let off_to_pc: BTreeMap<usize, usize> = decoded
+        .iter()
+        .enumerate()
+        .map(|(pc, (off, _))| (*off, pc))
+        .collect();
+
+    decoded
+        .into_iter()
+        .map(|(off, op)| match op {
+            RvDecodedOp::Lean(s) => s,
+            RvDecodedOp::Jump(target) => {
+                if let Some(&pc) = usize::try_from(target).ok().and_then(|t| off_to_pc.get(&t)) {
+                    format!(".j {pc}")
+                } else {
+                    format!(".unsupported {off}")
+                }
+            }
+            RvDecodedOp::Branch(cc, rs1, rs2, target) => {
+                if let Some(&pc) = usize::try_from(target).ok().and_then(|t| off_to_pc.get(&t)) {
+                    format!(
+                        ".branch {cc} {} {} {pc}",
+                        RV64_REG_NAMES[rs1], RV64_REG_NAMES[rs2]
+                    )
+                } else {
+                    format!(".unsupported {off}")
+                }
+            }
+        })
+        .collect()
 }
 
 impl VerifierAdapter for X86ElfLeanV4Adapter {
@@ -841,7 +1338,7 @@ impl VerifierAdapter for X86ElfLeanV4Adapter {
     fn supports_language(&self, lang: &str) -> bool {
         matches!(
             lang.to_ascii_lowercase().as_str(),
-            "x86-elf-v4" | "v4" | "elf64"
+            "x86-elf-v4" | "arm64-v4" | "riscv64-elf-v4" | "v4" | "elf64"
         )
     }
 
@@ -949,7 +1446,12 @@ impl VerifierAdapter for X86ElfLeanV4Adapter {
             match extract_elf64_x86_symbol(&elf_bytes, &ctx.function_name) {
                 Ok(s) => (s.raw_name, BinaryArch::X86_64, s.bytes),
                 Err(_) => match extract_binary_function(&elf_bytes, &ctx.function_name) {
-                    Ok(f) if matches!(f.arch, BinaryArch::X86_64 | BinaryArch::Aarch64) => {
+                    Ok(f)
+                        if matches!(
+                            f.arch,
+                            BinaryArch::X86_64 | BinaryArch::Aarch64 | BinaryArch::Riscv64
+                        ) =>
+                    {
                         (f.raw_name, f.arch, f.bytes)
                     }
                     Ok(f) => {
@@ -957,7 +1459,7 @@ impl VerifierAdapter for X86ElfLeanV4Adapter {
                             AdapterStatus::SubsetRefused,
                             "x86-elf-v4",
                             format!(
-                                "V4 Lean requires x86_64 or aarch64 binary (got {} {})",
+                                "V4 Lean requires x86_64, aarch64, or riscv64 binary (got {} {})",
                                 f.format.as_str(),
                                 f.arch.as_str()
                             ),
@@ -972,16 +1474,24 @@ impl VerifierAdapter for X86ElfLeanV4Adapter {
                     }
                 },
             };
-        let (lean_pkg, instr_ty, lifted) = match sym_arch {
+        let (lean_pkg, instr_ty, arch_label, lifted) = match sym_arch {
             BinaryArch::X86_64 => (
                 "CellProofX86",
                 "CellProofX86.Instr",
+                "x86-64",
                 lift_x86_64_bytes_to_lean(sym_bytes),
             ),
             BinaryArch::Aarch64 => (
                 "CellProofArm64",
                 "CellProofArm64.Instr",
+                "aarch64",
                 lift_aarch64_bytes_to_lean(sym_bytes),
+            ),
+            BinaryArch::Riscv64 => (
+                "CellProofRiscv64",
+                "CellProofRiscv64.Instr",
+                "riscv64",
+                lift_riscv64_bytes_to_lean(sym_bytes),
             ),
             _ => unreachable!(),
         };
@@ -1100,7 +1610,7 @@ impl VerifierAdapter for X86ElfLeanV4Adapter {
                 },
                 ObligationRecord {
                     detail: format!(
-                        "lifted {} x86-64 instructions from {}",
+                        "lifted {} {arch_label} instructions from {}",
                         lifted.len(),
                         sym_raw_name
                     ),
@@ -1114,7 +1624,7 @@ impl VerifierAdapter for X86ElfLeanV4Adapter {
             ],
             counterexamples: Vec::new(),
             subset_findings: Vec::new(),
-            verifier_tool: String::from("cellproof-x86-elf-lean4"),
+            verifier_tool: format!("cellproof-{arch_label}-lean4"),
             verifier_version: String::from("lean4-trust0"),
             artifact_path: Some(ctx.entry_file.to_string_lossy().replace('\\', "/")),
             artifact_sha256: Some(elf_sha),
@@ -1215,9 +1725,39 @@ mod tests {
         let bad = lift_x86_64_bytes_to_lean(&[0x0f, 0x05, 0xc3]);
         assert!(bad.iter().any(|s| s.starts_with(".unsupported")));
 
-        // AArch64 `add x0, x0, x1; ret` lifts cleanly to CellProofArm64.Instr
-        let arm_lifted =
-            lift_aarch64_bytes_to_lean(&[0x00, 0x00, 0x01, 0x8b, 0xc0, 0x03, 0x5f, 0xd6]);
-        assert_eq!(arm_lifted, vec![".addReg .w64 .x0 .x0 .x1", ".ret"]);
+        // AArch64 `cmp x0, x1; b.le +8; mov x0, x1; ret` lifts cleanly with branch PC target
+        let mut arm_bytes = Vec::new();
+        arm_bytes.extend_from_slice(&0xeb01_001fu32.to_le_bytes()); // cmp x0, x1 (subs xzr, x0, x1)
+        arm_bytes.extend_from_slice(&0x5400_004du32.to_le_bytes()); // b.le +2 insns -> pc 3
+        arm_bytes.extend_from_slice(&0xaa01_03e0u32.to_le_bytes()); // mov x0, x1
+        arm_bytes.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
+        let arm_lifted = lift_aarch64_bytes_to_lean(&arm_bytes);
+        assert_eq!(
+            arm_lifted,
+            vec![
+                ".cmpReg .w64 .x0 .x1",
+                ".bcond .le 3",
+                ".mov .w64 .x0 .x1",
+                ".ret",
+            ]
+        );
+
+        // RISC-V 64 (`RV64IM` + 16-bit `RVC`) lifts to `CellProofRiscv64.Instr` with exact branch PC
+        //   bltu a0, a1, +6 (to ret at pc 2)  -> 0x00b56363 (4 bytes, off 0)
+        //   c.mv a0, a1                       -> 0x852e     (2 bytes, off 4)
+        //   c.jr ra (ret)                     -> 0x8082     (2 bytes, off 6)
+        let mut rv_bytes = Vec::new();
+        rv_bytes.extend_from_slice(&0x00b5_6363u32.to_le_bytes());
+        rv_bytes.extend_from_slice(&0x852eu16.to_le_bytes());
+        rv_bytes.extend_from_slice(&0x8082u16.to_le_bytes());
+        let rv_lifted = lift_riscv64_bytes_to_lean(&rv_bytes);
+        assert_eq!(
+            rv_lifted,
+            vec![".branch .ltu .x10 .x11 2", ".mv .x10 .x11", ".ret"]
+        );
+
+        // RISC-V `ecall` (0x00000073) must fail closed via `.unsupported`
+        let rv_bad = lift_riscv64_bytes_to_lean(&0x0000_0073u32.to_le_bytes());
+        assert!(rv_bad.iter().any(|s| s.starts_with(".unsupported")));
     }
 }

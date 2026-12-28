@@ -40,41 +40,12 @@ impl VerifierAdapter for ZeanLeanAdapter {
                 "cannot read zig source",
             );
         };
-        let Some(lean_path) = &ctx.lean_model_path else {
-            return AdapterVerifyResult::blocked(
-                AdapterStatus::Failed,
-                "zean+lean4",
-                "missing .zean.lean model path",
-            );
-        };
-        let Some(theorem_name) = &ctx.theorem_name else {
-            return AdapterVerifyResult::blocked(
-                AdapterStatus::Failed,
-                "zean+lean4",
-                "missing theorem_name for Zean Lean proof",
-            );
-        };
-        let Ok(lean_text) = std::fs::read_to_string(lean_path) else {
-            return AdapterVerifyResult::blocked(
-                AdapterStatus::Failed,
-                "zean+lean4",
-                "cannot read .zean.lean",
-            );
-        };
 
         let ac_zig = scan_source(&zig_text, "zig", &zig_label, ScanOptions::default()).unwrap();
-        let ac_lean = scan_source(
-            &lean_text,
-            "lean4",
-            &lean_path.to_string_lossy(),
-            ScanOptions::default(),
-        )
-        .unwrap();
-        if !ac_zig.passed || !ac_lean.passed {
+        if !ac_zig.passed {
             let msg = ac_zig
                 .violations
                 .iter()
-                .chain(ac_lean.violations.iter())
                 .map(|v| format!("{}:{} [{}] {}", v.file, v.line, v.rule_id, v.message))
                 .collect::<Vec<_>>()
                 .join("\n");
@@ -109,6 +80,112 @@ impl VerifierAdapter for ZeanLeanAdapter {
                 return AdapterVerifyResult::blocked(AdapterStatus::VacuousSpec, "vacuity", e);
             }
         };
+        let mut weak_warning = vac.weak_spec_warning.clone();
+        if let Ok(wv) = crate::mutation_sanity::check_weak_spec(
+            runner,
+            &ctx.contract,
+            &ctx.return_type,
+            ctx.strict_spec,
+            &ctx.limits,
+        ) {
+            match wv {
+                crate::mutation_sanity::WeakSpecVerdict::WeakSpecRefused { detail, .. } => {
+                    return AdapterVerifyResult::blocked(
+                        AdapterStatus::WeakSpecRefused,
+                        "mutation-sanity",
+                        detail,
+                    );
+                }
+                crate::mutation_sanity::WeakSpecVerdict::WeakSpecWarning { detail, .. } => {
+                    weak_warning = Some(detail);
+                }
+                crate::mutation_sanity::WeakSpecVerdict::Strong => {}
+            }
+        }
+
+        // When no `.zean.lean` proof file is provided, prove directly at V2 via built-in
+        // `cellproof-source-qfbv` (after running `zig build-obj` typecheck if `zig` is installed).
+        if ctx.lean_model_path.is_none() {
+            if let Ok(tmp) = tempfile::tempdir() {
+                let tmp_str = tmp.path().to_string_lossy().into_owned();
+                let zig_check = runner.run(
+                    &CommandSpec::new(
+                        "zig",
+                        [
+                            "build-obj",
+                            "-fno-emit-bin",
+                            "-target",
+                            "x86_64-freestanding",
+                            "--cache-dir",
+                            &tmp_str,
+                            "--global-cache-dir",
+                            &tmp_str,
+                            &ctx.entry_file.to_string_lossy(),
+                        ],
+                    ),
+                    &ctx.limits,
+                );
+                if zig_check.status != RunStatus::Success
+                    && zig_check.status != RunStatus::ToolUnavailable
+                {
+                    return AdapterVerifyResult::blocked(
+                        AdapterStatus::Failed,
+                        "zig",
+                        format!("{}\n{}", zig_check.stdout, zig_check.stderr).trim(),
+                    );
+                }
+            }
+            return match crate::source_qfbv::verify_source_function_qfbv(
+                &zig_text,
+                "zig",
+                ctx,
+                &vac,
+                weak_warning,
+            ) {
+                Ok(res) => res,
+                Err(e) => AdapterVerifyResult::blocked(
+                    AdapterStatus::ToolUnavailable,
+                    "zean+lean4",
+                    format!("missing .zean.lean and source_qfbv declined: {e}"),
+                ),
+            };
+        }
+
+        let lean_path = ctx.lean_model_path.as_ref().unwrap();
+        let Some(theorem_name) = &ctx.theorem_name else {
+            return AdapterVerifyResult::blocked(
+                AdapterStatus::Failed,
+                "zean+lean4",
+                "missing theorem_name for Zean Lean proof",
+            );
+        };
+        let Ok(lean_text) = std::fs::read_to_string(lean_path) else {
+            return AdapterVerifyResult::blocked(
+                AdapterStatus::Failed,
+                "zean+lean4",
+                "cannot read .zean.lean",
+            );
+        };
+        let ac_lean = scan_source(
+            &lean_text,
+            "lean4",
+            &lean_path.to_string_lossy(),
+            ScanOptions::default(),
+        )
+        .unwrap();
+        if !ac_lean.passed {
+            let msg = ac_lean
+                .violations
+                .iter()
+                .map(|v| format!("{}:{} [{}] {}", v.file, v.line, v.rule_id, v.message))
+                .collect::<Vec<_>>()
+                .join("\n");
+            return AdapterVerifyResult::blocked(
+                AdapterStatus::AntiCheatBlocked,
+                "zean+lean4",
+                msg,
+            );
+        }
 
         let Ok(tmp) = tempfile::tempdir() else {
             return AdapterVerifyResult::blocked(

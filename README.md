@@ -107,6 +107,19 @@ cellproof agent install --target all
 
 ---
 
+## v0.6.0 Phase-4 Offline Multi-Language Source Symbolic Verifier (`V2`), `CellProofRiscv64` (`V4`), & Incremental `cellproof check`
+
+- **Built-in Zero-Prover Source Symbolic Verifier (`cellproof-engine::source_qfbv`, `V2` Offline across ALL 6 Languages):**
+  - Powered directly by the embedded Pure Safe-Rust `cellproof-qfbv-cdcl` solver (0 external tools required), automatically verifying pure **Python (`Monty`)**, **TypeScript (`ts_pure`)**, **Rust**, **Zig** (even without a manual `.zean.lean`), **C**, and **C++** functions at **`V2`** whenever external provers (`crosshair`, `z3`, `verus`, `kani`, `esbmc`, `lean`) are unavailable.
+  - Supports `if`/`elif`/`else` & ternary expressions, bounded `while`/`for` loop unrolling with sound CBMC/Kani unwinding assertions, intra-file pure helper calls, checked arithmetic overflow & division-by-zero traps, Rust `.wrapping_*`/`.saturating_*`/`.min`/`.max` methods, Python floor division `//` & `%`, and 66-bit envelope checks for unbounded `int`/`bigint` (failing closed on unmodeled constructs).
+- **`CellProofRiscv64` Foundational Lean 4 `V4` Package & Multi-Arch `V4` Lifter (`lean/cellproof-riscv64`, `x86_elf_v4.rs`):**
+  - Adds complete bit-precise `RV64IMAC` Lean 4 ISA + LP64 ABI semantics (`CellProofRiscv64.IsaSubset` & `CellProofRiscv64.Lp64Abi`) and Pure Safe-Rust `lift_riscv64_bytes_to_lean` (`RV64IM` + 16-bit `RVC` compressed instructions + branch PC resolution) alongside `CellProofX86` and `CellProofArm64` (upgraded with branch lifting), bringing `V4` parity to all 3 architectures (`x86_64`, `aarch64`, `riscv64`).
+- **Multi-Function Specs (`[[functions]]`) & Incremental Workspace Suite (`cellproof.toml` + `cellproof check`):**
+  - `.spec.toml` now supports `[[functions]]` arrays (100% backward compatible) so `verify`, `build`, `inspect-bin`, and `daemon` verify all exported functions in a binary/module and aggregate their obligations into `ProofReceipt` and `CPRF` v1/v2 PCE notes.
+  - `cellproof check [--manifest cellproof.toml] [--sign] [--force] --json` verifies an entire multi-language workspace (or auto-discovers `.agents/specs/*.spec.toml`) with Merkle-freshness incremental caching (`< 1 ms` cache hits on unchanged targets; automatic re-verification only on modified targets).
+
+---
+
 ## Licensing
 
 Dual-licensed under **Apache-2.0 OR MIT** ([LICENSE-APACHE](LICENSE-APACHE), [LICENSE-MIT](LICENSE-MIT)).

@@ -30,15 +30,16 @@ pub fn explain_spec_with_runner(
     count: usize,
 ) -> Result<ExplainSpecDto, String> {
     let doc = load_spec_toml(spec_path)?;
-    let fn_name = doc
-        .function
-        .or(doc.target)
-        .unwrap_or_else(|| String::from("target"));
+    let fns = doc.resolved_functions(None)?;
+    let first = fns
+        .into_iter()
+        .next()
+        .ok_or_else(|| String::from("spec defines zero functions"))?;
     let contract = ContractSpec {
-        function: fn_name.clone(),
-        params: doc.params,
-        requires_expr: doc.requires.clone(),
-        ensures_expr: doc.ensures.clone(),
+        function: first.function.clone(),
+        params: first.params,
+        requires_expr: first.requires.clone(),
+        ensures_expr: first.ensures.clone(),
     };
     let limits = RunnerLimits::default();
     let raw_witnesses = explain_spec_witnesses(runner, &contract, count.max(2), &limits)?;
@@ -46,15 +47,15 @@ pub fn explain_spec_with_runner(
         .into_iter()
         .map(|w| w.into_iter().map(|(k, v)| (k, v.display_value())).collect())
         .collect();
-    let weak = match check_weak_spec(runner, &contract, &doc.return_type, false, &limits)? {
+    let weak = match check_weak_spec(runner, &contract, &first.return_type, false, &limits)? {
         WeakSpecVerdict::Strong => String::from("Strong"),
         WeakSpecVerdict::WeakSpecWarning { detail, .. } => format!("WeakSpecWarning: {detail}"),
         WeakSpecVerdict::WeakSpecRefused { detail, .. } => format!("WeakSpecRefused: {detail}"),
     };
     Ok(ExplainSpecDto {
-        function: fn_name,
-        requires: doc.requires,
-        ensures: doc.ensures,
+        function: first.function,
+        requires: first.requires,
+        ensures: first.ensures,
         weak_spec_verdict: weak,
         witnesses,
     })

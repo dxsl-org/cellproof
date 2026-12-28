@@ -12,9 +12,9 @@ name: cellproof
 description: CLI-first formal verification, multi-format binary inspection (PE/ELF/Mach-O), and hybrid cross-platform compilation for Rust, Zig, C, C++, and Python (plus optional TypeScript).
 ---
 
-# CellProof v0.5 — Universal OS & AI Coding Agent Skill
+# CellProof v0.6 — Universal OS & AI Coding Agent Skill
 
-Use the single `cellproof` binary across Linux, macOS, Windows, and CellOS (with built-in Zero-Z3 `QF_BV + CDCL` V3 verifier, `CPRF` v2 Ed25519 PCE signing, Zero-LLVM Toolchain Pack Manager, and Auto-CEGIS).
+Use the single `cellproof` binary across Linux, macOS, Windows, and CellOS (with built-in Zero-Prover offline `V2` source symbolic verifier across all 6 languages, Zero-Z3 `QF_BV + CDCL` `V3` binary verifier, `CellProofRiscv64`/`Arm64`/`X86` `V4` Lean 4 lifters, `CPRF` v2 Ed25519 PCE signing, Zero-LLVM Toolchain Pack Manager, Auto-CEGIS, and incremental `cellproof check`).
 
 ## Hard Rules (Non-Negotiable)
 1. **Spec-Guard:** NEVER edit `.agents/specs/**`, `.cellproof/**`, `.git/hooks/**`, `.claude/**`, `.omy/**`, `.opencode/**`, or `.cursor/**`. Specs are signed by a human via `cellproof lock-spec --sign`.
@@ -25,6 +25,7 @@ Use the single `cellproof` binary across Linux, macOS, Windows, and CellOS (with
 
 ## Core Commands
 - Fast preflight (`< 1 ms`): `cellproof scan --json <files...>`
+- Workspace incremental check (`cellproof.toml` / `.agents/specs/*.spec.toml`): `cellproof check [--sign] [--force] --json`
 - Structured Auto-CEGIS repair packet: `cellproof cegis diagnose <entry> --spec <spec.toml> [--binary <bin>] --json`
 - Autonomous CEGIS repair loop: `cellproof cegis run <entry> --spec <spec.toml> --agent-cmd "<cmd>" --max-iters 5 --json`
 - Verify source (+ optional binary): `cellproof verify <entry> --spec <spec.toml> [--binary <bin>] --strict-spec --json`
@@ -57,7 +58,7 @@ const HAILY_HOOKS_JSON: &str = r#"{
 
 const OMY_HOOKS_JSON: &str = r#"{
   "agent": "omy",
-  "version": "0.5",
+  "version": "0.6",
   "hooks": {
     "pre_tool_use": {
       "command": ["cellproof", "gate", "pre-tool"],
@@ -70,6 +71,7 @@ const OMY_HOOKS_JSON: &str = r#"{
   },
   "commands": {
     "scan": "cellproof scan --json",
+    "check": "cellproof check --json",
     "cegis_diagnose": "cellproof cegis diagnose --strict-spec --json",
     "verify": "cellproof verify --strict-spec --json",
     "build_all": "cellproof build --all-platforms --json",

@@ -18,6 +18,7 @@ use cellproof_core::vacuity_ast::ContractSpec;
 use cellproof_core::wire::{BuildJobRequest, VerifyLanguage, VerifyVerdict};
 use cellproof_engine::compiler::{
     build_and_verify, ArtifactKind, BuildAndVerifyOpts, BuildMode, BuildRequest, CompilerBackend,
+    FunctionVerifyTarget,
 };
 use cellproof_engine::freshness::{discover_source_closure, sha256_file};
 use cellproof_engine::runner::container::ContainerRunner;
@@ -460,33 +461,43 @@ pub fn run_build(opts: BuildCliOpts) -> ExitCode {
         }
     };
 
-    let (contract, param_order, return_type) = if let Some(sp) = &opts.spec {
-        match load_spec_toml(sp) {
-            Ok(doc) => {
-                let fn_name = opts
-                    .function
-                    .clone()
-                    .or(doc.function)
-                    .or(doc.target)
-                    .unwrap_or_else(|| String::from("main"));
+    let (contract, param_order, return_type, extra_contracts) = if let Some(sp) = &opts.spec {
+        match load_spec_toml(sp).and_then(|doc| doc.resolved_functions(opts.function.as_deref())) {
+            Ok(mut fns) if !fns.is_empty() => {
+                let first = fns.remove(0);
+                let extras = fns
+                    .into_iter()
+                    .map(|f| FunctionVerifyTarget {
+                        contract: ContractSpec {
+                            function: f.function,
+                            params: f.params,
+                            requires_expr: f.requires,
+                            ensures_expr: f.ensures,
+                        },
+                        param_order: f.param_order,
+                        return_type: f.return_type,
+                    })
+                    .collect();
                 (
                     Some(ContractSpec {
-                        function: fn_name,
-                        params: doc.params,
-                        requires_expr: doc.requires,
-                        ensures_expr: doc.ensures,
+                        function: first.function,
+                        params: first.params,
+                        requires_expr: first.requires,
+                        ensures_expr: first.ensures,
                     }),
-                    doc.param_order,
-                    doc.return_type,
+                    first.param_order,
+                    first.return_type,
+                    extras,
                 )
             }
+            Ok(_) => (None, Vec::new(), String::from("u64"), Vec::new()),
             Err(e) => {
                 eprintln!("cellproof build: {e}");
                 return ExitCode::from(1);
             }
         }
     } else {
-        (None, Vec::new(), String::from("u64"))
+        (None, Vec::new(), String::from("u64"), Vec::new())
     };
 
     let (mut report, mut receipt_opt) = build_and_verify(
@@ -507,6 +518,7 @@ pub fn run_build(opts: BuildCliOpts) -> ExitCode {
             contract,
             param_order,
             return_type,
+            extra_contracts,
             spec_path: opts.spec.clone(),
             strict_spec: opts.strict_spec,
             verify_source: opts.verify_source,

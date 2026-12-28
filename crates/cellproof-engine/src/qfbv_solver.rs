@@ -1458,9 +1458,6 @@ fn declare_math_params(
             let b = solver.bv_var(name, 1);
             vars.insert(name.clone(), MathTerm::Bool(b.bits[0]));
         } else if let Some((lo, hi)) = type_bounds(&t) {
-            if t == "bigint" {
-                return None;
-            }
             let signed = lo < 0;
             let raw = solver.bv_var(name, 64);
             let widened = if signed {
@@ -1571,7 +1568,7 @@ pub fn check_weak_spec_qfbv(
                 MathTerm::Int(tmp.bv_const(1, MATH_BV_WIDTH)),
             ),
         ]
-    } else if type_bounds(&ret_lower).is_some() && ret_lower != "bigint" {
+    } else if type_bounds(&ret_lower).is_some() {
         let tmp = BvSolver::new();
         vec![
             (

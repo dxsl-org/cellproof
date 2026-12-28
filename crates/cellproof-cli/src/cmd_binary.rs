@@ -233,24 +233,14 @@ pub fn run_inspect_bin(opts: InspectBinOpts) -> ExitCode {
     };
 
     if let Some(spec_path) = &opts.spec {
-        let spec_doc = match load_spec_toml(spec_path) {
-            Ok(d) => d,
+        let fns = match load_spec_toml(spec_path)
+            .and_then(|d| d.resolved_functions(opts.function.as_deref()))
+        {
+            Ok(f) => f,
             Err(e) => {
                 eprintln!("cellproof inspect-bin: {e}");
                 return ExitCode::from(1);
             }
-        };
-        let fn_name = opts
-            .function
-            .clone()
-            .or(spec_doc.function)
-            .or(spec_doc.target)
-            .unwrap_or_else(|| String::from("main"));
-        let contract = ContractSpec {
-            function: fn_name,
-            params: spec_doc.params,
-            requires_expr: spec_doc.requires,
-            ensures_expr: spec_doc.ensures,
         };
         let runner: Box<dyn CommandRunner> = match opts.runner.to_ascii_lowercase().as_str() {
             "local" => Box::new(LocalSandboxedRunner::new()),
@@ -264,31 +254,58 @@ pub fn run_inspect_bin(opts: InspectBinOpts) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
-        let res = verify_binary_b2_smt(
-            runner.as_ref(),
-            &opts.binary,
-            &contract,
-            &spec_doc.param_order,
-            &spec_doc.return_type,
-            opts.strict_spec,
-            expected_target,
-            &RunnerLimits::default(),
-        );
-        if opts.json {
-            println!("{}", serde_json::to_string_pretty(&res).unwrap());
-        } else {
-            println!(
-                "cellproof inspect-bin (B1+B2): verdict={:?} assurance={} tool={}",
-                res.status, res.assurance_level, res.verifier_tool
+        let mut all_results = Vec::new();
+        let mut all_proved = true;
+        for fspec in &fns {
+            let contract = ContractSpec {
+                function: fspec.function.clone(),
+                params: fspec.params.clone(),
+                requires_expr: fspec.requires.clone(),
+                ensures_expr: fspec.ensures.clone(),
+            };
+            let res = verify_binary_b2_smt(
+                runner.as_ref(),
+                &opts.binary,
+                &contract,
+                &fspec.param_order,
+                &fspec.return_type,
+                opts.strict_spec,
+                expected_target,
+                &RunnerLimits::default(),
             );
-            for cex in &res.counterexamples {
-                eprintln!(
-                    "COUNTEREXAMPLE {}: {} inputs={:?}",
-                    cex.function, cex.property_violated, cex.inputs
+            if res.status != AdapterStatus::Proved {
+                all_proved = false;
+            }
+            all_results.push(res);
+        }
+        if opts.json {
+            if all_results.len() == 1 {
+                println!("{}", serde_json::to_string_pretty(&all_results[0]).unwrap());
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": all_proved,
+                        "functions": all_results,
+                    }))
+                    .unwrap()
                 );
             }
+        } else {
+            for (fspec, res) in fns.iter().zip(all_results.iter()) {
+                println!(
+                    "cellproof inspect-bin (B1+B2) [{}]: verdict={:?} assurance={} tool={}",
+                    fspec.function, res.status, res.assurance_level, res.verifier_tool
+                );
+                for cex in &res.counterexamples {
+                    eprintln!(
+                        "COUNTEREXAMPLE {}: {} inputs={:?}",
+                        cex.function, cex.property_violated, cex.inputs
+                    );
+                }
+            }
         }
-        return if res.status == AdapterStatus::Proved {
+        return if all_proved {
             ExitCode::SUCCESS
         } else {
             ExitCode::from(1)

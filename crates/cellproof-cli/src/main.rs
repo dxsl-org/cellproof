@@ -8,6 +8,7 @@ mod cmd_agent;
 mod cmd_binary;
 mod cmd_build;
 mod cmd_cegis;
+mod cmd_check;
 mod cmd_explain;
 mod cmd_gate;
 mod cmd_lock;
@@ -300,6 +301,41 @@ enum Commands {
         #[command(subcommand)]
         action: CegisAction,
     },
+    /// Verify an entire workspace (`cellproof.toml` or `.agents/specs/*.spec.toml`) with incremental Merkle proof caching.
+    Check {
+        /// Optional path to `cellproof.toml` manifest (defaults to `<root>/cellproof.toml` or auto-discovery).
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        /// Workspace root directory.
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// Minimum assurance level required across targets (`V1`, `V2`, `V3`, `V4`).
+        #[arg(long)]
+        require: Option<String>,
+        /// Bypass incremental proof cache and re-verify all targets.
+        #[arg(long, alias = "no-cache")]
+        force: bool,
+        /// Sign built binary targets with Ed25519 `CPRF` v2 PCE attestations.
+        #[arg(long)]
+        sign: bool,
+        /// Path to passphrase-encrypted Ed25519 signing key (used with `--sign`).
+        #[arg(long)]
+        key: Option<PathBuf>,
+        /// Read signing key passphrase from this environment variable.
+        #[arg(long)]
+        passphrase_env: Option<String>,
+        /// Read signing key passphrase from stdin.
+        #[arg(long)]
+        passphrase_stdin: bool,
+        /// Permit `PartialVerified` targets when explicitly admitted.
+        #[arg(long)]
+        allow_partial: bool,
+        /// Refuse trivial `WeakSpec` postconditions.
+        #[arg(long)]
+        strict_spec: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Cross-platform Rust-native Spec-Guard & Receipt enforcement gates (zero bash/python deps).
     Gate {
         #[command(subcommand)]
@@ -590,10 +626,31 @@ fn cmd_init(lang: &str, dir: &std::path::Path) -> ExitCode {
             return ExitCode::from(1);
         }
     }
+    let manifest_path = dir.join("cellproof.toml");
+    if !manifest_path.exists() {
+        let ext = match lang.to_ascii_lowercase().as_str() {
+            "rust" | "rs" => "rs",
+            "zig" => "zig",
+            "c" => "c",
+            "cpp" | "c++" => "cpp",
+            "python" | "py" => "py",
+            "typescript" | "ts" => "ts",
+            _ => "rs",
+        };
+        let is_bin = cellproof_core::binary::is_compiled_binary_language(lang);
+        let manifest_body = format!(
+            "[workspace]\nname = \"cellproof-project\"\nrequire = \"V2\"\nreceipts_dir = \".agents/receipts\"\nstrict_spec = true\n\n[[target]]\nname = \"example\"\nentry = \"src/example.{ext}\"\nspec = \".agents/specs/example.spec.toml\"\nlanguage = \"{lang}\"\nbuild = {is_bin}\n"
+        );
+        if let Err(e) = std::fs::write(&manifest_path, manifest_body) {
+            eprintln!("cellproof init: {e}");
+            return ExitCode::from(1);
+        }
+    }
     println!(
-        "Initialized CellProof workspace in {} (language={lang}, sample spec={})",
+        "Initialized CellProof workspace in {} (language={lang}, spec={}, manifest={})",
         dir.display(),
-        sample_spec.display()
+        sample_spec.display(),
+        manifest_path.display()
     );
     ExitCode::SUCCESS
 }
@@ -834,6 +891,31 @@ fn main() -> ExitCode {
                 json,
             }),
         },
+        Commands::Check {
+            manifest,
+            root,
+            require,
+            force,
+            sign,
+            key,
+            passphrase_env,
+            passphrase_stdin,
+            allow_partial,
+            strict_spec,
+            json,
+        } => cmd_check::run_check(cmd_check::CheckCliOpts {
+            manifest,
+            root,
+            require,
+            force,
+            sign,
+            key,
+            passphrase_env,
+            passphrase_stdin,
+            allow_partial,
+            strict_spec,
+            json,
+        }),
         Commands::Gate { action } => match action {
             GateAction::PreTool => cmd_gate::run_gate_pre_tool(),
             GateAction::Stop {
@@ -1716,6 +1798,7 @@ mod tests {
                 }),
                 param_order: vec![String::from("x")],
                 return_type: String::from("u64"),
+                extra_contracts: Vec::new(),
                 spec_path: Some(spec),
                 strict_spec: true,
                 verify_source: false,
@@ -1953,5 +2036,248 @@ mod tests {
         );
         assert!(!packet.repair_directives.is_empty());
         assert!(!packet.forbidden_mutations.is_empty());
+    }
+
+    #[test]
+    fn multi_function_spec_verifies_and_embeds_aggregate_cprf_in_binary() {
+        use cellproof_core::binary::{extract_binary_proof_note, TargetTriple};
+        use cellproof_core::receipt::unpack_elf_note;
+        use cellproof_core::vacuity_ast::ContractSpec;
+        use cellproof_engine::compiler::{
+            build_and_verify, ArtifactKind, BuildAndVerifyOpts, BuildMode, BuildRequest,
+            CompilerBackend, FunctionVerifyTarget,
+        };
+        use cellproof_engine::runner::local::LocalSandboxedRunner;
+        use cellproof_engine::runner::{CommandRunner, RunnerLimits};
+
+        let runner = LocalSandboxedRunner::new();
+        if !runner.tool_available("rustc") {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("wallet.rs");
+        let spec = tmp.path().join("wallet.spec.toml");
+        std::fs::write(
+            &src,
+            "#[no_mangle]\npub extern \"C\" fn debit(balance: u64, amount: u64) -> u64 { if amount > balance { 0 } else { balance.wrapping_sub(amount) } }\n#[no_mangle]\npub extern \"C\" fn credit(balance: u64, amount: u64) -> u64 { balance.wrapping_add(amount) }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &spec,
+            "target = \"wallet\"\nlanguage = \"rust\"\n\n[[functions]]\nfunction = \"debit\"\nreturn_type = \"u64\"\nrequires = \"balance <= 1000 && amount <= 1000\"\nensures = \"((amount > balance) ==> (result == 0)) && ((amount <= balance) ==> (result == balance - amount))\"\n[functions.params]\nbalance = \"u64\"\namount = \"u64\"\n\n[[functions]]\nfunction = \"credit\"\nreturn_type = \"u64\"\nrequires = \"balance <= 1000 && amount <= 1000\"\nensures = \"result == balance + amount\"\n[functions.params]\nbalance = \"u64\"\namount = \"u64\"\n",
+        )
+        .unwrap();
+
+        let doc = cmd_verify::load_spec_toml(&spec).unwrap();
+        let fns = doc.resolved_functions(None).unwrap();
+        assert_eq!(fns.len(), 2);
+        assert_eq!(fns[0].param_order, vec!["balance", "amount"]);
+        assert_eq!(fns[1].param_order, vec!["balance", "amount"]);
+
+        let f0 = &fns[0];
+        let f1 = &fns[1];
+        let (rep, rec_opt) = build_and_verify(
+            &runner,
+            &BuildAndVerifyOpts {
+                build: BuildRequest {
+                    language: String::from("rust"),
+                    entry_path: src.clone(),
+                    targets: vec![TargetTriple::host_default()],
+                    kind: ArtifactKind::SharedLib,
+                    mode: BuildMode::FastNative,
+                    backend: CompilerBackend::Auto,
+                    strict_zero_llvm: false,
+                    release: true,
+                    out_dir: tmp.path().join("dist"),
+                    limits: RunnerLimits::default(),
+                },
+                contract: Some(ContractSpec {
+                    function: f0.function.clone(),
+                    params: f0.params.clone(),
+                    requires_expr: f0.requires.clone(),
+                    ensures_expr: f0.ensures.clone(),
+                }),
+                param_order: f0.param_order.clone(),
+                return_type: f0.return_type.clone(),
+                extra_contracts: vec![FunctionVerifyTarget {
+                    contract: ContractSpec {
+                        function: f1.function.clone(),
+                        params: f1.params.clone(),
+                        requires_expr: f1.requires.clone(),
+                        ensures_expr: f1.ensures.clone(),
+                    },
+                    param_order: f1.param_order.clone(),
+                    return_type: f1.return_type.clone(),
+                }],
+                spec_path: Some(spec.clone()),
+                strict_spec: true,
+                verify_source: false,
+                source_optional: true,
+                verify_binary: true,
+                embed_cprf: true,
+                project_root: tmp.path().to_path_buf(),
+            },
+        );
+        assert!(rep.ok, "multi-fn build failed: {:?}", rep.errors);
+        let rec = rec_opt.expect("receipt emitted");
+        assert_eq!(rec.assurance_level, "V3");
+        assert!(rec
+            .obligations
+            .iter()
+            .any(|o| o.function == "debit" && o.kind == "binary_equiv"));
+        assert!(rec
+            .obligations
+            .iter()
+            .any(|o| o.function == "credit" && o.kind == "binary_equiv"));
+        let raw_bin = std::fs::read(&rep.artifacts[0].artifact_path).unwrap();
+        let note = extract_binary_proof_note(&raw_bin).expect("CPRF embedded");
+        let summary = unpack_elf_note(&note).unwrap();
+        assert_eq!(summary.proved_count as usize, rec.proved_count);
+        assert!(summary.proved_count >= 4);
+
+        // Introduce a bug into the 2nd function (`credit`) -> must fail closed!
+        std::fs::write(
+            &src,
+            "#[no_mangle]\npub extern \"C\" fn debit(balance: u64, amount: u64) -> u64 { if amount > balance { 0 } else { balance.wrapping_sub(amount) } }\n#[no_mangle]\npub extern \"C\" fn credit(balance: u64, amount: u64) -> u64 { balance.wrapping_add(amount).wrapping_add(1) }\n",
+        )
+        .unwrap();
+        let (bad_rep, _) = build_and_verify(
+            &runner,
+            &BuildAndVerifyOpts {
+                build: BuildRequest {
+                    language: String::from("rust"),
+                    entry_path: src,
+                    targets: vec![TargetTriple::host_default()],
+                    kind: ArtifactKind::SharedLib,
+                    mode: BuildMode::FastNative,
+                    backend: CompilerBackend::Auto,
+                    strict_zero_llvm: false,
+                    release: true,
+                    out_dir: tmp.path().join("dist-bad"),
+                    limits: RunnerLimits::default(),
+                },
+                contract: Some(ContractSpec {
+                    function: f0.function.clone(),
+                    params: f0.params.clone(),
+                    requires_expr: f0.requires.clone(),
+                    ensures_expr: f0.ensures.clone(),
+                }),
+                param_order: f0.param_order.clone(),
+                return_type: f0.return_type.clone(),
+                extra_contracts: vec![FunctionVerifyTarget {
+                    contract: ContractSpec {
+                        function: f1.function.clone(),
+                        params: f1.params.clone(),
+                        requires_expr: f1.requires.clone(),
+                        ensures_expr: f1.ensures.clone(),
+                    },
+                    param_order: f1.param_order.clone(),
+                    return_type: f1.return_type.clone(),
+                }],
+                spec_path: Some(spec),
+                strict_spec: true,
+                verify_source: false,
+                source_optional: true,
+                verify_binary: true,
+                embed_cprf: true,
+                project_root: tmp.path().to_path_buf(),
+            },
+        );
+        assert!(!bad_rep.ok, "bug in 2nd function must fail closed");
+    }
+
+    #[test]
+    fn check_suite_runs_offline_across_languages_and_hits_incremental_cache() {
+        use cellproof_engine::runner::local::LocalSandboxedRunner;
+        use cellproof_engine::runner::CommandRunner;
+
+        let runner = LocalSandboxedRunner::new();
+        if !runner.tool_available("rustc") {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        let spec_dir = tmp.path().join(".agents/specs");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&spec_dir).unwrap();
+
+        let py_src = src_dir.join("quota.py");
+        std::fs::write(
+            &py_src,
+            "def debit(balance: int, amount: int) -> int:\n    if amount > balance:\n        return 0\n    return balance - amount\n",
+        )
+        .unwrap();
+        std::fs::write(
+            spec_dir.join("quota.spec.toml"),
+            "target = \"quota\"\nlanguage = \"python\"\nfunction = \"debit\"\nreturn_type = \"int\"\nrequires = \"balance >= 0 && balance <= 1000 && amount >= 0 && amount <= 1000\"\nensures = \"((amount > balance) ==> (result == 0)) && ((amount <= balance) ==> (result == balance - amount))\"\n[params]\nbalance = \"int\"\namount = \"int\"\n",
+        )
+        .unwrap();
+
+        let rs_src = src_dir.join("math.rs");
+        std::fs::write(
+            &rs_src,
+            "#[no_mangle]\npub extern \"C\" fn inc(x: u64) -> u64 { x.wrapping_add(1) }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            spec_dir.join("math.spec.toml"),
+            "target = \"math\"\nlanguage = \"rust\"\nfunction = \"inc\"\nreturn_type = \"u64\"\nrequires = \"x <= 1000\"\nensures = \"result == x + 1\"\n[params]\nx = \"u64\"\n",
+        )
+        .unwrap();
+
+        std::fs::write(
+            tmp.path().join("cellproof.toml"),
+            "[workspace]\nname = \"suite\"\nrequire = \"V2\"\nstrict_spec = true\n\n[[target]]\nname = \"quota\"\nentry = \"src/quota.py\"\nspec = \".agents/specs/quota.spec.toml\"\nlanguage = \"python\"\n\n[[target]]\nname = \"math\"\nentry = \"src/math.rs\"\nspec = \".agents/specs/math.spec.toml\"\nlanguage = \"rust\"\nbuild = true\nrequire = \"V3\"\n",
+        )
+        .unwrap();
+
+        let opts = cmd_check::CheckCliOpts {
+            manifest: None,
+            root: tmp.path().to_path_buf(),
+            require: None,
+            force: false,
+            sign: false,
+            key: None,
+            passphrase_env: None,
+            passphrase_stdin: false,
+            allow_partial: false,
+            strict_spec: true,
+            json: true,
+        };
+
+        // Pass 1: cold run proves Python at V2 (offline cellproof-source-qfbv) + Rust at V3 (B2)
+        let rep1 = cmd_check::execute_check_with_runner(&runner, &opts, None).unwrap();
+        assert!(rep1.ok, "pass 1 failed: {:?}", rep1.targets);
+        assert_eq!(rep1.total_targets, 2);
+        assert_eq!(rep1.cached_targets, 0);
+        assert_eq!(rep1.targets[0].assurance_level, "V2");
+        assert_eq!(rep1.targets[1].assurance_level, "V3");
+
+        // Pass 2: warm incremental cache hits BOTH targets without re-running solver/compiler
+        let rep2 = cmd_check::execute_check_with_runner(&runner, &opts, None).unwrap();
+        assert!(rep2.ok);
+        assert_eq!(
+            rep2.cached_targets, 2,
+            "expected 2 cache hits: {:?}",
+            rep2.targets
+        );
+
+        // Pass 3: mutate 1 line of Python -> invalidates ONLY Python target; Rust stays cached!
+        std::fs::write(
+            &py_src,
+            "def debit(balance: int, amount: int) -> int:\n    if amount >= balance:\n        return 0\n    return balance - amount\n",
+        )
+        .unwrap();
+        let rep3 = cmd_check::execute_check_with_runner(&runner, &opts, None).unwrap();
+        assert!(rep3.ok, "pass 3 failed: {:?}", rep3.targets);
+        assert_eq!(rep3.cached_targets, 1);
+        assert!(
+            !rep3.targets[0].cached,
+            "modified Python target must re-verify"
+        );
+        assert!(
+            rep3.targets[1].cached,
+            "untouched Rust target must hit cache"
+        );
     }
 }
