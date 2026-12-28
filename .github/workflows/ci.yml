@@ -13,6 +13,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features
       - run: cargo check -p cellproof-core --no-default-features --target riscv64gc-unknown-none-elf
+      - run: cargo check -p cellproof-core --no-default-features --features signing --target riscv64gc-unknown-none-elf
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
 
   cross-host:

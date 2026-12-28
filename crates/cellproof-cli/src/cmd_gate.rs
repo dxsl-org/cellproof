@@ -84,6 +84,7 @@ fn contains_shell_mutation(cmd: &str) -> bool {
         || lower.contains("python3 -c")
         || lower.contains("cellproof lock-spec")
         || lower.contains("cellproof keygen")
+        || lower.contains("cellproof infer-spec")
         || lower.contains("set-content")
         || lower.contains("out-file")
         || lower.contains("remove-item")

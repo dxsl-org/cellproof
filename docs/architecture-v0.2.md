@@ -192,3 +192,18 @@ Phase 1 closes six soundness and production-readiness gaps identified during the
 3. **Multi-Function `.spec.toml` (`[[functions]]`) & Incremental `cellproof check` (`cmd_verify.rs`, `compiler.rs`, `cmd_check.rs`):**
    - Extends `SpecTomlDoc` with `[[functions]]` and `BuildAndVerifyOpts` with `extra_contracts: Vec<FunctionVerifyTarget>` so multi-function binaries/modules prove every contract and embed aggregate `proved_count`/`total_count` in `CPRF` v1/v2 notes.
    - Adds `cellproof.toml` workspace manifest (scaffolded by `cellproof init`) and `cellproof check` with Merkle-freshness incremental proof caching (`verify_receipt_freshness` + optional `CPRF` v2 PCE verification).
+
+---
+
+## 11. v0.7.0 Phase-5 Real-World `source_qfbv`, Automated `infer-spec`, `CPW1` Multi-Function Verify & Release CI
+
+1. **Multi-File `source_qfbv` (`crates/cellproof-engine/src/source_qfbv.rs`):**
+   - Cross-file closure function table (`parse_closure_functions`) resolves qualified (`helper::f`, `util.f`) and unqualified sibling helpers discovered by `discover_source_closure`.
+   - Full `match`/`switch` lowering across Rust (`match` + `a..=b`), Zig (`switch` + `a...b`), C/C++/TS (`switch`/`case`/`default`, fail-closed on non-empty fallthrough), and Python (`match`/`case`), with non-exhaustive match safety assertions.
+   - Symbolic fixed-size local arrays (`SymVal::Array`, up to `MAX_ARRAY_LEN = 64`) with McCarthy `ite` reads/writes and automatic path-guarded `0 <= idx < len` out-of-bounds safety traps.
+2. **Automated Contract Mining (`crates/cellproof-engine/src/spec_infer.rs`, `crates/cellproof-cli/src/cmd_infer.rs`):**
+   - `infer_specs_for_source` extracts pure function signatures & ABI parameter order via `inspect_source_functions`, mines overflow/div-by-zero/loop-safe preconditions, synthesizes exact AST or universally-verified relational postconditions, checks `WeakSpec` strength, generates concrete witnesses, and renders single- or multi-function `.spec.toml` drafts.
+   - `cmd_gate.rs` blocks AI from mutating `.agents/specs/**` via `cellproof infer-spec --out`, preserving the human-only Spec-Guard boundary.
+3. **`CPW1` Multi-Function Verify Parity & Release CI (`daemon.rs`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`):**
+   - `daemon::handle_verify_job` now resolves all `[[functions]]` entries from bundled `.spec.toml` files identically to `handle_build_job` and `cmd_verify`.
+   - CI enforces bare-metal `riscv64gc-unknown-none-elf --features signing` on every push, and `release.yml` builds & `B1`-audits 5 platform binaries with `SHA256SUMS.txt` on `v*` tags.

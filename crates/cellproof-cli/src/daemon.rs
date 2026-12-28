@@ -299,7 +299,8 @@ fn handle_cpw1_build_frame(
                 .encode()
                 .unwrap_or_default();
             }
-            let fn_filter = (!req.function.is_empty()).then_some(req.function.as_str());
+            let fn_filter =
+                (!req.function.is_empty() && req.function != "*").then_some(req.function.as_str());
             if let Ok(mut fns) = load_spec_toml(&sp).and_then(|d| d.resolved_functions(fn_filter)) {
                 if !fns.is_empty() {
                     let first = fns.remove(0);
@@ -646,25 +647,40 @@ pub fn handle_cpw1_frame_with_registry(
         VerifyLanguage::Lean4Manual => "lean4",
     };
 
-    let mut contract = ContractSpec {
-        function: fn_name.clone(),
-        params: BTreeMap::new(),
-        requires_expr: String::from("true"),
-        ensures_expr: String::from("true"),
-    };
-    let mut param_order = Vec::new();
-    let mut return_type = String::from("u64");
+    let mut fn_targets: Vec<(ContractSpec, Vec<String>, String, u32)> = Vec::new();
     if let Some(spec_rel) = bundle_val.get("spec_file").and_then(|v| v.as_str()) {
-        if let Ok(doc) = load_spec_toml(&tmp.path().join(spec_rel)) {
-            contract = ContractSpec {
-                function: fn_name.clone(),
-                params: doc.params,
-                requires_expr: doc.requires,
-                ensures_expr: doc.ensures,
-            };
-            param_order = doc.param_order;
-            return_type = doc.return_type;
+        let fn_filter =
+            (!req.function.is_empty() && req.function != "*").then_some(req.function.as_str());
+        if let Ok(fns) = load_spec_toml(&tmp.path().join(spec_rel))
+            .and_then(|doc| doc.resolved_functions(fn_filter))
+        {
+            for f in fns {
+                fn_targets.push((
+                    ContractSpec {
+                        function: f.function,
+                        params: f.params,
+                        requires_expr: f.requires,
+                        ensures_expr: f.ensures,
+                    },
+                    f.param_order,
+                    f.return_type,
+                    f.unwind,
+                ));
+            }
         }
+    }
+    if fn_targets.is_empty() {
+        fn_targets.push((
+            ContractSpec {
+                function: fn_name.clone(),
+                params: BTreeMap::new(),
+                requires_expr: String::from("true"),
+                ensures_expr: String::from("true"),
+            },
+            Vec::new(),
+            String::from("u64"),
+            16,
+        ));
     }
 
     let cancel_token = registry.register(req.job_id);
@@ -672,30 +688,73 @@ pub fn handle_cpw1_frame_with_registry(
         registry,
         job_id: req.job_id,
     };
-    let ctx = VerifyRequestContext {
-        language: String::from(lang_str),
-        entry_file: tmp.path().join(entry_rel),
-        function_name: fn_name,
-        contract,
-        param_order,
-        return_type,
-        strict_spec: false,
-        unwind: 16,
-        lean_model_path: None,
-        theorem_name: None,
-        v4_spec_path: None,
-        v4_spec_sha256: None,
-        v4_proof_path: None,
-        x86_lean_pkg_dir: None,
-        binary_artifact: None,
-        limits: RunnerLimits {
-            timeout_ms: req.timeout_ms,
-            cancel_token: Some(cancel_token.clone()),
-            ..RunnerLimits::default()
-        },
-    };
 
-    let result = AdapterRegistry::verify(runner, &ctx);
+    let mut agg_obs = Vec::new();
+    let mut min_rank = u8::MAX;
+    let mut last_res = None;
+    for (contract, param_order, return_type, unwind) in fn_targets {
+        let ctx = VerifyRequestContext {
+            language: String::from(lang_str),
+            entry_file: tmp.path().join(entry_rel),
+            function_name: contract.function.clone(),
+            contract,
+            param_order,
+            return_type,
+            strict_spec: false,
+            unwind,
+            lean_model_path: None,
+            theorem_name: None,
+            v4_spec_path: None,
+            v4_spec_sha256: None,
+            v4_proof_path: None,
+            x86_lean_pkg_dir: None,
+            binary_artifact: None,
+            limits: RunnerLimits {
+                timeout_ms: req.timeout_ms,
+                cancel_token: Some(cancel_token.clone()),
+                ..RunnerLimits::default()
+            },
+        };
+        let one = AdapterRegistry::verify(runner, &ctx);
+        if one.status != AdapterStatus::Proved {
+            last_res = Some(one);
+            break;
+        }
+        let r = cellproof_core::receipt::assurance_code(&one.assurance_level).unwrap_or(2);
+        min_rank = min_rank.min(r);
+        for ob in one.obligations {
+            if !agg_obs
+                .iter()
+                .any(|e: &cellproof_core::receipt::ObligationRecord| {
+                    e.obligation_id == ob.obligation_id
+                })
+            {
+                agg_obs.push(ob);
+            }
+        }
+        last_res = Some(cellproof_engine::adapters::AdapterVerifyResult {
+            status: AdapterStatus::Proved,
+            assurance_level: String::from(
+                cellproof_core::receipt::assurance_from_code(min_rank).unwrap_or("V2"),
+            ),
+            obligations: agg_obs.clone(),
+            counterexamples: Vec::new(),
+            subset_findings: Vec::new(),
+            verifier_tool: one.verifier_tool,
+            verifier_version: one.verifier_version,
+            artifact_path: one.artifact_path,
+            artifact_sha256: one.artifact_sha256,
+            raw_output: one.raw_output,
+            weak_spec_warning: one.weak_spec_warning,
+        });
+    }
+    let result = last_res.unwrap_or_else(|| {
+        cellproof_engine::adapters::AdapterVerifyResult::blocked(
+            AdapterStatus::Failed,
+            "daemon",
+            "no verification target resolved",
+        )
+    });
     let elapsed_ms = start.elapsed().as_millis() as u32;
     if cancel_token.is_cancelled() {
         let rep = signed_error_reply(

@@ -3,9 +3,9 @@ name: cellproof
 description: CLI-first formal verification, multi-format binary verification (ELF64 / PE32+ / Mach-O 64), hybrid cross-platform compiler, and universal Spec-Guard for Rust, Zig, C, C++, and Python (plus optional TypeScript).
 ---
 
-# CellProof v0.6 — Universal OS & AI Coding Agent Skill
+# CellProof v0.7 — Universal OS & AI Coding Agent Skill
 
-Use the single cross-platform `cellproof` binary during your implementation, compilation, PCE signing, workspace `check`, and Auto-CEGIS self-repair loop across Linux, macOS, Windows, and CellOS (with built-in Zero-Prover offline `V2` source verification across all 6 languages and Zero-Z3 `V3` binary verification).
+Use the single cross-platform `cellproof` binary during your implementation, compilation, PCE signing, draft spec inference, workspace `check`, and Auto-CEGIS self-repair loop across Linux, macOS, Windows, and CellOS (with built-in Zero-Prover offline `V2` source verification across all 6 languages supporting cross-file helpers + `match`/`switch` + `QF_ABV` arrays, and Zero-Z3 `V3` binary verification).
 
 ## Hard Rules (Non-Negotiable)
 1. **Spec-Guard:** NEVER edit files under `.agents/specs/**`, `.cellproof/**`, `.git/hooks/**`, `.claude/**`, `.omy/**`, `.opencode/**`, or `.cursor/**`. Specs are authored/approved and cryptographically signed by a human via `cellproof lock-spec --sign`.
@@ -29,8 +29,10 @@ Use the single cross-platform `cellproof` binary during your implementation, com
    # Bounded Verify -> Counterexample -> Synthesize -> Re-Verify loop with automatic rollback on failure
    cellproof cegis run <entry_file> --spec .agents/specs/<target>.spec.toml --agent-cmd "<repair_cmd>" --max-iters 5 --out .agents/receipts/<target>.proof.json --json
    ```
-3. **Explain Spec Before Asking Human to Sign:**
+3. **Infer Draft Spec or Explain Existing Spec Before Asking Human to Sign:**
    ```bash
+   # Read-only draft contract inference for human review (AI may NEVER write to .agents/specs/**)
+   cellproof infer-spec <entry_file> --json
    cellproof explain-spec .agents/specs/<target>.spec.toml
    ```
 4. **Verify Source (+ Optional Compiled Binary):**

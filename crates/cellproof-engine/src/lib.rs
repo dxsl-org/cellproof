@@ -21,5 +21,6 @@ pub mod mutation_sanity;
 pub mod qfbv_solver;
 pub mod runner;
 pub mod source_qfbv;
+pub mod spec_infer;
 pub mod toolchain_pack;
 pub mod vacuity_smt;

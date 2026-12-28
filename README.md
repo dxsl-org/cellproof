@@ -120,6 +120,21 @@ cellproof agent install --target all
 
 ---
 
+## v0.7.0 Phase-5 Real-World `source_qfbv` (`match`/`switch` + `QF_ABV` Arrays + Cross-File Helpers), `cellproof infer-spec` & Release CI
+
+- **Upgraded Multi-File `source_qfbv` (`crates/cellproof-engine/src/source_qfbv.rs`):**
+  - **Cross-File Helper Inlining:** Uses `discover_source_closure` to parse and inline pure helper functions from imported sibling modules (`mod helper;` / `helper::fn(...)`, `#include "helper.h"`, `@import("helper.zig")`, `from util import ...`, `util.fn(...)`) across all 6 languages.
+  - **`match` / `switch` Support:** Models Rust `match` (expressions + inclusive range patterns `a..=b`), Zig `switch` (`a...b`), C/C++/TypeScript `switch` (rejecting unsafe fallthrough), and Python 3.10+ `match`/`case`, failing closed on non-exhaustive switches.
+  - **Fixed-Size Symbolic Arrays (`QF_ABV`) with Automatic Out-of-Bounds Traps:** Supports array literals/repeats (`[e0, e1]`, `[0; N]`, C `T arr[N] = {...}`), symbolic reads/writes (`arr[idx]`, `arr[idx] = val`), `.len()`/`len(arr)`, and exact `0 <= idx < len` bounds checking that produces concrete counterexamples for any reachable OOB index.
+- **Automated Specification Inference (`cellproof infer-spec`, `spec_infer.rs`):**
+  - Mines safe preconditions (`requires`), exact algebraic / branching / relational postconditions (`ensures`), `WeakSpec` strength status, and concrete witnesses from existing pure source files, rendering single- or multi-function (`[[functions]]`) `.spec.toml` drafts for human review.
+  - Hardened in `cellproof gate pre-tool`: AI agents are blocked from passing `--out .agents/specs/...` to `cellproof infer-spec`, while read-only `cellproof infer-spec <file> --json` remains permitted.
+- **Multi-Function `CPW1` `VerifyJobRequest` Parity & Cross-Platform Release CI:**
+  - `cellproof daemon` now resolves all `[[functions]]` entries on both `VerifyJobRequest` and `BuildJobRequest`, aggregating obligations and failing closed if any function fails.
+  - Updated [.github/workflows/ci.yml](.github/workflows/ci.yml) with bare-metal `riscv64gc-unknown-none-elf --features signing` verification and added [.github/workflows/release.yml](.github/workflows/release.yml) for 5-target (`linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `macos-x86_64`, `windows-x86_64`) self-audited release builds.
+
+---
+
 ## Licensing
 
 Dual-licensed under **Apache-2.0 OR MIT** ([LICENSE-APACHE](LICENSE-APACHE), [LICENSE-MIT](LICENSE-MIT)).

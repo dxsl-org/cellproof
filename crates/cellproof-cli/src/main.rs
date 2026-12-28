@@ -11,6 +11,7 @@ mod cmd_cegis;
 mod cmd_check;
 mod cmd_explain;
 mod cmd_gate;
+mod cmd_infer;
 mod cmd_lock;
 mod cmd_receipt;
 mod cmd_scan;
@@ -333,6 +334,22 @@ enum Commands {
         /// Refuse trivial `WeakSpec` postconditions.
         #[arg(long)]
         strict_spec: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Automatically infer mathematically pre-verified `.spec.toml` draft contracts (`V2` + witnesses) for human review.
+    InferSpec {
+        /// Source file to inspect (Rust, Zig, C, C++, Python, TypeScript).
+        entry: PathBuf,
+        /// Override source language (`rust`, `zig`, `c`, `cpp`, `python`, `typescript`).
+        #[arg(long)]
+        lang: Option<String>,
+        /// Restrict contract mining to a single function name.
+        #[arg(long = "fn")]
+        function: Option<String>,
+        /// Optional output `.spec.toml` draft path (Spec-Guard blocks AI from writing `.agents/specs/**`).
+        #[arg(long)]
+        out: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -914,6 +931,19 @@ fn main() -> ExitCode {
             passphrase_stdin,
             allow_partial,
             strict_spec,
+            json,
+        }),
+        Commands::InferSpec {
+            entry,
+            lang,
+            function,
+            out,
+            json,
+        } => cmd_infer::run_infer_spec(cmd_infer::InferSpecCliOpts {
+            entry,
+            lang,
+            function,
+            out,
             json,
         }),
         Commands::Gate { action } => match action {
@@ -2278,6 +2308,149 @@ mod tests {
         assert!(
             rep3.targets[1].cached,
             "untouched Rust target must hit cache"
+        );
+    }
+
+    #[test]
+    fn infer_spec_mines_verified_multifunction_contracts_and_gate_blocks_protected_out() {
+        use cellproof_engine::adapters::AdapterStatus;
+        use cellproof_engine::runner::RunnerLimits;
+        use cellproof_engine::spec_infer::infer_specs_for_source;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("ops.py");
+        std::fs::write(
+            &src,
+            "def clamp_val(x: int, limit: int) -> int:\n    if x > limit:\n        return limit\n    return x\n\ndef inc(x: int) -> int:\n    return x + 1\n",
+        )
+        .unwrap();
+
+        // Zero external provers available: infer-spec must still prove V2 offline
+        let mock = MockRunner::new(Vec::<String>::new(), vec![]);
+        let rep =
+            infer_specs_for_source(&mock, &src, Some("python"), None, &RunnerLimits::default())
+                .unwrap();
+        assert!(rep.ok, "infer_spec failed: {:?}", rep.functions);
+        assert_eq!(rep.functions.len(), 2);
+        assert!(rep.functions.iter().all(|f| f.verified_v2));
+
+        let spec_path = tmp.path().join("draft.spec.toml");
+        std::fs::write(&spec_path, &rep.rendered_spec_toml).unwrap();
+        let parsed = cmd_verify::load_spec_toml(&spec_path)
+            .unwrap()
+            .resolved_functions(None)
+            .unwrap();
+        assert_eq!(parsed.len(), 2);
+
+        let verified = cmd_verify::execute_verify_with_runner_in_root(
+            &mock,
+            &cmd_verify::VerifyCliOpts {
+                entry: src,
+                spec: spec_path,
+                binary: None,
+                residuals: None,
+                manual_lean: None,
+                lock: None,
+                pubkey: None,
+                lang: Some(String::from("python")),
+                function: None,
+                runner: String::from("local"),
+                strict_spec: true,
+                allow_partial: false,
+                out: None,
+                json: true,
+            },
+            tmp.path(),
+        )
+        .unwrap();
+        assert_eq!(verified.status, AdapterStatus::Proved);
+        assert_eq!(verified.assurance_level, "V2");
+
+        // Spec-Guard MUST block AI from invoking `cellproof infer-spec --out .agents/specs/...`
+        assert!(cmd_gate::evaluate_pre_tool_payload(
+            r#"{"tool_name":"Bash","tool_input":{"command":"cellproof infer-spec src/ops.py --out .agents/specs/ops.spec.toml"}}"#
+        )
+        .is_err());
+        // Read-only `infer-spec --json` to stdout is allowed
+        assert!(cmd_gate::evaluate_pre_tool_payload(
+            r#"{"tool_name":"Bash","tool_input":{"command":"cellproof infer-spec src/ops.py --json"}}"#
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn daemon_verify_job_verifies_multifunction_spec_over_cpw1() {
+        use cellproof_core::receipt::{hex_decode_exact, sha256_hex};
+        use cellproof_core::wire::AssuranceLevelWire;
+
+        let spec_body = "target = \"ops\"\nlanguage = \"python\"\n\n[[functions]]\nfunction = \"debit\"\nreturn_type = \"int\"\nrequires = \"balance >= 0 && balance <= 1000 && amount >= 0 && amount <= 1000\"\nensures = \"((amount > balance) ==> (result == 0)) && ((amount <= balance) ==> (result == balance - amount))\"\n[functions.params]\nbalance = \"int\"\namount = \"int\"\n\n[[functions]]\nfunction = \"credit\"\nreturn_type = \"int\"\nrequires = \"balance >= 0 && balance <= 1000 && amount >= 0 && amount <= 1000\"\nensures = \"result == balance + amount\"\n[functions.params]\nbalance = \"int\"\namount = \"int\"\n";
+        let spec_digest: [u8; 32] = hex_decode_exact(&sha256_hex(spec_body.as_bytes())).unwrap();
+
+        let good_bundle = serde_json::json!({
+            "entry_file": "src/ops.py",
+            "spec_file": "ops.spec.toml",
+            "files": {
+                "src/ops.py": "def debit(balance: int, amount: int) -> int:\n    if amount > balance:\n        return 0\n    return balance - amount\n\ndef credit(balance: int, amount: int) -> int:\n    return balance + amount\n",
+                "ops.spec.toml": spec_body,
+            }
+        });
+        let req = VerifyJobRequest {
+            job_id: 701,
+            language: VerifyLanguage::Python,
+            target_tier: VerifyTargetTier::L3Contract,
+            allow_partial_manual: false,
+            timeout_ms: 5000,
+            spec_sha256: spec_digest,
+            source_bundle_sha256: [0u8; 32],
+            function: String::from("*"),
+            bundle: serde_json::to_vec(&good_bundle).unwrap(),
+        };
+        let mock = MockRunner::new(Vec::<String>::new(), vec![]);
+        let rep_bytes =
+            daemon::handle_cpw1_frame(&req.encode().unwrap(), &mock, b"test-worker-key");
+        let rep = VerifyJobReply::decode(&rep_bytes).unwrap();
+        assert_eq!(
+            rep.verdict,
+            VerifyVerdict::Proved,
+            "summary: {}",
+            rep.summary
+        );
+        assert_eq!(rep.assurance, AssuranceLevelWire::V2);
+        assert!(
+            rep.proved_count >= 4,
+            "expected >= 4 proved obligations across 2 functions, got {}",
+            rep.proved_count
+        );
+
+        // Mutate the 2nd function (`credit`) -> CPW1 daemon MUST return Counterexample
+        let bad_bundle = serde_json::json!({
+            "entry_file": "src/ops.py",
+            "spec_file": "ops.spec.toml",
+            "files": {
+                "src/ops.py": "def debit(balance: int, amount: int) -> int:\n    if amount > balance:\n        return 0\n    return balance - amount\n\ndef credit(balance: int, amount: int) -> int:\n    return balance + amount + 1\n",
+                "ops.spec.toml": spec_body,
+            }
+        });
+        let bad_req = VerifyJobRequest {
+            job_id: 702,
+            language: VerifyLanguage::Python,
+            target_tier: VerifyTargetTier::L3Contract,
+            allow_partial_manual: false,
+            timeout_ms: 5000,
+            spec_sha256: spec_digest,
+            source_bundle_sha256: [0u8; 32],
+            function: String::from("*"),
+            bundle: serde_json::to_vec(&bad_bundle).unwrap(),
+        };
+        let bad_bytes =
+            daemon::handle_cpw1_frame(&bad_req.encode().unwrap(), &mock, b"test-worker-key");
+        let bad_rep = VerifyJobReply::decode(&bad_bytes).unwrap();
+        assert_eq!(
+            bad_rep.verdict,
+            VerifyVerdict::Counterexample,
+            "expected Counterexample on mutated 2nd function, got {:?} ({})",
+            bad_rep.verdict,
+            bad_rep.summary
         );
     }
 }

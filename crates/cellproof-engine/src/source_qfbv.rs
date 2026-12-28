@@ -29,6 +29,7 @@ use crate::qfbv_solver::{Bv, BvSolver, SatOutcome, DEFAULT_MAX_CONFLICTS, LIT_FA
 const MATH_WIDTH: usize = 68;
 const MAX_SOURCE_CALL_DEPTH: usize = 4;
 const MAX_SOURCE_UNROLL: usize = 32;
+const MAX_ARRAY_LEN: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceLang {
@@ -141,12 +142,34 @@ impl SymType {
             _ => None,
         }
     }
+    fn to_spec_str(self) -> &'static str {
+        if self.is_bool {
+            return "bool";
+        }
+        if self.safe_int53 {
+            return "SafeInt53";
+        }
+        if self.math_unbounded {
+            return "int";
+        }
+        match (self.signed, self.width) {
+            (false, 8) => "u8",
+            (false, 16) => "u16",
+            (false, 32) => "u32",
+            (false, _) => "u64",
+            (true, 8) => "i8",
+            (true, 16) => "i16",
+            (true, 32) => "i32",
+            (true, _) => "i64",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 enum SymVal {
     Bool(i32),
     Int { bv: Bv, ty: SymType },
+    Array(Vec<SymVal>),
 }
 
 impl SymVal {
@@ -154,6 +177,10 @@ impl SymVal {
         match self {
             Self::Bool(_) => SymType::BOOL,
             Self::Int { ty, .. } => *ty,
+            Self::Array(elems) => elems
+                .first()
+                .map(Self::ty)
+                .unwrap_or_else(|| SymType::fixed(64, false)),
         }
     }
 }
@@ -353,8 +380,9 @@ fn lex_code(stripped: &str, lang: SourceLang) -> Result<Vec<Tok>, String> {
         let rem = &stripped[i..];
         let mut matched: Option<&'static str> = None;
         for sym in [
-            "===", "!==", "<<=", ">>=", "..=", "+=", "-=", "*=", "&=", "|=", "^=", "==", "!=",
-            "<=", ">=", "&&", "||", "<<", ">>", "+%", "-%", "*%", "//", "->", "=>", "::", "..",
+            "===", "!==", "<<=", ">>=", "...", "..=", "+=", "-=", "*=", "&=", "|=", "^=", "==",
+            "!=", "<=", ">=", "&&", "||", "<<", ">>", "+%", "-%", "*%", "//", "->", "=>", "::",
+            "..",
         ] {
             if rem.starts_with(sym) {
                 matched = Some(sym);
@@ -455,6 +483,11 @@ enum Stmt {
         op: Option<&'static str>,
         rhs: SExpr,
     },
+    IndexAssign {
+        name: String,
+        index: SExpr,
+        rhs: SExpr,
+    },
     If {
         cond: SExpr,
         then_body: Vec<Stmt>,
@@ -476,6 +509,13 @@ enum Stmt {
     Return(SExpr),
     TailExpr(SExpr),
     Noop,
+}
+
+#[derive(Clone, Debug)]
+enum MatchPat {
+    Int(i128),
+    Bool(bool),
+    Range(i128, i128),
 }
 
 #[derive(Clone, Debug)]
@@ -503,6 +543,17 @@ enum SExpr {
         recv: Box<SExpr>,
         method: String,
         args: Vec<SExpr>,
+    },
+    ArrayLit(Vec<SExpr>),
+    ArrayRepeat(Box<SExpr>, usize),
+    Index {
+        base: Box<SExpr>,
+        index: Box<SExpr>,
+    },
+    Match {
+        scrutinee: Box<SExpr>,
+        arms: Vec<(Vec<MatchPat>, SExpr)>,
+        default_arm: Option<Box<SExpr>>,
     },
 }
 
@@ -925,6 +976,9 @@ impl<'a> Parser<'a> {
         if self.eat_ident("if") {
             return self.parse_python_if_tail();
         }
+        if self.eat_ident("match") {
+            return self.parse_python_match();
+        }
         if self.eat_ident("while") {
             let cond = self.parse_expr()?;
             self.expect_sym(":")?;
@@ -974,8 +1028,20 @@ impl<'a> Parser<'a> {
             });
         }
 
-        // Assignment or annotated assignment `x [: int] = expr` or `x += expr`
+        // Assignment, index assignment `arr[idx] = expr`, or annotated assignment `x [: int] = expr`
         if let Some(Tok::Ident(name)) = self.peek().cloned() {
+            if matches!(self.peek_n(1), Some(Tok::Sym("["))) {
+                let save = self.pos;
+                self.pos += 2;
+                if let Ok(index) = self.parse_expr() {
+                    if self.eat_sym("]") && self.eat_sym("=") {
+                        let rhs = self.parse_expr()?;
+                        self.skip_newlines();
+                        return Ok(Stmt::IndexAssign { name, index, rhs });
+                    }
+                }
+                self.pos = save;
+            }
             if matches!(self.peek_n(1), Some(Tok::Sym(":"))) {
                 self.pos += 2;
                 let ty = self.parse_type_tokens();
@@ -1036,6 +1102,201 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn parse_pat_int(&mut self) -> Result<i128, String> {
+        let neg = self.eat_sym("-");
+        let Some(&Tok::Int(v, _)) = self.peek() else {
+            return Err(format!("expected integer pattern, found {:?}", self.peek()));
+        };
+        self.pos += 1;
+        let signed_v = i128::try_from(v).map_err(|_| String::from("pattern int overflow"))?;
+        Ok(if neg { -signed_v } else { signed_v })
+    }
+
+    fn parse_match_pattern(&mut self) -> Result<Option<MatchPat>, String> {
+        if self.eat_ident("_") || self.eat_ident("else") {
+            return Ok(None);
+        }
+        if let Some(&Tok::Bool(b)) = self.peek() {
+            self.pos += 1;
+            return Ok(Some(MatchPat::Bool(b)));
+        }
+        let lo = self.parse_pat_int()?;
+        if self.eat_sym("..=") || self.eat_sym("...") {
+            let hi = self.parse_pat_int()?;
+            return Ok(Some(MatchPat::Range(lo, hi)));
+        }
+        Ok(Some(MatchPat::Int(lo)))
+    }
+
+    fn pat_cond_expr(scrutinee: &SExpr, pats: &[MatchPat]) -> SExpr {
+        let mut iter = pats.iter().map(|p| match *p {
+            MatchPat::Bool(b) => {
+                SExpr::Binary("==", Box::new(scrutinee.clone()), Box::new(SExpr::Bool(b)))
+            }
+            MatchPat::Int(v) => {
+                let lit = if v < 0 {
+                    SExpr::Unary("-", Box::new(SExpr::Int(v.unsigned_abs(), None)))
+                } else {
+                    SExpr::Int(v as u128, None)
+                };
+                SExpr::Binary("==", Box::new(scrutinee.clone()), Box::new(lit))
+            }
+            MatchPat::Range(lo, hi) => {
+                let lo_e = if lo < 0 {
+                    SExpr::Unary("-", Box::new(SExpr::Int(lo.unsigned_abs(), None)))
+                } else {
+                    SExpr::Int(lo as u128, None)
+                };
+                let hi_e = if hi < 0 {
+                    SExpr::Unary("-", Box::new(SExpr::Int(hi.unsigned_abs(), None)))
+                } else {
+                    SExpr::Int(hi as u128, None)
+                };
+                SExpr::Binary(
+                    "&&",
+                    Box::new(SExpr::Binary(
+                        ">=",
+                        Box::new(scrutinee.clone()),
+                        Box::new(lo_e),
+                    )),
+                    Box::new(SExpr::Binary(
+                        "<=",
+                        Box::new(scrutinee.clone()),
+                        Box::new(hi_e),
+                    )),
+                )
+            }
+        });
+        let first = iter.next().unwrap_or(SExpr::Bool(false));
+        iter.fold(first, |acc, e| {
+            SExpr::Binary("||", Box::new(acc), Box::new(e))
+        })
+    }
+
+    fn parse_python_match(&mut self) -> Result<Stmt, String> {
+        let scrutinee = self.parse_expr()?;
+        self.expect_sym(":")?;
+        self.skip_newlines();
+        if !matches!(self.bump(), Some(Tok::Indent)) {
+            return Err(String::from("expected indented Python match block"));
+        }
+        let mut arms: Vec<(Vec<MatchPat>, Vec<Stmt>)> = Vec::new();
+        let mut default_body: Option<Vec<Stmt>> = None;
+        loop {
+            self.skip_newlines();
+            if matches!(self.peek(), Some(Tok::Dedent) | None) {
+                if matches!(self.peek(), Some(Tok::Dedent)) {
+                    self.pos += 1;
+                }
+                break;
+            }
+            if !self.eat_ident("case") {
+                return Err(format!(
+                    "expected 'case' in Python match, found {:?}",
+                    self.peek()
+                ));
+            }
+            let mut pats = Vec::new();
+            let mut is_wild = false;
+            loop {
+                match self.parse_match_pattern()? {
+                    Some(p) => pats.push(p),
+                    None => is_wild = true,
+                }
+                if !self.eat_sym("|") {
+                    break;
+                }
+            }
+            self.expect_sym(":")?;
+            self.skip_newlines();
+            let body = self.parse_python_block()?;
+            if is_wild {
+                default_body = Some(body);
+            } else {
+                arms.push((pats, body));
+            }
+        }
+        let mut cur_else = default_body.unwrap_or_else(|| vec![Stmt::Assert(SExpr::Bool(false))]);
+        for (pats, body) in arms.into_iter().rev() {
+            cur_else = vec![Stmt::If {
+                cond: Self::pat_cond_expr(&scrutinee, &pats),
+                then_body: body,
+                else_body: cur_else,
+            }];
+        }
+        Ok(cur_else.into_iter().next().unwrap_or(Stmt::Noop))
+    }
+
+    fn parse_c_switch(&mut self) -> Result<Stmt, String> {
+        self.expect_sym("(")?;
+        let scrutinee = self.parse_expr()?;
+        self.expect_sym(")")?;
+        self.expect_sym("{")?;
+        let mut arms: Vec<(Vec<MatchPat>, Vec<Stmt>)> = Vec::new();
+        let mut default_body: Option<Vec<Stmt>> = None;
+        while !self.eat_sym("}") {
+            if self.pos >= self.toks.len() {
+                return Err(String::from("unterminated switch block"));
+            }
+            let mut pats = Vec::new();
+            let mut is_default = false;
+            loop {
+                if self.eat_ident("case") {
+                    if let Some(p) = self.parse_match_pattern()? {
+                        pats.push(p);
+                    }
+                    self.expect_sym(":")?;
+                } else if self.eat_ident("default") {
+                    is_default = true;
+                    self.expect_sym(":")?;
+                } else {
+                    break;
+                }
+            }
+            if pats.is_empty() && !is_default {
+                return Err(format!(
+                    "expected 'case' or 'default' in switch, found {:?}",
+                    self.peek()
+                ));
+            }
+            let mut body = Vec::new();
+            let mut terminated = false;
+            while !matches!(self.peek(), None | Some(Tok::Sym("}")))
+                && !matches!(self.peek(), Some(Tok::Ident(w)) if w == "case" || w == "default")
+            {
+                if self.eat_ident("break") {
+                    let _ = self.eat_sym(";");
+                    terminated = true;
+                    break;
+                }
+                let st = self.parse_brace_stmt()?;
+                if matches!(st, Stmt::Return(_)) {
+                    terminated = true;
+                }
+                body.push(st);
+            }
+            if !terminated && !is_default && !matches!(self.peek(), Some(Tok::Sym("}"))) {
+                return Err(String::from(
+                    "non-empty switch fallthrough without break/return is not modeled",
+                ));
+            }
+            if is_default {
+                default_body = Some(body);
+            } else {
+                arms.push((pats, body));
+            }
+        }
+        let mut cur_else = default_body.unwrap_or_else(|| vec![Stmt::Assert(SExpr::Bool(false))]);
+        for (pats, body) in arms.into_iter().rev() {
+            cur_else = vec![Stmt::If {
+                cond: Self::pat_cond_expr(&scrutinee, &pats),
+                then_body: body,
+                else_body: cur_else,
+            }];
+        }
+        Ok(cur_else.into_iter().next().unwrap_or(Stmt::Noop))
+    }
+
     fn parse_brace_block(&mut self) -> Result<Vec<Stmt>, String> {
         self.expect_sym("{")?;
         let mut stmts = Vec::new();
@@ -1059,6 +1320,13 @@ impl<'a> Parser<'a> {
         }
         if self.eat_ident("if") {
             return self.parse_brace_if();
+        }
+        if matches!(
+            self.lang,
+            SourceLang::C | SourceLang::Cpp | SourceLang::TypeScript
+        ) && self.eat_ident("switch")
+        {
+            return self.parse_c_switch();
         }
         if self.eat_ident("while") {
             let cond = if self.lang != SourceLang::Rust {
@@ -1088,7 +1356,7 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::Assert(c));
         }
 
-        // Local declarations: `let [mut] x [: T] = e;`, `const/var x [: T] = e;`
+        // Local declarations: `let [mut] x [: T | [T; N]] = e;`, `const/var x [: T] = e;`
         if matches!(
             self.peek(),
             Some(Tok::Ident(kw)) if matches!(kw.as_str(), "let" | "var" | "const")
@@ -1097,7 +1365,17 @@ impl<'a> Parser<'a> {
             let _ = self.eat_ident("mut");
             let name = self.expect_ident_name()?;
             let ty = if self.eat_sym(":") {
-                self.parse_type_tokens()
+                if matches!(self.peek(), Some(Tok::Sym("["))) {
+                    self.pos += 1;
+                    let elem_ty = self.parse_type_tokens();
+                    while !matches!(self.peek(), None | Some(Tok::Sym("]"))) {
+                        self.pos += 1;
+                    }
+                    let _ = self.eat_sym("]");
+                    elem_ty
+                } else {
+                    self.parse_type_tokens()
+                }
             } else {
                 None
             };
@@ -1107,13 +1385,30 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::Let { name, ty, init });
         }
 
-        // C/C++ typed local declaration: `uint64_t acc = 0;`
+        // C/C++ typed local declaration: `uint64_t acc = 0;` or `uint64_t arr[4] = {1, 2, 3, 4};`
         if self.lang.is_c_like() {
             let save = self.pos;
             if let Some(ty) = self.parse_type_tokens() {
                 if let Some(Tok::Ident(name)) = self.peek().cloned() {
                     self.pos += 1;
-                    if self.eat_sym("=") {
+                    if self.eat_sym("[") {
+                        while !matches!(self.peek(), None | Some(Tok::Sym("]"))) {
+                            self.pos += 1;
+                        }
+                        if self.eat_sym("]") && self.eat_sym("=") && self.eat_sym("{") {
+                            let mut elems = Vec::new();
+                            while !self.eat_sym("}") {
+                                elems.push(self.parse_expr()?);
+                                let _ = self.eat_sym(",");
+                            }
+                            let _ = self.eat_sym(";");
+                            return Ok(Stmt::Let {
+                                name,
+                                ty: Some(ty),
+                                init: SExpr::ArrayLit(elems),
+                            });
+                        }
+                    } else if self.eat_sym("=") {
                         let init = self.parse_expr()?;
                         let _ = self.eat_sym(";");
                         return Ok(Stmt::Let {
@@ -1127,8 +1422,20 @@ impl<'a> Parser<'a> {
             self.pos = save;
         }
 
-        // Assignment `x = e;` / `x += e;` / C `x++` / `x--`
+        // Index assignment `arr[idx] = rhs;` or scalar assignment `x = e;` / `x += e;` / `x++`
         if let Some(Tok::Ident(name)) = self.peek().cloned() {
+            if matches!(self.peek_n(1), Some(Tok::Sym("["))) {
+                let save = self.pos;
+                self.pos += 2;
+                if let Ok(index) = self.parse_expr() {
+                    if self.eat_sym("]") && self.eat_sym("=") {
+                        let rhs = self.parse_expr()?;
+                        let _ = self.eat_sym(";");
+                        return Ok(Stmt::IndexAssign { name, index, rhs });
+                    }
+                }
+                self.pos = save;
+            }
             if let Some(Tok::Sym(op)) = self.peek_n(1) {
                 let op = *op;
                 if op == "=" {
@@ -1479,25 +1786,96 @@ impl<'a> Parser<'a> {
 
     fn parse_postfix(&mut self) -> Result<SExpr, String> {
         let mut expr = self.parse_primary()?;
-        while self.eat_sym(".") {
-            let method = self.expect_ident_name()?;
-            if !self.eat_sym("(") {
-                return Err(format!(
-                    "field access '.{method}' is not modeled in source_qfbv"
-                ));
+        loop {
+            if self.eat_sym(".") {
+                let method = self.expect_ident_name()?;
+                if !self.eat_sym("(") {
+                    if method == "length" && self.lang == SourceLang::TypeScript {
+                        expr = SExpr::MethodCall {
+                            recv: Box::new(expr),
+                            method: String::from("len"),
+                            args: Vec::new(),
+                        };
+                        continue;
+                    }
+                    return Err(format!(
+                        "field access '.{method}' is not modeled in source_qfbv"
+                    ));
+                }
+                let mut args = Vec::new();
+                while !self.eat_sym(")") {
+                    args.push(self.parse_expr()?);
+                    let _ = self.eat_sym(",");
+                }
+                expr = SExpr::MethodCall {
+                    recv: Box::new(expr),
+                    method,
+                    args,
+                };
+            } else if self.eat_sym("[") {
+                let idx = self.parse_expr()?;
+                self.expect_sym("]")?;
+                expr = SExpr::Index {
+                    base: Box::new(expr),
+                    index: Box::new(idx),
+                };
+            } else {
+                break;
             }
-            let mut args = Vec::new();
-            while !self.eat_sym(")") {
-                args.push(self.parse_expr()?);
-                let _ = self.eat_sym(",");
-            }
-            expr = SExpr::MethodCall {
-                recv: Box::new(expr),
-                method,
-                args,
-            };
         }
         Ok(expr)
+    }
+
+    fn parse_rust_zig_match_expr(&mut self, is_zig: bool) -> Result<SExpr, String> {
+        let scrutinee = if is_zig {
+            self.expect_sym("(")?;
+            let s = self.parse_expr()?;
+            self.expect_sym(")")?;
+            s
+        } else {
+            self.parse_expr()?
+        };
+        self.expect_sym("{")?;
+        let mut arms = Vec::new();
+        let mut default_arm = None;
+        while !self.eat_sym("}") {
+            if self.pos >= self.toks.len() {
+                return Err(String::from("unterminated match/switch expression"));
+            }
+            let mut pats = Vec::new();
+            let mut is_wild = false;
+            loop {
+                match self.parse_match_pattern()? {
+                    Some(p) => pats.push(p),
+                    None => is_wild = true,
+                }
+                let more = if is_zig {
+                    self.eat_sym(",")
+                } else {
+                    self.eat_sym("|")
+                };
+                if !more {
+                    break;
+                }
+            }
+            self.expect_sym("=>")?;
+            let arm_expr = if matches!(self.peek(), Some(Tok::Sym("{"))) {
+                self.parse_block_expr()?
+            } else {
+                self.parse_expr()?
+            };
+            let _ = self.eat_sym(",");
+            if is_wild {
+                default_arm = Some(Box::new(arm_expr));
+            } else {
+                arms.push((pats, arm_expr));
+            }
+        }
+        Ok(SExpr::Match {
+            scrutinee: Box::new(scrutinee),
+            arms,
+            default_arm,
+        })
     }
 
     fn parse_primary(&mut self) -> Result<SExpr, String> {
@@ -1513,6 +1891,50 @@ impl<'a> Parser<'a> {
             let e = self.parse_expr()?;
             self.expect_sym(")")?;
             return Ok(e);
+        }
+        // Array literal `[e0, e1, ...]` or Rust repeat `[init; N]`
+        if self.eat_sym("[") {
+            if self.eat_sym("]") {
+                return Ok(SExpr::ArrayLit(Vec::new()));
+            }
+            let first = self.parse_expr()?;
+            if self.eat_sym(";") {
+                let Some(&Tok::Int(cnt, _)) = self.peek() else {
+                    return Err(String::from(
+                        "array repeat length must be an integer constant",
+                    ));
+                };
+                self.pos += 1;
+                self.expect_sym("]")?;
+                let len = usize::try_from(cnt)
+                    .ok()
+                    .filter(|&n| n <= MAX_ARRAY_LEN)
+                    .ok_or_else(|| {
+                        format!("array length {cnt} exceeds MAX_ARRAY_LEN ({MAX_ARRAY_LEN})")
+                    })?;
+                return Ok(SExpr::ArrayRepeat(Box::new(first), len));
+            }
+            let mut elems = vec![first];
+            while self.eat_sym(",") {
+                if matches!(self.peek(), Some(Tok::Sym("]"))) {
+                    break;
+                }
+                elems.push(self.parse_expr()?);
+            }
+            self.expect_sym("]")?;
+            if elems.len() > MAX_ARRAY_LEN {
+                return Err(format!(
+                    "array literal length exceeds MAX_ARRAY_LEN ({MAX_ARRAY_LEN})"
+                ));
+            }
+            return Ok(SExpr::ArrayLit(elems));
+        }
+        // Rust `match` / Zig `switch` expression
+        if self.lang == SourceLang::Rust && self.eat_ident("match") {
+            return self.parse_rust_zig_match_expr(false);
+        }
+        if self.lang == SourceLang::Zig && self.eat_ident("switch") {
+            return self.parse_rust_zig_match_expr(true);
         }
         // Zig built-in `@as(T, expr)` / `@intCast(expr)`
         if self.lang == SourceLang::Zig && self.eat_sym("@") {
@@ -1562,23 +1984,36 @@ impl<'a> Parser<'a> {
         }
         if let Some(Tok::Ident(name)) = self.peek().cloned() {
             self.pos += 1;
-            // Handle Rust `u64::MAX` / `u64::MIN` / `i64::MAX` / `i64::MIN` constants
-            if self.lang == SourceLang::Rust && self.eat_sym("::") {
+            // Handle Rust `u64::MAX`/`MIN` OR cross-module `helper::fn_name(...)` calls
+            if matches!(self.lang, SourceLang::Rust | SourceLang::Cpp) && self.eat_sym("::") {
                 let member = self.expect_ident_name()?;
-                if let Some(ty) = SymType::parse(&name, self.lang) {
-                    if let Some((lo, hi)) = type_bounds(&name.to_ascii_lowercase()) {
-                        match member.as_str() {
-                            "MAX" => return Ok(SExpr::Int(hi as u128, Some(ty))),
-                            "MIN" if lo >= 0 => return Ok(SExpr::Int(lo as u128, Some(ty))),
-                            "MIN" => {
-                                return Ok(SExpr::Unary(
-                                    "-",
-                                    Box::new(SExpr::Int(lo.unsigned_abs(), Some(ty))),
-                                ));
+                if self.lang == SourceLang::Rust {
+                    if let Some(ty) = SymType::parse(&name, self.lang) {
+                        if let Some((lo, hi)) = type_bounds(&name.to_ascii_lowercase()) {
+                            match member.as_str() {
+                                "MAX" => return Ok(SExpr::Int(hi as u128, Some(ty))),
+                                "MIN" if lo >= 0 => return Ok(SExpr::Int(lo as u128, Some(ty))),
+                                "MIN" => {
+                                    return Ok(SExpr::Unary(
+                                        "-",
+                                        Box::new(SExpr::Int(lo.unsigned_abs(), Some(ty))),
+                                    ));
+                                }
+                                _ => {}
                             }
-                            _ => {}
                         }
                     }
+                }
+                if self.eat_sym("(") {
+                    let mut args = Vec::new();
+                    while !self.eat_sym(")") {
+                        args.push(self.parse_expr()?);
+                        let _ = self.eat_sym(",");
+                    }
+                    return Ok(SExpr::Call {
+                        name: format!("{name}::{member}"),
+                        args,
+                    });
                 }
                 return Err(format!("unsupported path '{name}::{member}'"));
             }
@@ -1674,6 +2109,13 @@ impl<'a> SymExec<'a> {
     }
 
     fn cast_val(&mut self, val: &SymVal, target: SymType) -> Result<SymVal, String> {
+        if let SymVal::Array(elems) = val {
+            let mut out = Vec::with_capacity(elems.len());
+            for el in elems {
+                out.push(self.cast_val(el, target)?);
+            }
+            return Ok(SymVal::Array(out));
+        }
         if target.is_bool {
             return match val {
                 SymVal::Bool(b) => Ok(SymVal::Bool(*b)),
@@ -1682,6 +2124,7 @@ impl<'a> SymExec<'a> {
                     let eq = self.solver.bv_eq(bv, &zero);
                     Ok(SymVal::Bool(-eq))
                 }
+                SymVal::Array(_) => unreachable!(),
             };
         }
         match val {
@@ -1711,6 +2154,7 @@ impl<'a> SymExec<'a> {
                     ty: target,
                 })
             }
+            SymVal::Array(_) => unreachable!(),
         }
     }
 
@@ -1798,6 +2242,13 @@ impl<'a> SymExec<'a> {
                     bv: self.solver.bv_ite(cond, &a, &b),
                     ty,
                 })
+            }
+            (SymVal::Array(ta), SymVal::Array(fa)) if ta.len() == fa.len() => {
+                let mut out = Vec::with_capacity(ta.len());
+                for (te, fe) in ta.iter().zip(fa.iter()) {
+                    out.push(self.mux_val(cond, te, fe)?);
+                }
+                Ok(SymVal::Array(out))
             }
             _ => Err(String::from(
                 "type mismatch across symbolic if/else branches",
@@ -1965,6 +2416,7 @@ impl<'a> SymExec<'a> {
                 let r_hint = match &lv {
                     SymVal::Int { ty, .. } => Some(*ty),
                     SymVal::Bool(_) => Some(SymType::BOOL),
+                    SymVal::Array(_) => None,
                 };
                 let rv = self.eval_expr(r, env, path, r_hint, call_depth)?;
 
@@ -2121,8 +2573,170 @@ impl<'a> SymExec<'a> {
                     other => Err(format!("unsupported binary operator '{other}'")),
                 }
             }
+            SExpr::ArrayLit(elems) => {
+                let mut out = Vec::with_capacity(elems.len());
+                for e in elems {
+                    out.push(self.eval_expr(e, env, path, hint, call_depth)?);
+                }
+                Ok(SymVal::Array(out))
+            }
+            SExpr::ArrayRepeat(init_e, len) => {
+                let v = self.eval_expr(init_e, env, path, hint, call_depth)?;
+                Ok(SymVal::Array(vec![v; *len]))
+            }
+            SExpr::Index { base, index } => {
+                let arr_v = self.eval_expr(base, env, path, hint, call_depth)?;
+                let SymVal::Array(elems) = arr_v else {
+                    return Err(String::from("indexing requires a fixed-size local array"));
+                };
+                if elems.is_empty() {
+                    self.record_safety(path, "array index out of bounds (empty array)");
+                    return Err(String::from("cannot index empty array"));
+                }
+                let idx_v = self.eval_expr(index, env, path, None, call_depth)?;
+                let SymVal::Int {
+                    bv: idx_bv,
+                    ty: idx_ty,
+                } = idx_v
+                else {
+                    return Err(String::from("array index must be an integer"));
+                };
+                let len_bv = self.solver.bv_const(elems.len() as u128, idx_bv.width());
+                let ge_len = if idx_ty.signed {
+                    self.solver.bv_sle(&len_bv, &idx_bv)
+                } else {
+                    self.solver.bv_ule(&len_bv, &idx_bv)
+                };
+                let oob = if idx_ty.signed {
+                    let zero = self.solver.bv_const(0, idx_bv.width());
+                    let lt0 = self.solver.bv_slt(&idx_bv, &zero);
+                    self.solver.or(lt0, ge_len)
+                } else {
+                    ge_len
+                };
+                let bad = self.solver.and(path, oob);
+                self.record_safety(bad, "array index out of bounds");
+
+                let mut acc = elems[0].clone();
+                for (k, elem) in elems.iter().enumerate().skip(1) {
+                    let k_bv = self.solver.bv_const(k as u128, idx_bv.width());
+                    let is_k = self.solver.bv_eq(&idx_bv, &k_bv);
+                    acc = self.mux_val(is_k, elem, &acc)?;
+                }
+                Ok(acc)
+            }
+            SExpr::Match {
+                scrutinee,
+                arms,
+                default_arm,
+            } => {
+                let scr_val = self.eval_expr(scrutinee, env, path, None, call_depth)?;
+                let mut matched_so_far = LIT_FALSE;
+                let mut arm_results: Vec<(i32, SymVal, ExecEnv)> = Vec::new();
+                for (pats, arm_expr) in arms {
+                    let mut arm_match = LIT_FALSE;
+                    for pat in pats {
+                        let p_lit = match (&scr_val, pat) {
+                            (SymVal::Bool(b), MatchPat::Bool(pb)) => {
+                                if *pb {
+                                    *b
+                                } else {
+                                    -*b
+                                }
+                            }
+                            (SymVal::Int { bv, ty }, MatchPat::Int(v)) => {
+                                let mask = if ty.width >= 128 {
+                                    u128::MAX
+                                } else {
+                                    (1u128 << ty.width) - 1
+                                };
+                                let c = self.solver.bv_const((*v as u128) & mask, ty.width);
+                                self.solver.bv_eq(bv, &c)
+                            }
+                            (SymVal::Int { bv, ty }, MatchPat::Range(lo, hi)) => {
+                                let mask = if ty.width >= 128 {
+                                    u128::MAX
+                                } else {
+                                    (1u128 << ty.width) - 1
+                                };
+                                let lo_c = self.solver.bv_const((*lo as u128) & mask, ty.width);
+                                let hi_c = self.solver.bv_const((*hi as u128) & mask, ty.width);
+                                let ge = if ty.signed {
+                                    self.solver.bv_sle(&lo_c, bv)
+                                } else {
+                                    self.solver.bv_ule(&lo_c, bv)
+                                };
+                                let le = if ty.signed {
+                                    self.solver.bv_sle(bv, &hi_c)
+                                } else {
+                                    self.solver.bv_ule(bv, &hi_c)
+                                };
+                                self.solver.and(ge, le)
+                            }
+                            _ => return Err(String::from("match pattern type mismatch")),
+                        };
+                        arm_match = self.solver.or(arm_match, p_lit);
+                    }
+                    let arm_cond = self.solver.and(-matched_so_far, arm_match);
+                    let arm_path = self.solver.and(path, arm_cond);
+                    let mut a_env = env.clone();
+                    let val = self.eval_expr(arm_expr, &mut a_env, arm_path, hint, call_depth)?;
+                    arm_results.push((arm_cond, val, a_env));
+                    matched_so_far = self.solver.or(matched_so_far, arm_match);
+                }
+                let rem_cond = -matched_so_far;
+                let rem_path = self.solver.and(path, rem_cond);
+                let (mut acc_val, mut acc_env) = if let Some(def_e) = default_arm {
+                    let mut d_env = env.clone();
+                    let dv = self.eval_expr(def_e, &mut d_env, rem_path, hint, call_depth)?;
+                    (dv, d_env)
+                } else {
+                    self.record_safety(rem_path, "non-exhaustive match/switch expression");
+                    if let Some((_, v, e)) = arm_results.pop() {
+                        (v, e)
+                    } else {
+                        return Err(String::from("empty match/switch expression"));
+                    }
+                };
+                for (arm_cond, val, a_env) in arm_results.into_iter().rev() {
+                    acc_val = self.mux_val(arm_cond, &val, &acc_val)?;
+                    acc_env = self.merge_envs(arm_cond, &a_env, &acc_env)?;
+                }
+                *env = acc_env;
+                Ok(acc_val)
+            }
             SExpr::MethodCall { recv, method, args } => {
+                if let SExpr::Var(mod_name) = recv.as_ref() {
+                    if !env.vars.contains_key(mod_name) {
+                        let qual = format!("{mod_name}.{method}");
+                        if self.fns.contains_key(&qual) {
+                            return self.eval_expr(
+                                &SExpr::Call {
+                                    name: qual,
+                                    args: args.clone(),
+                                },
+                                env,
+                                path,
+                                hint,
+                                call_depth,
+                            );
+                        }
+                    }
+                }
                 let rv = self.eval_expr(recv, env, path, hint, call_depth)?;
+                if let SymVal::Array(elems) = &rv {
+                    if method == "len" && args.is_empty() {
+                        let len_ty = match self.lang {
+                            SourceLang::Python | SourceLang::TypeScript => SymType::MATH_INT,
+                            _ => SymType::fixed(64, false),
+                        };
+                        return Ok(SymVal::Int {
+                            bv: self.solver.bv_const(elems.len() as u128, len_ty.width),
+                            ty: len_ty,
+                        });
+                    }
+                    return Err(format!("unsupported array method '.{method}'"));
+                }
                 let SymVal::Int { bv: a, ty } = rv else {
                     return Err(format!("method '.{method}' requires integer receiver"));
                 };
@@ -2268,6 +2882,20 @@ impl<'a> SymExec<'a> {
                         self.check_math_envelope(path, &res, ty);
                         return Ok(SymVal::Int { bv: res, ty });
                     }
+                    ("len", 1) => {
+                        let a = self.eval_expr(&args[0], env, path, hint, call_depth)?;
+                        let SymVal::Array(elems) = a else {
+                            return Err(String::from("len() requires fixed-size local array"));
+                        };
+                        let len_ty = match self.lang {
+                            SourceLang::Python | SourceLang::TypeScript => SymType::MATH_INT,
+                            _ => SymType::fixed(64, false),
+                        };
+                        return Ok(SymVal::Int {
+                            bv: self.solver.bv_const(elems.len() as u128, len_ty.width),
+                            ty: len_ty,
+                        });
+                    }
                     ("int" | "BigInt", 1) => {
                         let a = self.eval_expr(
                             &args[0],
@@ -2364,6 +2992,49 @@ impl<'a> SymExec<'a> {
                         v
                     };
                     env.vars.insert(name.clone(), bound);
+                }
+                Stmt::IndexAssign { name, index, rhs } => {
+                    let prev_arr = env
+                        .vars
+                        .get(name)
+                        .cloned()
+                        .ok_or_else(|| format!("unknown array variable '{name}'"))?;
+                    let SymVal::Array(mut elems) = prev_arr else {
+                        return Err(format!("'{name}' is not an array"));
+                    };
+                    let idx_v = self.eval_expr(index, env, active, None, call_depth)?;
+                    let SymVal::Int {
+                        bv: idx_bv,
+                        ty: idx_ty,
+                    } = idx_v
+                    else {
+                        return Err(String::from("array index must be an integer"));
+                    };
+                    let elem_hint = elems.first().map(SymVal::ty);
+                    let rhs_v = self.eval_expr(rhs, env, active, elem_hint, call_depth)?;
+                    let len_bv = self.solver.bv_const(elems.len() as u128, idx_bv.width());
+                    let ge_len = if idx_ty.signed {
+                        self.solver.bv_sle(&len_bv, &idx_bv)
+                    } else {
+                        self.solver.bv_ule(&len_bv, &idx_bv)
+                    };
+                    let oob = if idx_ty.signed {
+                        let zero = self.solver.bv_const(0, idx_bv.width());
+                        let lt0 = self.solver.bv_slt(&idx_bv, &zero);
+                        self.solver.or(lt0, ge_len)
+                    } else {
+                        ge_len
+                    };
+                    let bad = self.solver.and(active, oob);
+                    self.record_safety(bad, "array index out of bounds");
+
+                    for (k, elem) in elems.iter_mut().enumerate() {
+                        let k_bv = self.solver.bv_const(k as u128, idx_bv.width());
+                        let is_k = self.solver.bv_eq(&idx_bv, &k_bv);
+                        let write_k = self.solver.and(active, is_k);
+                        *elem = self.mux_val(write_k, &rhs_v, elem)?;
+                    }
+                    env.vars.insert(name.clone(), SymVal::Array(elems));
                 }
                 Stmt::Assign { name, op, rhs } => {
                     let prev = env.vars.get(name).cloned();
@@ -2565,9 +3236,9 @@ enum ContractTerm {
     Bool(i32),
 }
 
-fn to_contract_term(solver: &BvSolver, val: &SymVal) -> ContractTerm {
+fn to_contract_term(solver: &BvSolver, val: &SymVal) -> Result<ContractTerm, String> {
     match val {
-        SymVal::Bool(b) => ContractTerm::Bool(*b),
+        SymVal::Bool(b) => Ok(ContractTerm::Bool(*b)),
         SymVal::Int { bv, ty } => {
             let widened = if bv.width() == MATH_WIDTH {
                 bv.clone()
@@ -2581,12 +3252,15 @@ fn to_contract_term(solver: &BvSolver, val: &SymVal) -> ContractTerm {
             } else {
                 solver.bv_extract(bv, MATH_WIDTH - 1, 0)
             };
-            ContractTerm::Int {
+            Ok(ContractTerm::Int {
                 bv: widened,
                 orig_width: ty.width,
                 orig_signed: ty.signed,
-            }
+            })
         }
+        SymVal::Array(_) => Err(String::from(
+            "array values cannot appear directly in scalar contract",
+        )),
     }
 }
 
@@ -2867,6 +3541,380 @@ fn lower_spec_expr(
     }
 }
 
+fn strip_for_lang(src_text: &str, lang: SourceLang) -> String {
+    match lang {
+        SourceLang::Rust => strip_rust_noncode(src_text),
+        SourceLang::Zig | SourceLang::C | SourceLang::Cpp => strip_c_zig_noncode(src_text, false),
+        SourceLang::Python => strip_python_noncode(src_text),
+        SourceLang::TypeScript => strip_ts_noncode(src_text, false),
+    }
+}
+
+fn parse_closure_functions(
+    entry_file: &std::path::Path,
+    src_text: &str,
+    lang: SourceLang,
+) -> Result<BTreeMap<String, SourceFnDef>, String> {
+    let mut all_fns = BTreeMap::new();
+    let entry_canon = std::fs::canonicalize(entry_file).ok();
+
+    if entry_file.is_file() {
+        if let Ok(closure) = crate::freshness::discover_source_closure(entry_file) {
+            for f in closure {
+                let f_canon = std::fs::canonicalize(&f).ok();
+                if entry_canon.is_some() && f_canon == entry_canon {
+                    continue;
+                }
+                if let Ok(sib_text) = std::fs::read_to_string(&f) {
+                    let sib_stripped = strip_for_lang(&sib_text, lang);
+                    if let Ok(sib_toks) = lex_code(&sib_stripped, lang) {
+                        let mut sib_parser = Parser::new(&sib_toks, lang);
+                        if let Ok(sib_fns) = sib_parser.parse_module_functions() {
+                            let stem = f
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("")
+                                .to_string();
+                            for (fname, def) in sib_fns {
+                                if !stem.is_empty() {
+                                    all_fns.insert(format!("{stem}::{fname}"), def.clone());
+                                    all_fns.insert(format!("{stem}.{fname}"), def.clone());
+                                }
+                                all_fns.entry(fname).or_insert(def);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let stripped = strip_for_lang(src_text, lang);
+    let toks = lex_code(&stripped, lang)?;
+    let mut parser = Parser::new(&toks, lang);
+    let entry_fns = parser.parse_module_functions()?;
+    for (k, v) in entry_fns {
+        all_fns.insert(k, v);
+    }
+    Ok(all_fns)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SourceFnSummary {
+    pub name: String,
+    pub params: Vec<(String, String)>,
+    pub return_type: String,
+    pub exact_ensures_hint: Option<String>,
+    pub uses_loops: bool,
+    pub uses_div_or_mod: bool,
+    pub uses_sub: bool,
+}
+
+fn sexpr_to_spec_str(expr: &SExpr, params: &[String]) -> Option<String> {
+    match expr {
+        SExpr::Int(v, _) => Some(v.to_string()),
+        SExpr::Bool(b) => Some(b.to_string()),
+        SExpr::Var(n) if params.iter().any(|p| p == n) => Some(n.clone()),
+        SExpr::Unary(op, inner) => {
+            let s = sexpr_to_spec_str(inner, params)?;
+            match *op {
+                "-" => Some(format!("(-({s}))")),
+                "!" => Some(format!("(!({s}))")),
+                "~" => Some(format!("(~({s}))")),
+                _ => None,
+            }
+        }
+        SExpr::Binary(op, l, r) => {
+            let ls = sexpr_to_spec_str(l, params)?;
+            let rs = sexpr_to_spec_str(r, params)?;
+            let mapped = match *op {
+                "+%" => "+",
+                "-%" => "-",
+                "*%" => "*",
+                "//" => "/",
+                other => other,
+            };
+            Some(format!("(({ls}) {mapped} ({rs}))"))
+        }
+        SExpr::MethodCall { recv, method, args } if args.len() == 1 => {
+            let ls = sexpr_to_spec_str(recv, params)?;
+            let rs = sexpr_to_spec_str(&args[0], params)?;
+            match method.as_str() {
+                "wrapping_add" => Some(format!("(({ls}) + ({rs}))")),
+                "wrapping_sub" => Some(format!("(({ls}) - ({rs}))")),
+                "wrapping_mul" => Some(format!("(({ls}) * ({rs}))")),
+                "min" => Some(format!("min({ls}, {rs})")),
+                "max" => Some(format!("max({ls}, {rs})")),
+                _ => None,
+            }
+        }
+        SExpr::Call { name, args } => match (name.as_str(), args.len()) {
+            ("min", 2) => Some(format!(
+                "min({}, {})",
+                sexpr_to_spec_str(&args[0], params)?,
+                sexpr_to_spec_str(&args[1], params)?
+            )),
+            ("max", 2) => Some(format!(
+                "max({}, {})",
+                sexpr_to_spec_str(&args[0], params)?,
+                sexpr_to_spec_str(&args[1], params)?
+            )),
+            ("abs", 1) => Some(format!("abs({})", sexpr_to_spec_str(&args[0], params)?)),
+            _ => None,
+        },
+        SExpr::Cast(inner, _) => sexpr_to_spec_str(inner, params),
+        SExpr::Block { stmts, tail } if stmts.is_empty() => {
+            sexpr_to_spec_str(tail.as_deref()?, params)
+        }
+        _ => None,
+    }
+}
+
+fn stmts_to_ensures_hint(stmts: &[Stmt], params: &[String]) -> Option<String> {
+    match stmts {
+        [Stmt::Return(e)] | [Stmt::TailExpr(e)] => match e {
+            SExpr::Ternary {
+                cond,
+                then_e,
+                else_e,
+            } => {
+                let c = sexpr_to_spec_str(cond, params)?;
+                let t = sexpr_to_spec_str(then_e, params)?;
+                let el = sexpr_to_spec_str(else_e, params)?;
+                Some(format!(
+                    "(({c}) ==> (result == {t})) && ((!({c})) ==> (result == {el}))"
+                ))
+            }
+            SExpr::Match {
+                scrutinee,
+                arms,
+                default_arm,
+            } => {
+                let _ = sexpr_to_spec_str(scrutinee, params)?;
+                let mut clauses = Vec::new();
+                let mut negs = Vec::new();
+                for (pats, arm_e) in arms {
+                    let av = sexpr_to_spec_str(arm_e, params)?;
+                    let pcond = Parser::pat_cond_expr(scrutinee, pats);
+                    let pc_s = sexpr_to_spec_str(&pcond, params)?;
+                    clauses.push(format!("(({pc_s}) ==> (result == {av}))"));
+                    negs.push(format!("(!({pc_s}))"));
+                }
+                if let Some(def_e) = default_arm {
+                    let dv = sexpr_to_spec_str(def_e, params)?;
+                    if negs.is_empty() {
+                        clauses.push(format!("(result == {dv})"));
+                    } else {
+                        clauses.push(format!("(({}) ==> (result == {dv}))", negs.join(" && ")));
+                    }
+                }
+                (!clauses.is_empty()).then(|| clauses.join(" && "))
+            }
+            other => sexpr_to_spec_str(other, params).map(|s| format!("result == {s}")),
+        },
+        [Stmt::If {
+            cond,
+            then_body,
+            else_body,
+        }] => {
+            let c = sexpr_to_spec_str(cond, params)?;
+            let t = stmts_to_ensures_hint(then_body, params)?;
+            let el = stmts_to_ensures_hint(else_body, params)?;
+            Some(format!("(({c}) ==> ({t})) && ((!({c})) ==> ({el}))"))
+        }
+        [Stmt::If {
+            cond,
+            then_body,
+            else_body,
+        }, rest @ ..]
+            if else_body.is_empty() && !rest.is_empty() =>
+        {
+            let c = sexpr_to_spec_str(cond, params)?;
+            let t = stmts_to_ensures_hint(then_body, params)?;
+            let el = stmts_to_ensures_hint(rest, params)?;
+            Some(format!("(({c}) ==> ({t})) && ((!({c})) ==> ({el}))"))
+        }
+        _ => None,
+    }
+}
+
+fn scan_stmt_features(
+    stmts: &[Stmt],
+    uses_loops: &mut bool,
+    uses_div: &mut bool,
+    uses_sub: &mut bool,
+) {
+    fn scan_expr(e: &SExpr, uses_loops: &mut bool, uses_div: &mut bool, uses_sub: &mut bool) {
+        match e {
+            SExpr::Binary(op, l, r) => {
+                if matches!(*op, "/" | "//" | "%") {
+                    *uses_div = true;
+                }
+                if *op == "-" {
+                    *uses_sub = true;
+                }
+                scan_expr(l, uses_loops, uses_div, uses_sub);
+                scan_expr(r, uses_loops, uses_div, uses_sub);
+            }
+            SExpr::Unary(_, x) | SExpr::Cast(x, _) | SExpr::ArrayRepeat(x, _) => {
+                scan_expr(x, uses_loops, uses_div, uses_sub);
+            }
+            SExpr::Ternary {
+                cond,
+                then_e,
+                else_e,
+            } => {
+                scan_expr(cond, uses_loops, uses_div, uses_sub);
+                scan_expr(then_e, uses_loops, uses_div, uses_sub);
+                scan_expr(else_e, uses_loops, uses_div, uses_sub);
+            }
+            SExpr::Block { stmts, tail } => {
+                scan_stmt_features(stmts, uses_loops, uses_div, uses_sub);
+                if let Some(t) = tail {
+                    scan_expr(t, uses_loops, uses_div, uses_sub);
+                }
+            }
+            SExpr::Call { args, .. } | SExpr::ArrayLit(args) => {
+                for a in args {
+                    scan_expr(a, uses_loops, uses_div, uses_sub);
+                }
+            }
+            SExpr::MethodCall { recv, args, .. } => {
+                scan_expr(recv, uses_loops, uses_div, uses_sub);
+                for a in args {
+                    scan_expr(a, uses_loops, uses_div, uses_sub);
+                }
+            }
+            SExpr::Index { base, index } => {
+                scan_expr(base, uses_loops, uses_div, uses_sub);
+                scan_expr(index, uses_loops, uses_div, uses_sub);
+            }
+            SExpr::Match {
+                scrutinee,
+                arms,
+                default_arm,
+            } => {
+                scan_expr(scrutinee, uses_loops, uses_div, uses_sub);
+                for (_, ae) in arms {
+                    scan_expr(ae, uses_loops, uses_div, uses_sub);
+                }
+                if let Some(de) = default_arm {
+                    scan_expr(de, uses_loops, uses_div, uses_sub);
+                }
+            }
+            SExpr::Int(_, _) | SExpr::Bool(_) | SExpr::Var(_) => {}
+        }
+    }
+    for s in stmts {
+        match s {
+            Stmt::While { cond, body } => {
+                *uses_loops = true;
+                scan_expr(cond, uses_loops, uses_div, uses_sub);
+                scan_stmt_features(body, uses_loops, uses_div, uses_sub);
+            }
+            Stmt::ForRange {
+                start,
+                end,
+                step,
+                body,
+                ..
+            } => {
+                *uses_loops = true;
+                scan_expr(start, uses_loops, uses_div, uses_sub);
+                scan_expr(end, uses_loops, uses_div, uses_sub);
+                if let Some(st) = step {
+                    scan_expr(st, uses_loops, uses_div, uses_sub);
+                }
+                scan_stmt_features(body, uses_loops, uses_div, uses_sub);
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                scan_expr(cond, uses_loops, uses_div, uses_sub);
+                scan_stmt_features(then_body, uses_loops, uses_div, uses_sub);
+                scan_stmt_features(else_body, uses_loops, uses_div, uses_sub);
+            }
+            Stmt::Let { init, .. }
+            | Stmt::Return(init)
+            | Stmt::TailExpr(init)
+            | Stmt::Assert(init) => {
+                scan_expr(init, uses_loops, uses_div, uses_sub);
+            }
+            Stmt::Assign { op, rhs, .. } => {
+                if *op == Some("-=") {
+                    *uses_sub = true;
+                }
+                scan_expr(rhs, uses_loops, uses_div, uses_sub);
+            }
+            Stmt::IndexAssign { index, rhs, .. } => {
+                scan_expr(index, uses_loops, uses_div, uses_sub);
+                scan_expr(rhs, uses_loops, uses_div, uses_sub);
+            }
+            Stmt::Noop => {}
+        }
+    }
+}
+
+/// Inspect all top-level pure functions in `src_text` (preserving ABI parameter order,
+/// inferred types, and candidate exact `ensures` hints) for `spec_infer`.
+pub(crate) fn inspect_source_functions(
+    src_text: &str,
+    lang_str: &str,
+) -> Result<Vec<SourceFnSummary>, String> {
+    let lang =
+        SourceLang::parse(lang_str).ok_or_else(|| format!("unsupported language '{lang_str}'"))?;
+    let stripped = strip_for_lang(src_text, lang);
+    let toks = lex_code(&stripped, lang)?;
+    let mut parser = Parser::new(&toks, lang);
+    let fns = parser.parse_module_functions()?;
+    let default_ty = match lang {
+        SourceLang::Python | SourceLang::TypeScript => "int",
+        SourceLang::C | SourceLang::Cpp => "i32",
+        SourceLang::Rust | SourceLang::Zig => "u64",
+    };
+
+    let mut out = Vec::new();
+    for def in fns.into_values() {
+        let param_names: Vec<String> = def.params.iter().map(|(n, _)| n.clone()).collect();
+        let params: Vec<(String, String)> = def
+            .params
+            .iter()
+            .map(|(n, ty)| {
+                (
+                    n.clone(),
+                    ty.map_or(default_ty, SymType::to_spec_str).to_string(),
+                )
+            })
+            .collect();
+        let return_type = def
+            .ret_type
+            .map_or(default_ty, SymType::to_spec_str)
+            .to_string();
+        let exact_ensures_hint = stmts_to_ensures_hint(&def.body, &param_names);
+        let mut uses_loops = false;
+        let mut uses_div_or_mod = false;
+        let mut uses_sub = false;
+        scan_stmt_features(
+            &def.body,
+            &mut uses_loops,
+            &mut uses_div_or_mod,
+            &mut uses_sub,
+        );
+        out.push(SourceFnSummary {
+            name: def.name,
+            params,
+            return_type,
+            exact_ensures_hint,
+            uses_loops,
+            uses_div_or_mod,
+            uses_sub,
+        });
+    }
+    Ok(out)
+}
+
 /// Verify a pure source function across Rust, Zig, C, C++, Python (Monty), or TypeScript (`ts_pure`)
 /// completely offline at `V2` using the embedded `cellproof-qfbv-cdcl` solver.
 ///
@@ -2883,15 +3931,7 @@ pub fn verify_source_function_qfbv(
     let started = Instant::now();
     let lang = SourceLang::parse(lang_str)
         .ok_or_else(|| format!("unsupported source_qfbv language '{lang_str}'"))?;
-    let stripped = match lang {
-        SourceLang::Rust => strip_rust_noncode(src_text),
-        SourceLang::Zig | SourceLang::C | SourceLang::Cpp => strip_c_zig_noncode(src_text, false),
-        SourceLang::Python => strip_python_noncode(src_text),
-        SourceLang::TypeScript => strip_ts_noncode(src_text, false),
-    };
-    let toks = lex_code(&stripped, lang)?;
-    let mut parser = Parser::new(&toks, lang);
-    let fns = parser.parse_module_functions()?;
+    let fns = parse_closure_functions(&ctx.entry_file, src_text, lang)?;
     let target_fn = fns
         .get(&ctx.function_name)
         .ok_or_else(|| format!("function '{}' not found for source_qfbv", ctx.function_name))?;
@@ -2947,7 +3987,7 @@ pub fn verify_source_function_qfbv(
             SymVal::Int { bv, ty }
         };
         init_vars.insert(src_name.clone(), sym_val.clone());
-        contract_vars.insert(spec_name.clone(), to_contract_term(&solver, &sym_val));
+        contract_vars.insert(spec_name.clone(), to_contract_term(&solver, &sym_val)?);
         param_meta.push((spec_name.clone(), ty));
     }
 
@@ -2984,7 +4024,7 @@ pub fn verify_source_function_qfbv(
             ctx.function_name
         )
     })?;
-    contract_vars.insert(String::from("result"), to_contract_term(&solver, &ret_val));
+    contract_vars.insert(String::from("result"), to_contract_term(&solver, &ret_val)?);
 
     let req_ast = parse_predicate(&ctx.contract.requires_expr)?;
     let ens_ast = parse_predicate(&ctx.contract.ensures_expr)?;
@@ -3383,5 +4423,128 @@ mod tests {
             r_ts.raw_output
         );
         assert_eq!(r_ts.assurance_level, "V2");
+    }
+
+    #[test]
+    fn offline_source_qfbv_proves_cross_file_helpers_match_switch_and_array_bounds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let empty_mock = MockRunner::new(Vec::<String>::new(), vec![]);
+
+        // 1. Cross-file Rust `mod helper;` + `match` expression with range pattern
+        std::fs::write(
+            tmp.path().join("helper.rs"),
+            "pub fn bump(x: u64) -> u64 { x.wrapping_add(10) }\n",
+        )
+        .unwrap();
+        let rs_main = tmp.path().join("lib.rs");
+        std::fs::write(
+            &rs_main,
+            "mod helper;\npub fn tier_fee(tier: u64) -> u64 {\n    match tier {\n        0 => 0,\n        1..=2 => helper::bump(tier),\n        _ => 100,\n    }\n}\n",
+        )
+        .unwrap();
+        let r_match = AdapterRegistry::verify(
+            &empty_mock,
+            &make_ctx(
+                "rust",
+                rs_main,
+                "tier_fee",
+                &[("tier", "u64")],
+                "u64",
+                "tier <= 5",
+                "((tier == 0) ==> (result == 0)) && (((tier >= 1) && (tier <= 2)) ==> (result == tier + 10)) && ((tier > 2) ==> (result == 100))",
+            ),
+        );
+        assert_eq!(
+            r_match.status,
+            AdapterStatus::Proved,
+            "raw={}",
+            r_match.raw_output
+        );
+
+        // 2. Cross-file Python `from util import double_val` + `match` statement
+        std::fs::write(
+            tmp.path().join("util.py"),
+            "def double_val(x: int) -> int:\n    return x * 2\n",
+        )
+        .unwrap();
+        let py_main = tmp.path().join("app.py");
+        std::fs::write(
+            &py_main,
+            "from util import double_val\ndef score(k: int) -> int:\n    match k:\n        case 0:\n            return 1\n        case 1 | 2:\n            return double_val(k)\n        case _:\n            return 9\n",
+        )
+        .unwrap();
+        let r_py_match = AdapterRegistry::verify(
+            &empty_mock,
+            &make_ctx(
+                "python",
+                py_main,
+                "score",
+                &[("k", "int")],
+                "int",
+                "k >= 0 && k <= 5",
+                "((k == 0) ==> (result == 1)) && (((k == 1) || (k == 2)) ==> (result == k * 2)) && ((k >= 3) ==> (result == 9))",
+            ),
+        );
+        assert_eq!(
+            r_py_match.status,
+            AdapterStatus::Proved,
+            "raw={}",
+            r_py_match.raw_output
+        );
+
+        // 3. C fixed array read/write with automatic OOB safety trap
+        let c_arr = tmp.path().join("table.c");
+        std::fs::write(
+            &c_arr,
+            "#include <stdint.h>\nuint64_t lookup(uint64_t idx, uint64_t bonus) {\n    uint64_t arr[4] = {10, 20, 30, 40};\n    arr[1] = 20 + bonus;\n    return arr[idx];\n}\n",
+        )
+        .unwrap();
+        let r_ok = AdapterRegistry::verify(
+            &empty_mock,
+            &make_ctx(
+                "c",
+                c_arr.clone(),
+                "lookup",
+                &[("idx", "u64"), ("bonus", "u64")],
+                "u64",
+                "idx <= 3 && bonus <= 10",
+                "((idx == 1) ==> (result == 20 + bonus)) && ((idx != 1) ==> (result == (idx + 1) * 10))",
+            ),
+        );
+        assert_eq!(
+            r_ok.status,
+            AdapterStatus::Proved,
+            "raw={}",
+            r_ok.raw_output
+        );
+
+        // Out-of-bounds `idx == 4` must be caught with exact counterexample!
+        let r_oob = AdapterRegistry::verify(
+            &empty_mock,
+            &make_ctx(
+                "c",
+                c_arr,
+                "lookup",
+                &[("idx", "u64"), ("bonus", "u64")],
+                "u64",
+                "idx <= 4 && bonus <= 10",
+                "((idx == 1) ==> (result == 20 + bonus)) && ((idx != 1) ==> (result == (idx + 1) * 10))",
+            ),
+        );
+        assert_eq!(r_oob.status, AdapterStatus::Counterexample);
+        assert!(
+            r_oob.counterexamples[0]
+                .property_violated
+                .contains("out of bounds"),
+            "got: {}",
+            r_oob.counterexamples[0].property_violated
+        );
+        assert_eq!(
+            r_oob.counterexamples[0]
+                .inputs
+                .get("idx")
+                .map(String::as_str),
+            Some("4")
+        );
     }
 }
