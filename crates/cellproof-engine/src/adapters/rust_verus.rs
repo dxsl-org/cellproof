@@ -6,9 +6,11 @@ use std::collections::BTreeMap;
 use cellproof_core::anticheat::{audit_verus_results, scan_source, ScanOptions};
 use cellproof_core::receipt::ObligationRecord;
 use cellproof_core::subsets::check_language_subset;
+use cellproof_core::vacuity_ast::{expr_to_c_or_rust, parse_predicate};
 
 use crate::adapters::{
-    AdapterStatus, AdapterVerifyResult, CounterexampleRecord, VerifierAdapter, VerifyRequestContext,
+    has_nontrivial_contract, resolve_ordered_params, AdapterStatus, AdapterVerifyResult,
+    CounterexampleRecord, VerifierAdapter, VerifyRequestContext,
 };
 use crate::mutation_sanity::{check_weak_spec, WeakSpecVerdict};
 use crate::runner::{CommandRunner, CommandSpec, RunStatus};
@@ -16,6 +18,134 @@ use crate::vacuity_smt::check_non_vacuous_smt;
 
 pub struct VerusAdapter;
 pub struct KaniAdapter;
+
+fn spec_type_to_rust(ty: &str) -> Option<&'static str> {
+    match ty.trim().to_ascii_lowercase().as_str() {
+        "u8" => Some("u8"),
+        "u16" => Some("u16"),
+        "u32" => Some("u32"),
+        "u64" | "nat" => Some("u64"),
+        "usize" => Some("usize"),
+        "i8" => Some("i8"),
+        "i16" => Some("i16"),
+        "i32" => Some("i32"),
+        "i64" | "int" | "bigint" => Some("i64"),
+        "isize" => Some("isize"),
+        "bool" | "boolean" => Some("bool"),
+        _ => None,
+    }
+}
+
+/// Synthesize a `verus!` contract wrapper enforcing `.spec.toml`'s `requires`/`ensures`
+/// when the source file already uses `verus!`.
+pub(crate) fn synthesize_verus_harness(
+    ctx: &VerifyRequestContext,
+    src_text: &str,
+) -> Option<String> {
+    if ctx.function_name.starts_with("__cellproof_")
+        || !has_nontrivial_contract(ctx)
+        || !src_text.contains("verus!")
+    {
+        return None;
+    }
+    let req_ast = parse_predicate(&ctx.contract.requires_expr).ok()?;
+    let ens_ast = parse_predicate(&ctx.contract.ensures_expr).ok()?;
+    let req_rs = expr_to_c_or_rust(&req_ast, true).ok()?;
+    let ens_rs = expr_to_c_or_rust(&ens_ast, true).ok()?;
+
+    let ordered = resolve_ordered_params(ctx, src_text, "rust");
+    if ordered.is_empty() {
+        return None;
+    }
+    let mut sig_parts = Vec::with_capacity(ordered.len());
+    let mut call_args = Vec::with_capacity(ordered.len());
+    for (name, ty) in &ordered {
+        let rty = spec_type_to_rust(ty)?;
+        sig_parts.push(format!("{name}: {rty}"));
+        call_args.push(name.as_str());
+    }
+    let ret_ty = spec_type_to_rust(&ctx.return_type)?;
+
+    let mut out = String::from(src_text);
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str("\nverus! {\n");
+    out.push_str(&format!(
+        "pub fn __cellproof_verus_spec_harness({}) -> (result: {ret_ty})\n",
+        sig_parts.join(", ")
+    ));
+    out.push_str(&format!("    requires\n        {req_rs},\n"));
+    out.push_str(&format!("    ensures\n        {ens_rs},\n"));
+    out.push_str("{\n");
+    out.push_str(&format!(
+        "    {}({})\n",
+        ctx.function_name,
+        call_args.join(", ")
+    ));
+    out.push_str("}\n} // verus!\n");
+    Some(out)
+}
+
+/// Synthesize a Kani proof harness enforcing `.spec.toml`'s `requires`/`ensures`
+/// with `kani::any()`, `kani::assume(...)`, and `assert!(...)`.
+pub(crate) fn synthesize_kani_harness(
+    ctx: &VerifyRequestContext,
+    src_text: &str,
+) -> Option<String> {
+    if ctx.function_name.starts_with("__cellproof_") || !has_nontrivial_contract(ctx) {
+        return None;
+    }
+    let req_ast = parse_predicate(&ctx.contract.requires_expr).ok()?;
+    let ens_ast = parse_predicate(&ctx.contract.ensures_expr).ok()?;
+    let req_rs = expr_to_c_or_rust(&req_ast, true).ok()?;
+    let ens_rs = expr_to_c_or_rust(&ens_ast, true).ok()?;
+
+    let ordered = resolve_ordered_params(ctx, src_text, "rust");
+    if ordered.is_empty() {
+        return None;
+    }
+    let mut decls = Vec::with_capacity(ordered.len());
+    let mut call_args = Vec::with_capacity(ordered.len());
+    for (name, ty) in &ordered {
+        let rty = spec_type_to_rust(ty)?;
+        decls.push(format!("    let {name}: {rty} = kani::any();"));
+        call_args.push(name.as_str());
+    }
+    let ret_ty =
+        if ctx.return_type.trim().eq_ignore_ascii_case("void") || ctx.return_type.trim() == "()" {
+            "()"
+        } else {
+            spec_type_to_rust(&ctx.return_type)?
+        };
+
+    let mut out = String::from(src_text);
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str("\n#[cfg(kani)]\n#[kani::proof]\nfn __cellproof_kani_spec_harness() {\n");
+    for d in decls {
+        out.push_str(&d);
+        out.push('\n');
+    }
+    out.push_str(&format!("    kani::assume({req_rs});\n"));
+    if ret_ty == "()" {
+        out.push_str(&format!(
+            "    {}({});\n",
+            ctx.function_name,
+            call_args.join(", ")
+        ));
+    } else {
+        out.push_str(&format!(
+            "    let result: {ret_ty} = {}({});\n",
+            ctx.function_name,
+            call_args.join(", ")
+        ));
+    }
+    out.push_str(&format!("    assert!({ens_rs});\n"));
+    out.push_str("}\n");
+    Some(out)
+}
 
 fn parse_verus_json_output(raw: &str) -> Option<(bool, u64, u64)> {
     // Verus may emit diagnostic lines before/after the JSON object; extract first JSON object.
@@ -113,15 +243,36 @@ impl VerifierAdapter for VerusAdapter {
             }
         }
 
-        // 4. Invoke Verus (`--crate-type=lib --output-json`)
+        // 4. Invoke Verus (`--crate-type=lib --output-json`), synthesizing a `verus!`
+        // spec wrapper when source uses `verus!` and `.spec.toml` carries a contract.
+        let _verus_tmp;
+        let verus_target = if let Some(harness_code) = synthesize_verus_harness(ctx, &src_text) {
+            match tempfile::tempdir() {
+                Ok(tmp) => {
+                    let hp = tmp.path().join("verus_spec_harness.rs");
+                    if std::fs::write(&hp, &harness_code).is_ok() {
+                        let hp_str = hp.to_string_lossy().into_owned();
+                        _verus_tmp = Some(tmp);
+                        hp_str
+                    } else {
+                        _verus_tmp = None;
+                        ctx.entry_file.to_string_lossy().into_owned()
+                    }
+                }
+                Err(_) => {
+                    _verus_tmp = None;
+                    ctx.entry_file.to_string_lossy().into_owned()
+                }
+            }
+        } else {
+            _verus_tmp = None;
+            ctx.entry_file.to_string_lossy().into_owned()
+        };
+
         let outcome = runner.run(
             &CommandSpec::new(
                 "verus",
-                [
-                    "--crate-type=lib",
-                    "--output-json",
-                    &ctx.entry_file.to_string_lossy(),
-                ],
+                ["--crate-type=lib", "--output-json", &verus_target],
             ),
             &ctx.limits,
         );
@@ -136,7 +287,7 @@ impl VerifierAdapter for VerusAdapter {
                     combined,
                 );
             }
-            RunStatus::Timeout => {
+            RunStatus::Timeout | RunStatus::Cancelled => {
                 return AdapterVerifyResult::blocked(AdapterStatus::Timeout, "verus", combined);
             }
             _ => {}
@@ -252,13 +403,58 @@ impl VerifierAdapter for KaniAdapter {
                     .join("\n"),
             );
         }
-        let outcome = runner.run(
-            &CommandSpec::new(
-                "kani",
-                ["--output-format=terse", &ctx.entry_file.to_string_lossy()],
-            ),
-            &ctx.limits,
-        );
+        let _kani_tmp;
+        let (kani_args, synthesized) =
+            if let Some(harness_code) = synthesize_kani_harness(ctx, &src_text) {
+                match tempfile::tempdir() {
+                    Ok(tmp) => {
+                        let hp = tmp.path().join("kani_spec_harness.rs");
+                        if std::fs::write(&hp, &harness_code).is_ok() {
+                            let hp_str = hp.to_string_lossy().into_owned();
+                            _kani_tmp = Some(tmp);
+                            (
+                                vec![
+                                    String::from("--output-format=terse"),
+                                    String::from("--harness"),
+                                    String::from("__cellproof_kani_spec_harness"),
+                                    hp_str,
+                                ],
+                                true,
+                            )
+                        } else {
+                            _kani_tmp = None;
+                            (
+                                vec![
+                                    String::from("--output-format=terse"),
+                                    ctx.entry_file.to_string_lossy().into_owned(),
+                                ],
+                                false,
+                            )
+                        }
+                    }
+                    Err(_) => {
+                        _kani_tmp = None;
+                        (
+                            vec![
+                                String::from("--output-format=terse"),
+                                ctx.entry_file.to_string_lossy().into_owned(),
+                            ],
+                            false,
+                        )
+                    }
+                }
+            } else {
+                _kani_tmp = None;
+                (
+                    vec![
+                        String::from("--output-format=terse"),
+                        ctx.entry_file.to_string_lossy().into_owned(),
+                    ],
+                    false,
+                )
+            };
+
+        let outcome = runner.run(&CommandSpec::new("kani", kani_args), &ctx.limits);
         let combined = format!("{}\n{}", outcome.stdout, outcome.stderr)
             .trim()
             .to_string();
@@ -266,13 +462,13 @@ impl VerifierAdapter for KaniAdapter {
             RunStatus::ToolUnavailable => {
                 AdapterVerifyResult::blocked(AdapterStatus::ToolUnavailable, "kani", combined)
             }
-            RunStatus::Timeout => {
+            RunStatus::Timeout | RunStatus::Cancelled => {
                 AdapterVerifyResult::blocked(AdapterStatus::Timeout, "kani", combined)
             }
             RunStatus::Success if combined.contains("VERIFICATION:- SUCCESSFUL") => {
                 AdapterVerifyResult {
                     status: AdapterStatus::Proved,
-                    assurance_level: String::from("V1"),
+                    assurance_level: String::from(if synthesized { "V2" } else { "V1" }),
                     obligations: vec![
                         ObligationRecord {
                             detail: String::from("kani-harness"),
@@ -287,7 +483,7 @@ impl VerifierAdapter for KaniAdapter {
                             detail: String::new(),
                             elapsed_ms: outcome.elapsed_ms,
                             function: ctx.function_name.clone(),
-                            kind: String::from("safety"),
+                            kind: String::from(if synthesized { "contract" } else { "safety" }),
                             obligation_id: format!("{}::kani_bmc", ctx.function_name),
                             solver: String::from("kani+cbmc"),
                             status: String::from("Proved"),
@@ -332,5 +528,115 @@ impl VerifierAdapter for KaniAdapter {
                 weak_spec_warning: None,
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::{MockRunner, RunOutcome, RunnerLimits};
+    use cellproof_core::vacuity_ast::ContractSpec;
+
+    #[test]
+    fn kani_and_verus_synthesize_ordered_contract_harnesses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kani_src = tmp.path().join("math.rs");
+        let kani_text = "pub fn sub(x: u64, a: u64) -> u64 { x - a }\n";
+        std::fs::write(&kani_src, kani_text).unwrap();
+
+        let mut params = BTreeMap::new();
+        params.insert(String::from("a"), String::from("u64"));
+        params.insert(String::from("x"), String::from("u64"));
+        let kani_ctx = VerifyRequestContext {
+            language: String::from("rust-kani"),
+            entry_file: kani_src,
+            function_name: String::from("sub"),
+            contract: ContractSpec {
+                function: String::from("sub"),
+                params: params.clone(),
+                requires_expr: String::from("x >= a"),
+                ensures_expr: String::from("result == x - a"),
+            },
+            param_order: Vec::new(),
+            return_type: String::from("u64"),
+            strict_spec: false,
+            unwind: 8,
+            lean_model_path: None,
+            theorem_name: None,
+            v4_spec_path: None,
+            v4_spec_sha256: None,
+            v4_proof_path: None,
+            x86_lean_pkg_dir: None,
+            binary_artifact: None,
+            limits: RunnerLimits::default(),
+        };
+
+        let k_harness = synthesize_kani_harness(&kani_ctx, kani_text).unwrap();
+        assert!(k_harness.contains("#[kani::proof]"));
+        assert!(k_harness.contains("kani::assume((x >= a));"));
+        assert!(k_harness.contains("let result: u64 = sub(x, a);"));
+        assert!(k_harness.contains("assert!((result == (x - a)));"));
+
+        let k_mock = MockRunner::new(
+            ["kani"],
+            vec![RunOutcome {
+                status: RunStatus::Success,
+                stdout: String::from("VERIFICATION:- SUCCESSFUL\n"),
+                stderr: String::new(),
+                elapsed_ms: 6,
+            }],
+        );
+        let k_res = KaniAdapter.verify(&k_mock, &kani_ctx);
+        assert_eq!(k_res.status, AdapterStatus::Proved);
+        assert_eq!(k_res.assurance_level, "V2");
+        let k_calls = k_mock.recorded_specs();
+        assert!(k_calls[0]
+            .args
+            .windows(2)
+            .any(|w| w[0] == "--harness" && w[1] == "__cellproof_kani_spec_harness"));
+
+        // Verus harness synthesis when source contains `verus!`
+        let verus_src = tmp.path().join("vmath.rs");
+        let verus_text =
+            "use vstd::prelude::*;\nverus! {\npub fn sub(x: u64, a: u64) -> (r: u64) requires x >= a ensures r == x - a { x - a }\n}\n";
+        std::fs::write(&verus_src, verus_text).unwrap();
+        let mut verus_ctx = kani_ctx.clone();
+        verus_ctx.language = String::from("rust");
+        verus_ctx.entry_file = verus_src;
+
+        let v_harness = synthesize_verus_harness(&verus_ctx, verus_text).unwrap();
+        assert!(v_harness
+            .contains("pub fn __cellproof_verus_spec_harness(x: u64, a: u64) -> (result: u64)"));
+        assert!(v_harness.contains("sub(x, a)"));
+
+        let unavail = RunOutcome {
+            status: RunStatus::ToolUnavailable,
+            stdout: String::new(),
+            stderr: String::new(),
+            elapsed_ms: 0,
+        };
+        let v_mock = MockRunner::new(
+            ["verus"],
+            vec![
+                unavail.clone(),
+                unavail,
+                RunOutcome {
+                    status: RunStatus::Success,
+                    stdout: String::from(
+                        r#"{"verification-results":{"success":true,"verified":2,"errors":0}}"#,
+                    ),
+                    stderr: String::new(),
+                    elapsed_ms: 8,
+                },
+            ],
+        );
+        let v_res = VerusAdapter.verify(&v_mock, &verus_ctx);
+        assert_eq!(v_res.status, AdapterStatus::Proved);
+        let v_calls = v_mock.recorded_specs();
+        let v_call = v_calls.iter().find(|c| c.program == "verus").unwrap();
+        assert!(v_call
+            .args
+            .iter()
+            .any(|a| a.ends_with("verus_spec_harness.rs")));
     }
 }

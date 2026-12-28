@@ -11,6 +11,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use cellproof_core::binary::{extract_binary_proof_note, TargetTriple};
@@ -28,7 +29,7 @@ use cellproof_engine::compiler::{
     build_and_verify, ArtifactKind, BuildAndVerifyOpts, BuildMode, BuildRequest, CompilerBackend,
 };
 use cellproof_engine::runner::local::LocalSandboxedRunner;
-use cellproof_engine::runner::{CommandRunner, RunnerLimits};
+use cellproof_engine::runner::{CancelToken, CommandRunner, RunnerLimits};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
@@ -36,6 +37,63 @@ use crate::cmd_verify::load_spec_toml;
 
 const DEFAULT_WORKER_KEY: &[u8] = b"cellproof-dev-worker-key-v1";
 const MAX_FRAME_WIRE_BYTES: usize = MAX_SOURCE_BUNDLE_BYTES + 65_536;
+const MAX_CONCURRENT_TCP_CLIENTS: usize = 8;
+
+/// Thread-safe registry mapping active `CPW1` `job_id`s to cooperative `CancelToken`s
+/// so concurrent `CancelVerifyJob` frames immediately kill running subprocesses.
+#[derive(Default)]
+pub struct ActiveJobRegistry {
+    jobs: Mutex<BTreeMap<u64, CancelToken>>,
+}
+
+impl ActiveJobRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(&self, job_id: u64) -> CancelToken {
+        let token = CancelToken::new();
+        self.jobs.lock().unwrap().insert(job_id, token.clone());
+        token
+    }
+
+    pub fn cancel(&self, job_id: u64) -> bool {
+        if let Some(tok) = self.jobs.lock().unwrap().get(&job_id) {
+            tok.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn remove(&self, job_id: u64) {
+        self.jobs.lock().unwrap().remove(&job_id);
+    }
+}
+
+struct JobGuard<'a> {
+    registry: &'a ActiveJobRegistry,
+    job_id: u64,
+}
+
+impl Drop for JobGuard<'_> {
+    fn drop(&mut self) {
+        self.registry.remove(self.job_id);
+    }
+}
+
+struct SlotGuard {
+    state: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        let mut active = lock.lock().unwrap();
+        *active = active.saturating_sub(1);
+        cvar.notify_one();
+    }
+}
 
 pub struct DaemonOpts {
     pub host: String,
@@ -43,6 +101,7 @@ pub struct DaemonOpts {
     pub transport: Option<String>,
     pub watch_dir: Option<PathBuf>,
     pub worker_key: Option<String>,
+    pub dev_insecure_key: bool,
     pub once: bool,
 }
 
@@ -110,6 +169,7 @@ fn handle_cpw1_build_frame(
     frame: &[u8],
     runner: &dyn CommandRunner,
     worker_key: &[u8],
+    registry: &ActiveJobRegistry,
     start: Instant,
 ) -> Vec<u8> {
     let req = match BuildJobRequest::decode(frame) {
@@ -264,6 +324,11 @@ fn handle_cpw1_build_frame(
         .unwrap_or("");
     let lang_str = req.language.as_str();
     let out_dir = tmp.path().join("dist");
+    let cancel_token = registry.register(req.job_id);
+    let _job_guard = JobGuard {
+        registry,
+        job_id: req.job_id,
+    };
     let (report, _receipt) = build_and_verify(
         runner,
         &BuildAndVerifyOpts {
@@ -287,6 +352,7 @@ fn handle_cpw1_build_frame(
                 out_dir,
                 limits: RunnerLimits {
                     timeout_ms: req.timeout_ms,
+                    cancel_token: Some(cancel_token.clone()),
                     ..RunnerLimits::default()
                 },
             },
@@ -304,6 +370,17 @@ fn handle_cpw1_build_frame(
     );
 
     let elapsed_ms = start.elapsed().as_millis() as u32;
+    if cancel_token.is_cancelled() {
+        return signed_build_error_reply(
+            worker_key,
+            req.job_id,
+            VerifyVerdict::Cancelled,
+            "build job cancelled",
+            elapsed_ms,
+        )
+        .encode()
+        .unwrap_or_default();
+    }
     if !report.ok || report.artifacts.is_empty() {
         let err_msg = report.errors.join("; ");
         let verdict = if err_msg.contains("ToolchainUnavailable") {
@@ -379,6 +456,18 @@ fn handle_cpw1_build_frame(
 /// Process a single raw `CPW1` request frame (`VerifyJobRequest`, `CancelVerifyJob`, or
 /// `BuildJobRequest`) and return an encoded reply frame.
 pub fn handle_cpw1_frame(frame: &[u8], runner: &dyn CommandRunner, worker_key: &[u8]) -> Vec<u8> {
+    let registry = ActiveJobRegistry::new();
+    handle_cpw1_frame_with_registry(frame, runner, worker_key, &registry)
+}
+
+/// Process a single raw `CPW1` request frame using a shared `ActiveJobRegistry` so concurrent
+/// `CancelVerifyJob` frames terminate active prover/compiler subprocesses.
+pub fn handle_cpw1_frame_with_registry(
+    frame: &[u8],
+    runner: &dyn CommandRunner,
+    worker_key: &[u8],
+    registry: &ActiveJobRegistry,
+) -> Vec<u8> {
     let start = Instant::now();
     if frame.len() > MAX_FRAME_WIRE_BYTES {
         let rep = signed_error_reply(
@@ -394,14 +483,20 @@ pub fn handle_cpw1_frame(frame: &[u8], runner: &dyn CommandRunner, worker_key: &
         && frame[0..4] == MAGIC
         && FrameKind::from_wire(frame[5]) == Some(FrameKind::SubmitBuildJob)
     {
-        return handle_cpw1_build_frame(frame, runner, worker_key, start);
+        return handle_cpw1_build_frame(frame, runner, worker_key, registry, start);
     }
     if let Ok(cancel) = CancelVerifyJob::decode(frame) {
+        let signalled = registry.cancel(cancel.job_id);
+        let summary = if signalled {
+            "active verification job cancelled"
+        } else {
+            "verification job cancelled"
+        };
         let rep = signed_error_reply(
             worker_key,
             cancel.job_id,
             VerifyVerdict::Cancelled,
-            "verification job cancelled",
+            summary,
             start.elapsed().as_millis() as u32,
         );
         return rep.encode().unwrap_or_default();
@@ -559,6 +654,11 @@ pub fn handle_cpw1_frame(frame: &[u8], runner: &dyn CommandRunner, worker_key: &
         }
     }
 
+    let cancel_token = registry.register(req.job_id);
+    let _job_guard = JobGuard {
+        registry,
+        job_id: req.job_id,
+    };
     let ctx = VerifyRequestContext {
         language: String::from(lang_str),
         entry_file: tmp.path().join(entry_rel),
@@ -577,12 +677,23 @@ pub fn handle_cpw1_frame(frame: &[u8], runner: &dyn CommandRunner, worker_key: &
         binary_artifact: None,
         limits: RunnerLimits {
             timeout_ms: req.timeout_ms,
+            cancel_token: Some(cancel_token.clone()),
             ..RunnerLimits::default()
         },
     };
 
     let result = AdapterRegistry::verify(runner, &ctx);
     let elapsed_ms = start.elapsed().as_millis() as u32;
+    if cancel_token.is_cancelled() {
+        let rep = signed_error_reply(
+            worker_key,
+            req.job_id,
+            VerifyVerdict::Cancelled,
+            "verification job cancelled",
+            elapsed_ms,
+        );
+        return rep.encode().unwrap_or_default();
+    }
     let verdict = match result.status {
         AdapterStatus::Proved => VerifyVerdict::Proved,
         AdapterStatus::PartialVerified => VerifyVerdict::PartialVerified,
@@ -710,7 +821,12 @@ pub fn process_watch_dir_once(
     Ok(processed)
 }
 
-fn handle_tcp_client(mut stream: TcpStream, runner: &dyn CommandRunner, worker_key: &[u8]) {
+fn handle_tcp_client(
+    mut stream: TcpStream,
+    runner: &dyn CommandRunner,
+    worker_key: &[u8],
+    registry: &ActiveJobRegistry,
+) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let mut prefix = [0u8; 4];
     if stream.read_exact(&mut prefix).is_err() {
@@ -746,7 +862,7 @@ fn handle_tcp_client(mut stream: TcpStream, runner: &dyn CommandRunner, worker_k
         (buf, true)
     };
 
-    let rep = handle_cpw1_frame(&frame, runner, worker_key);
+    let rep = handle_cpw1_frame_with_registry(&frame, runner, worker_key, registry);
     if use_length_prefix {
         let _ = stream.write_all(&(rep.len() as u32).to_le_bytes());
     }
@@ -754,12 +870,28 @@ fn handle_tcp_client(mut stream: TcpStream, runner: &dyn CommandRunner, worker_k
 }
 
 pub fn run_daemon(opts: DaemonOpts) -> ExitCode {
-    let worker_key: Vec<u8> = opts
+    let worker_key: Vec<u8> = match opts
         .worker_key
         .or_else(|| std::env::var("CELLPROOF_WORKER_KEY").ok())
-        .map(String::into_bytes)
-        .unwrap_or_else(|| DEFAULT_WORKER_KEY.to_vec());
-    let runner = LocalSandboxedRunner::new();
+        .filter(|k| !k.trim().is_empty())
+    {
+        Some(k) => k.into_bytes(),
+        None if opts.dev_insecure_key => {
+            eprintln!(
+                "cellproof daemon: WARNING using insecure development HMAC key (--dev-insecure-key)"
+            );
+            DEFAULT_WORKER_KEY.to_vec()
+        }
+        None => {
+            eprintln!(
+                "cellproof daemon: refusing to start without HMAC worker key; pass --worker-key <secret>, set CELLPROOF_WORKER_KEY, or pass --dev-insecure-key for local dev"
+            );
+            return ExitCode::from(2);
+        }
+    };
+    let runner = Arc::new(LocalSandboxedRunner::new());
+    let worker_key = Arc::new(worker_key);
+    let registry = Arc::new(ActiveJobRegistry::new());
 
     let effective_transport = opts
         .transport
@@ -777,7 +909,7 @@ pub fn run_daemon(opts: DaemonOpts) -> ExitCode {
                 return ExitCode::from(2);
             };
             loop {
-                if let Err(e) = process_watch_dir_once(&dir, &runner, &worker_key) {
+                if let Err(e) = process_watch_dir_once(&dir, runner.as_ref(), &worker_key) {
                     eprintln!("cellproof daemon: {e}");
                     return ExitCode::from(1);
                 }
@@ -797,11 +929,28 @@ pub fn run_daemon(opts: DaemonOpts) -> ExitCode {
                 }
             };
             eprintln!("cellproof daemon listening on {bind_addr}");
+            let slots = Arc::new((Mutex::new(0usize), Condvar::new()));
             for stream in listener.incoming().flatten() {
-                handle_tcp_client(stream, &runner, &worker_key);
                 if opts.once {
+                    handle_tcp_client(stream, runner.as_ref(), &worker_key, &registry);
                     break;
                 }
+                let (lock, cvar) = &*slots;
+                let mut active = lock.lock().unwrap();
+                while *active >= MAX_CONCURRENT_TCP_CLIENTS {
+                    active = cvar.wait(active).unwrap();
+                }
+                *active += 1;
+                drop(active);
+
+                let runner_c = Arc::clone(&runner);
+                let key_c = Arc::clone(&worker_key);
+                let reg_c = Arc::clone(&registry);
+                let slots_c = Arc::clone(&slots);
+                std::thread::spawn(move || {
+                    let _guard = SlotGuard { state: slots_c };
+                    handle_tcp_client(stream, runner_c.as_ref(), &key_c, &reg_c);
+                });
             }
             ExitCode::SUCCESS
         }

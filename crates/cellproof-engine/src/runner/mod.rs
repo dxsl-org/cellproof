@@ -8,7 +8,41 @@ pub mod wsl;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// Cooperative cancellation token shared between daemon job control (`CancelVerifyJob`)
+/// and active `CommandRunner` subprocesses.
+#[derive(Clone, Debug)]
+pub struct CancelToken(Arc<AtomicBool>);
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+impl Default for CancelToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PartialEq for CancelToken {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for CancelToken {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunnerLimits {
@@ -16,6 +50,7 @@ pub struct RunnerLimits {
     pub max_memory_mb: u32,
     pub max_output_bytes: usize,
     pub smt_seed: u32,
+    pub cancel_token: Option<CancelToken>,
 }
 
 impl Default for RunnerLimits {
@@ -25,6 +60,7 @@ impl Default for RunnerLimits {
             max_memory_mb: 2048,
             max_output_bytes: 4 * 1024 * 1024,
             smt_seed: 42,
+            cancel_token: None,
         }
     }
 }

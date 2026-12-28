@@ -124,3 +124,26 @@ Single command to wire `cellproof` into any OS or AI coding harness:
 - `cellproof agent install --target codex` / `antigravity` -> `.agents/skills/cellproof/SKILL.md`
 - `cellproof agent install --target git` -> `.git/hooks/pre-commit` delegating to `cellproof gate pre-commit`
 - `cellproof agent install --target all` -> installs all applicable workspace integrations in one pass.
+
+---
+
+## 7. v0.3.0 Phase-1 Soundness, Multi-File & Daemon Hardening
+
+Phase 1 closes six soundness and production-readiness gaps identified during the v0.2.0 architecture audit:
+
+1. **Multi-File Merkle Source Closure & Universal Artifact Freshness (`freshness.rs`, `compiler.rs`, `cmd_verify.rs`):**
+   - `discover_source_closure` resolves multi-file project trees (`Cargo.toml`, `build.zig`, directories up to depth 6 skipping build/VCS artifacts and symlinks) and local module/header imports (`mod`, `#include "..."`, `@import("...")`, Python local imports).
+   - `verify_receipt_freshness` validates `artifact_path` and `artifact_sha256` whenever `artifact_path` is present across `V1`, `V2`, `V3`, and `V4` receipts (previously checked only for `V4`).
+2. **ABI-Ordered Parameter Extraction (`subsets/mod.rs`, `cmd_verify.rs`):**
+   - `extract_toml_params_key_order` preserves `[params]` declaration order before `BTreeMap` deserialization, and `extract_function_param_order` extracts exact source signature parameter order across Rust, Zig, C, C++, Python, and TypeScript so ABI register mapping never swaps arguments.
+3. **Auto-Synthesized Source Verifier Contract Harnesses (`vacuity_ast.rs`, `c_cpp_esbmc.rs`, `python_monty.rs`, `rust_verus.rs`):**
+   - Pure `no_std` predicate emitters (`expr_to_c_or_rust`, `expr_to_python`) lower `.spec.toml` `requires`/`ensures` predicates into automatically generated ESBMC (`__ESBMC_assume`/`__ESBMC_assert`), CrossHair/Monty (`@icontract.require`/`@icontract.ensure`), Kani (`#[kani::proof]` + `kani::any`/`kani::assume`/`assert!`), and Verus (`verus!` wrapper) harnesses.
+4. **Multi-File `CPW1` Bundling & Extended `RT-03` Guard (`cmd_build.rs`, `bundle_guard.rs`):**
+   - `build_daemon_bundle` serializes complete multi-file source closures with relative POSIX paths for remote `CPW1` `SubmitBuildJob` builds.
+   - `bundle_guard` blocks `build.zig` process execution (`addSystemCommand`, `std.process.Child`, `std.ChildProcess`, absolute/parent `@embedFile`) with `RT03_ZIG_BUILD_EXEC` and forbids `Makefile`/`GNUmakefile`/`CMakeLists.txt`/`configure` with `RT03_EXTERNAL_BUILD_SCRIPT`.
+5. **CLI Wiring for `manual_fallback` (`cmd_verify.rs`, `main.rs`):**
+   - `cellproof verify --allow-partial [--residuals <path>] [--manual-lean <path>]` invokes `manual_fallback::verify_with_manual_fallback` on `SubsetRefused` results, verifying 1-to-1 residual span coverage and clean-kernel Lean 4 `leanchecker` replay before writing an honest `PartialVerified` receipt.
+6. **Hardened Concurrent `CPW1` Daemon (`daemon.rs`, `runner/mod.rs`, `runner/local.rs`):**
+   - Refuses startup (exit code `2`) unless `--worker-key` or `CELLPROOF_WORKER_KEY` is provided (or `--dev-insecure-key` is explicitly passed for local dev).
+   - Serves concurrent TCP connections with an 8-worker concurrency cap (`Arc<(Mutex<usize>, Condvar)>`).
+   - Wires `CancelVerifyJob` through `ActiveJobRegistry` and `RunnerLimits.cancel_token` (`CancelToken`) so active subprocesses are killed immediately (`RunStatus::Cancelled` -> `VerifyVerdict::Cancelled`).

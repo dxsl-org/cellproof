@@ -152,6 +152,18 @@ fn spawn_bounded_reader<R: Read + Send + 'static>(
 impl CommandRunner for LocalSandboxedRunner {
     fn run(&self, spec: &CommandSpec, limits: &RunnerLimits) -> RunOutcome {
         let start = Instant::now();
+        if limits
+            .cancel_token
+            .as_ref()
+            .is_some_and(super::CancelToken::is_cancelled)
+        {
+            return RunOutcome {
+                status: RunStatus::Cancelled,
+                stdout: String::new(),
+                stderr: String::from("job cancelled before spawn"),
+                elapsed_ms: 0,
+            };
+        }
         let env = self.build_deterministic_env(&spec.extra_env);
 
         let mut cmd = Command::new(&spec.program);
@@ -204,10 +216,21 @@ impl CommandRunner for LocalSandboxedRunner {
 
         let deadline = Duration::from_millis(u64::from(limits.timeout_ms.max(50)));
         let mut timed_out = false;
+        let mut cancelled = false;
         let exit_status = loop {
             match child.try_wait() {
                 Ok(Some(st)) => break Some(st),
                 Ok(None) => {
+                    if limits
+                        .cancel_token
+                        .as_ref()
+                        .is_some_and(super::CancelToken::is_cancelled)
+                    {
+                        cancelled = true;
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
                     if start.elapsed() >= deadline {
                         timed_out = true;
                         let _ = child.kill();
@@ -230,7 +253,9 @@ impl CommandRunner for LocalSandboxedRunner {
             .unwrap_or_default();
         let elapsed_ms = start.elapsed().as_millis() as u64;
 
-        let status = if timed_out {
+        let status = if cancelled {
+            RunStatus::Cancelled
+        } else if timed_out {
             RunStatus::Timeout
         } else if let Some(st) = exit_status {
             if st.success() {
@@ -252,5 +277,35 @@ impl CommandRunner for LocalSandboxedRunner {
 
     fn tool_available(&self, tool: &str) -> bool {
         self.resolve_tool_in_path(tool).is_some()
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::runner::CancelToken;
+
+    #[test]
+    fn cancel_token_terminates_active_subprocess_promptly() {
+        let runner = LocalSandboxedRunner::new();
+        let token = CancelToken::new();
+        let canceller = token.clone();
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            canceller.cancel();
+        });
+        let limits = RunnerLimits {
+            timeout_ms: 5_000,
+            cancel_token: Some(token),
+            ..RunnerLimits::default()
+        };
+        let outcome = runner.run(&CommandSpec::new("sleep", ["5"]), &limits);
+        let _ = handle.join();
+        assert_eq!(outcome.status, RunStatus::Cancelled);
+        assert!(
+            outcome.elapsed_ms < 1_000,
+            "expected prompt cancellation <1000ms, took {}ms",
+            outcome.elapsed_ms
+        );
     }
 }

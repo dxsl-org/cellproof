@@ -73,6 +73,16 @@ cellproof agent install --target all
 
 ---
 
+## v0.3.0 Phase-1 Soundness & Production Hardening
+
+- **Multi-File Merkle Source Closure & Full Artifact Freshness:** `discover_source_closure` follows Rust `mod`, C/C++ `#include "..."`, Zig `@import("...")`, Python local imports, and `Cargo.toml`/`build.zig` project trees; `verify_receipt_freshness` validates `artifact_sha256` on **all** receipts carrying an `artifact_path` (`V1`..`V4`), catching tampered non-V4 binaries and mutated helper modules.
+- **ABI-Ordered Parameter Extraction & Auto-Synthesized Contract Harnesses:** `extract_function_param_order` + `extract_toml_params_key_order` preserve exact ABI argument order (preventing `BTreeMap` alphabetical arg swaps), and `EsbmcAdapter`, `CrossHairMontyAdapter`, `KaniAdapter`, and `VerusAdapter` automatically synthesize contract harnesses enforcing `.spec.toml`'s `requires`/`ensures`.
+- **Multi-File `CPW1` Build Bundling & Extended `RT-03` Guard:** `cellproof build --runner daemon` packages full multi-file source closures (e.g. `Cargo.toml` + `src/*.rs`); `bundle_guard` blocks malicious `build.zig` (`addSystemCommand`, `std.process.Child`, `@embedFile("/` / `"../`) as `RT03_ZIG_BUILD_EXEC` and external `Makefile`/`CMakeLists.txt`/`configure` scripts as `RT03_EXTERNAL_BUILD_SCRIPT`.
+- **End-to-End Manual Proof Fallback (`--allow-partial`):** `cellproof verify --allow-partial --residuals residuals.toml --manual-lean proof.manual.lean` routes `SubsetRefused` targets through `verify_with_manual_fallback` (`lean --trust=0` + `#print axioms` + `leanchecker`) to emit honest `PartialVerified` receipts.
+- **Hardened Concurrent `CPW1` Daemon:** Refuses startup (exit `2`) without `--worker-key` / `CELLPROOF_WORKER_KEY` (or explicit `--dev-insecure-key`), serves concurrent TCP clients (capped at 8 worker threads), and wires `CancelVerifyJob` through `ActiveJobRegistry` + `CancelToken` to immediately kill in-flight prover/compiler subprocesses.
+
+---
+
 ## Licensing
 
 Dual-licensed under **Apache-2.0 OR MIT** ([LICENSE-APACHE](LICENSE-APACHE), [LICENSE-MIT](LICENSE-MIT)).

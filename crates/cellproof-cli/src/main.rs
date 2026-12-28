@@ -122,6 +122,12 @@ enum Commands {
         /// Optional compiled binary artifact to verify alongside source (Rust/Zig/C/C++ only).
         #[arg(long)]
         binary: Option<PathBuf>,
+        /// Human-attested `residuals.toml` for `--allow-partial` manual Lean 4 fallback.
+        #[arg(long)]
+        residuals: Option<PathBuf>,
+        /// Human-authored `.manual.lean` proof file for `--allow-partial` fallback.
+        #[arg(long)]
+        manual_lean: Option<PathBuf>,
         /// Signed `spec.lock` file to enforce.
         #[arg(long)]
         lock: Option<PathBuf>,
@@ -301,6 +307,9 @@ enum Commands {
         /// HMAC-SHA256 signing key for `worker_sig_tag` (defaults to `CELLPROOF_WORKER_KEY`).
         #[arg(long)]
         worker_key: Option<String>,
+        /// Explicitly allow the built-in insecure development HMAC key (local dev/tests only).
+        #[arg(long)]
+        dev_insecure_key: bool,
         /// Handle one request/watch-dir pass and exit (for deterministic tests).
         #[arg(long)]
         once: bool,
@@ -457,6 +466,8 @@ fn main() -> ExitCode {
             entry,
             spec,
             binary,
+            residuals,
+            manual_lean,
             lock,
             pubkey,
             lang,
@@ -470,6 +481,8 @@ fn main() -> ExitCode {
             entry,
             spec,
             binary,
+            residuals,
+            manual_lean,
             lock,
             pubkey,
             lang,
@@ -604,6 +617,7 @@ fn main() -> ExitCode {
             transport,
             watch_dir,
             worker_key,
+            dev_insecure_key,
             once,
         } => daemon::run_daemon(daemon::DaemonOpts {
             host,
@@ -611,6 +625,7 @@ fn main() -> ExitCode {
             transport,
             watch_dir,
             worker_key,
+            dev_insecure_key,
             once,
         }),
         #[cfg(feature = "mcp")]
@@ -995,5 +1010,351 @@ mod tests {
         assert_ne!(rep.worker_sig_tag, [0u8; 32]);
         assert!(!rep.artifact_bytes.is_empty());
         assert!(extract_binary_proof_note(&rep.artifact_bytes).is_some());
+    }
+
+    #[test]
+    fn daemon_builds_multifile_cargo_project_over_cpw1() {
+        use cellproof_core::binary::{extract_binary_proof_note, TargetTriple};
+        use cellproof_core::wire::{BuildJobReply, BuildJobRequest};
+        use cellproof_engine::runner::local::LocalSandboxedRunner;
+        use cellproof_engine::runner::CommandRunner;
+
+        let runner = LocalSandboxedRunner::new();
+        if !runner.tool_available("cargo") {
+            return;
+        }
+        let proj = tempfile::tempdir().unwrap();
+        let src_dir = proj.path().join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(
+            proj.path().join("Cargo.toml"),
+            "[package]\nname = \"cpw1_multi\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src_dir.join("helper.rs"),
+            "#[inline(always)]\npub fn add_helper(x: u64, y: u64) -> u64 { x.wrapping_add(y) }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src_dir.join("lib.rs"),
+            "mod helper;\n#[no_mangle]\npub extern \"C\" fn add_multi(x: u64, y: u64) -> u64 { helper::add_helper(x, y) }\n",
+        )
+        .unwrap();
+        let spec_path = proj.path().join("add_multi.spec.toml");
+        std::fs::write(
+            &spec_path,
+            "function = \"add_multi\"\nreturn_type = \"u64\"\nrequires = \"x <= 500 && y <= 500\"\nensures = \"result == x + y\"\n[params]\nx = \"u64\"\ny = \"u64\"\n",
+        )
+        .unwrap();
+
+        let (bundle_bytes, spec_sha, fn_name) =
+            cmd_build::build_daemon_bundle(proj.path(), Some(&spec_path), None).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&bundle_bytes).unwrap();
+        assert_eq!(parsed["entry_file"].as_str(), Some("Cargo.toml"));
+        assert!(parsed["files"]["Cargo.toml"].is_string());
+        assert!(parsed["files"]["src/lib.rs"].is_string());
+        assert!(parsed["files"]["src/helper.rs"].is_string());
+
+        let watch = tempfile::tempdir().unwrap();
+        let host = TargetTriple::host_default();
+        let req = BuildJobRequest {
+            job_id: 88,
+            language: VerifyLanguage::Rust,
+            verify_source: false,
+            verify_binary: true,
+            release_opt: true,
+            shared_lib: true,
+            zero_llvm: false,
+            timeout_ms: 60_000,
+            spec_sha256: spec_sha,
+            source_bundle_sha256: [0u8; 32],
+            target_triple: String::from(host.canonical_slug()),
+            function: fn_name,
+            bundle: bundle_bytes,
+        };
+        std::fs::write(watch.path().join("multi88.req.cpw1"), req.encode().unwrap()).unwrap();
+
+        let count = daemon::process_watch_dir_once(watch.path(), &runner, b"multi-key").unwrap();
+        assert_eq!(count, 1);
+
+        let rep_bytes = std::fs::read(watch.path().join("multi88.rep.cpw1")).unwrap();
+        let rep = BuildJobReply::decode(&rep_bytes).unwrap();
+        assert_eq!(rep.job_id, 88);
+        assert_eq!(
+            rep.verdict,
+            VerifyVerdict::Proved,
+            "summary={}",
+            rep.summary
+        );
+        assert!(!rep.artifact_bytes.is_empty());
+        assert!(extract_binary_proof_note(&rep.artifact_bytes).is_some());
+    }
+
+    #[test]
+    fn daemon_rejects_rt03_malicious_build_zig_and_requires_worker_key() {
+        use cellproof_core::wire::{BuildJobReply, BuildJobRequest};
+
+        let bundle = serde_json::json!({
+            "entry_file": "build.zig",
+            "function": "main",
+            "files": {
+                "build.zig": "const std = @import(\"std\");\npub fn build(b: *std.Build) void { _ = b.addSystemCommand(&.{\"sh\"}); }\n",
+                "src/main.zig": "pub fn main() void {}\n"
+            }
+        });
+        let req = BuildJobRequest {
+            job_id: 101,
+            language: VerifyLanguage::Zig,
+            verify_source: false,
+            verify_binary: true,
+            release_opt: false,
+            shared_lib: false,
+            zero_llvm: true,
+            timeout_ms: 5_000,
+            spec_sha256: [0u8; 32],
+            source_bundle_sha256: [0u8; 32],
+            target_triple: String::from("linux-x64"),
+            function: String::from("main"),
+            bundle: serde_json::to_vec(&bundle).unwrap(),
+        };
+        let mock = MockRunner::new(Vec::<String>::new(), vec![]);
+        let rep_bytes = daemon::handle_cpw1_frame(&req.encode().unwrap(), &mock, b"sec-key");
+        let rep = BuildJobReply::decode(&rep_bytes).unwrap();
+        assert_eq!(rep.verdict, VerifyVerdict::SecurityRefused);
+        assert!(
+            rep.summary.contains("RT03_ZIG_BUILD_EXEC"),
+            "got summary: {}",
+            rep.summary
+        );
+
+        // Daemon must refuse startup without --worker-key / CELLPROOF_WORKER_KEY / --dev-insecure-key
+        if std::env::var_os("CELLPROOF_WORKER_KEY").is_none() {
+            let code = daemon::run_daemon(daemon::DaemonOpts {
+                host: String::from("127.0.0.1"),
+                port: 0,
+                transport: Some(String::from("tcp")),
+                watch_dir: None,
+                worker_key: None,
+                dev_insecure_key: false,
+                once: true,
+            });
+            assert_eq!(code, ExitCode::from(2));
+        }
+    }
+
+    #[test]
+    fn daemon_active_job_registry_cancels_in_flight_job() {
+        use cellproof_core::wire::CancelVerifyJob;
+        use cellproof_engine::runner::{
+            CommandRunner, CommandSpec, RunOutcome, RunStatus, RunnerLimits,
+        };
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        struct CancellableSlowRunner {
+            started: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl CommandRunner for CancellableSlowRunner {
+            fn run(&self, spec: &CommandSpec, limits: &RunnerLimits) -> RunOutcome {
+                if spec.program == "z3" {
+                    return RunOutcome {
+                        status: RunStatus::ToolUnavailable,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        elapsed_ms: 0,
+                    };
+                }
+                self.started
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                for _ in 0..200 {
+                    if limits
+                        .cancel_token
+                        .as_ref()
+                        .is_some_and(|t| t.is_cancelled())
+                    {
+                        return RunOutcome {
+                            status: RunStatus::Cancelled,
+                            stdout: String::new(),
+                            stderr: String::from("cancelled"),
+                            elapsed_ms: 10,
+                        };
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                RunOutcome {
+                    status: RunStatus::Timeout,
+                    stdout: String::new(),
+                    stderr: String::from("timed out"),
+                    elapsed_ms: 2000,
+                }
+            }
+
+            fn tool_available(&self, _tool: &str) -> bool {
+                true
+            }
+        }
+
+        let registry = Arc::new(daemon::ActiveJobRegistry::new());
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let runner = Arc::new(CancellableSlowRunner {
+            started: Arc::clone(&started),
+        });
+
+        let bundle = serde_json::json!({
+            "entry_file": "src/lib.rs",
+            "function": "f",
+            "files": {
+                "src/lib.rs": "pub fn f(x: u64) -> u64 { x }\n"
+            }
+        });
+        let req = VerifyJobRequest {
+            job_id: 555,
+            language: VerifyLanguage::Rust,
+            target_tier: VerifyTargetTier::L3Contract,
+            allow_partial_manual: false,
+            timeout_ms: 5_000,
+            spec_sha256: [0u8; 32],
+            source_bundle_sha256: [0u8; 32],
+            function: String::from("f"),
+            bundle: serde_json::to_vec(&bundle).unwrap(),
+        };
+        let req_bytes = req.encode().unwrap();
+
+        let reg_bg = Arc::clone(&registry);
+        let run_bg = Arc::clone(&runner);
+        let worker = std::thread::spawn(move || {
+            daemon::handle_cpw1_frame_with_registry(&req_bytes, run_bg.as_ref(), b"k", &reg_bg)
+        });
+
+        for _ in 0..100 {
+            if started.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(started.load(std::sync::atomic::Ordering::SeqCst));
+
+        let cancel_frame = CancelVerifyJob { job_id: 555 }.encode();
+        let cancel_rep_bytes = daemon::handle_cpw1_frame_with_registry(
+            &cancel_frame,
+            runner.as_ref(),
+            b"k",
+            &registry,
+        );
+        let cancel_rep = VerifyJobReply::decode(&cancel_rep_bytes).unwrap();
+        assert_eq!(cancel_rep.verdict, VerifyVerdict::Cancelled);
+        assert!(cancel_rep.summary.contains("active"));
+
+        let job_rep_bytes = worker.join().unwrap();
+        let job_rep = VerifyJobReply::decode(&job_rep_bytes).unwrap();
+        assert_eq!(job_rep.job_id, 555);
+        assert_eq!(job_rep.verdict, VerifyVerdict::Cancelled);
+    }
+
+    #[test]
+    fn verify_cli_manual_fallback_emits_partial_verified_receipt() {
+        use cellproof_engine::adapters::AdapterStatus;
+        use cellproof_engine::freshness::{load_receipt, verify_receipt_freshness};
+        use cellproof_engine::runner::{RunOutcome, RunStatus};
+        use std::path::Path;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("ffi.rs");
+        let spec = tmp.path().join("ffi.spec.toml");
+        let residuals = tmp.path().join("residuals.toml");
+        let manual_lean = tmp.path().join("ffi.manual.lean");
+        let receipt_out = tmp.path().join("ffi.proof.json");
+
+        std::fs::write(&src, "pub fn ffi_addr(p: *const u64) -> u64 { p as u64 }\n").unwrap();
+        std::fs::write(
+            &spec,
+            "target = \"ffi_addr\"\nlanguage = \"rust\"\nfunction = \"ffi_addr\"\nreturn_type = \"u64\"\nrequires = \"x <= 10\"\nensures = \"result == x\"\ntheorem = \"ffi_ok\"\n[params]\nx = \"u64\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &residuals,
+            "[[residual]]\nid = \"R1\"\nfile = \"ffi.rs\"\nline_start = 1\nline_end = 1\nreason = \"raw pointer boundary proved manually\"\napprover = \"maintainer\"\n",
+        )
+        .unwrap();
+        std::fs::write(&manual_lean, "theorem ffi_ok : True := by trivial\n").unwrap();
+
+        // 1) z3 vacuity -> ToolUnavailable (fallback AST)
+        // 2) lean --trust=0 driver -> axiom list
+        // 3) lean --trust=0 -o olean driver -> Success
+        // 4) lean --print-libdir -> libdir path
+        // 5) leanchecker -> Success
+        let mock = MockRunner::new(
+            ["lean", "leanchecker"],
+            vec![
+                RunOutcome {
+                    status: RunStatus::ToolUnavailable,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    elapsed_ms: 0,
+                },
+                RunOutcome {
+                    status: RunStatus::Success,
+                    stdout: String::from("'ffi_ok' depends on axioms: [propext, Quot.sound]\n"),
+                    stderr: String::new(),
+                    elapsed_ms: 5,
+                },
+                RunOutcome {
+                    status: RunStatus::Success,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    elapsed_ms: 3,
+                },
+                RunOutcome {
+                    status: RunStatus::Success,
+                    stdout: String::from("/opt/lean/lib\n"),
+                    stderr: String::new(),
+                    elapsed_ms: 1,
+                },
+                RunOutcome {
+                    status: RunStatus::Success,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    elapsed_ms: 2,
+                },
+            ],
+        );
+
+        let res = cmd_verify::execute_verify_with_runner(
+            &mock,
+            &cmd_verify::VerifyCliOpts {
+                entry: src,
+                spec,
+                binary: None,
+                residuals: Some(residuals),
+                manual_lean: Some(manual_lean),
+                lock: None,
+                pubkey: None,
+                lang: Some(String::from("rust")),
+                function: Some(String::from("ffi_addr")),
+                runner: String::from("local"),
+                strict_spec: false,
+                allow_partial: true,
+                out: Some(receipt_out.clone()),
+                json: true,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(res.status, AdapterStatus::PartialVerified);
+        assert_eq!(res.assurance_level, "PartialVerified");
+        assert!(receipt_out.is_file());
+
+        let loaded = load_receipt(&receipt_out).unwrap();
+        assert_eq!(loaded.assurance_level, "PartialVerified");
+        assert_eq!(loaded.residual_assumptions.len(), 1);
+        assert!(verify_receipt_freshness(&loaded, Path::new("."), None, true).is_ok());
+        assert_eq!(
+            verify_receipt_freshness(&loaded, Path::new("."), None, false)
+                .unwrap_err()
+                .code,
+            "PartialNotAdmitted"
+        );
     }
 }

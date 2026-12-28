@@ -178,7 +178,8 @@ impl VerifierAdapter for CnCerberusAdapter {
         harness.push_str(&c_text);
         harness.push_str(&format!("\nvoid {driver_fn}(void) {{\n"));
         let mut call_args = Vec::new();
-        for (idx, (pname, pty)) in ctx.contract.params.iter().enumerate() {
+        let ordered_params = crate::adapters::resolve_ordered_params(ctx, &c_text, "c");
+        for (idx, (pname, pty)) in ordered_params.iter().enumerate() {
             let pty_lower = pty.to_ascii_lowercase();
             let ct = match pty_lower.as_str() {
                 "u8" => "uint8_t",

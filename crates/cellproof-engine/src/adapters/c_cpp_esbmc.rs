@@ -8,15 +8,113 @@ use cellproof_core::anticheat::{
 };
 use cellproof_core::receipt::ObligationRecord;
 use cellproof_core::subsets::check_language_subset;
+use cellproof_core::vacuity_ast::{expr_to_c_or_rust, parse_predicate};
 
 use crate::adapters::{
-    AdapterStatus, AdapterVerifyResult, CounterexampleRecord, VerifierAdapter, VerifyRequestContext,
+    has_nontrivial_contract, resolve_ordered_params, AdapterStatus, AdapterVerifyResult,
+    CounterexampleRecord, VerifierAdapter, VerifyRequestContext,
 };
 use crate::mutation_sanity::{check_weak_spec, WeakSpecVerdict};
 use crate::runner::{CommandRunner, CommandSpec, RunStatus};
 use crate::vacuity_smt::check_non_vacuous_smt;
 
 pub struct EsbmcAdapter;
+
+fn spec_type_to_c(ty: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    // Returns (c_type, nondet_fn, nondet_ret_type)
+    match ty.trim().to_ascii_lowercase().as_str() {
+        "u8" => Some(("uint8_t", "nondet_uchar", "unsigned char")),
+        "u16" => Some(("uint16_t", "nondet_ushort", "unsigned short")),
+        "u32" => Some(("uint32_t", "nondet_uint", "unsigned int")),
+        "u64" | "usize" | "nat" => Some(("uint64_t", "nondet_ulonglong", "unsigned long long")),
+        "i8" => Some(("int8_t", "nondet_char", "signed char")),
+        "i16" => Some(("int16_t", "nondet_short", "short")),
+        "i32" => Some(("int32_t", "nondet_int", "int")),
+        "i64" | "isize" | "int" | "bigint" => Some(("int64_t", "nondet_longlong", "long long")),
+        "bool" | "boolean" => Some(("bool", "nondet_bool", "bool")),
+        _ => None,
+    }
+}
+
+/// Synthesize an ESBMC C/C++ contract harness enforcing `.spec.toml`'s `requires`/`ensures`
+/// with `__ESBMC_assume` and `__ESBMC_assert` using ABI-ordered parameters.
+pub(crate) fn synthesize_esbmc_harness(
+    ctx: &VerifyRequestContext,
+    src_text: &str,
+    lang: &str,
+) -> Option<String> {
+    if ctx.function_name.starts_with("__cellproof_") || !has_nontrivial_contract(ctx) {
+        return None;
+    }
+    let req_ast = parse_predicate(&ctx.contract.requires_expr).ok()?;
+    let ens_ast = parse_predicate(&ctx.contract.ensures_expr).ok()?;
+    let req_c = expr_to_c_or_rust(&req_ast, false).ok()?;
+    let ens_c = expr_to_c_or_rust(&ens_ast, false).ok()?;
+
+    let ordered = resolve_ordered_params(ctx, src_text, lang);
+    if ordered.is_empty() {
+        return None;
+    }
+    let mut param_specs = Vec::with_capacity(ordered.len());
+    for (name, ty) in &ordered {
+        let mapped = spec_type_to_c(ty)?;
+        param_specs.push((name.as_str(), mapped));
+    }
+    let ret_c = if ctx.return_type.trim().eq_ignore_ascii_case("void") {
+        "void"
+    } else {
+        spec_type_to_c(&ctx.return_type)?.0
+    };
+
+    let entry_include = ctx
+        .entry_file
+        .to_string_lossy()
+        .replace('\\', "/")
+        .replace('"', "\\\"");
+
+    let mut out = String::new();
+    out.push_str("#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n");
+    if lang == "cpp" {
+        out.push_str("extern \"C\" {\n");
+    }
+    out.push_str("extern void __ESBMC_assume(bool);\n");
+    out.push_str("extern void __ESBMC_assert(bool, const char *);\n");
+    let mut declared_nondet = std::collections::BTreeSet::new();
+    for (_, (_, nd_fn, nd_ret)) in &param_specs {
+        if declared_nondet.insert(*nd_fn) {
+            out.push_str(&format!("extern {nd_ret} {nd_fn}(void);\n"));
+        }
+    }
+    if lang == "cpp" {
+        out.push_str("}\n");
+    }
+    out.push_str(&format!("#include \"{entry_include}\"\n\n"));
+    out.push_str("void __cellproof_esbmc_spec_harness(void) {\n");
+    let mut call_args = Vec::with_capacity(param_specs.len());
+    for (pname, (c_ty, nd_fn, _)) in &param_specs {
+        out.push_str(&format!("    {c_ty} {pname} = ({c_ty}){nd_fn}();\n"));
+        call_args.push(*pname);
+    }
+    out.push_str(&format!("    __ESBMC_assume({req_c});\n"));
+    if ret_c == "void" {
+        out.push_str(&format!(
+            "    {}({});\n",
+            ctx.function_name,
+            call_args.join(", ")
+        ));
+    } else {
+        out.push_str(&format!(
+            "    {ret_c} result = {}({});\n",
+            ctx.function_name,
+            call_args.join(", ")
+        ));
+    }
+    out.push_str(&format!(
+        "    __ESBMC_assert({ens_c}, \"cellproof spec.toml ensures\");\n"
+    ));
+    out.push_str("}\n");
+    Some(out)
+}
 
 pub fn parse_esbmc_counterexample(
     output: &str,
@@ -213,15 +311,51 @@ impl VerifierAdapter for EsbmcAdapter {
 
         let unwind_str = ctx.unwind.max(1).to_string();
         let entry_str = ctx.entry_file.to_string_lossy().into_owned();
-        let mut args = vec![
-            entry_str.clone(),
+        let _harness_tmp;
+        let (target_file, target_fn, include_parent) =
+            if let Some(harness_code) = synthesize_esbmc_harness(ctx, &src_text, lang) {
+                match tempfile::tempdir() {
+                    Ok(tmp) => {
+                        let ext = if lang == "cpp" { "cpp" } else { "c" };
+                        let hp = tmp.path().join(format!("esbmc_spec_harness.{ext}"));
+                        if std::fs::write(&hp, &harness_code).is_ok() {
+                            let hp_str = hp.to_string_lossy().into_owned();
+                            _harness_tmp = Some(tmp);
+                            (
+                                hp_str,
+                                String::from("__cellproof_esbmc_spec_harness"),
+                                ctx.entry_file
+                                    .parent()
+                                    .map(|p| p.to_string_lossy().into_owned()),
+                            )
+                        } else {
+                            _harness_tmp = None;
+                            (entry_str.clone(), ctx.function_name.clone(), None)
+                        }
+                    }
+                    Err(_) => {
+                        _harness_tmp = None;
+                        (entry_str.clone(), ctx.function_name.clone(), None)
+                    }
+                }
+            } else {
+                _harness_tmp = None;
+                (entry_str.clone(), ctx.function_name.clone(), None)
+            };
+
+        let mut args = vec![target_file];
+        if let Some(inc_dir) = include_parent {
+            args.push(String::from("-I"));
+            args.push(inc_dir);
+        }
+        args.extend([
             String::from("--function"),
-            ctx.function_name.clone(),
+            target_fn,
             String::from("--unwind"),
             unwind_str,
             String::from("--overflow-check"),
             String::from("--memory-leak-check"),
-        ];
+        ]);
         if lang == "cpp" {
             args.push(String::from("--std"));
             args.push(String::from("c++17"));
@@ -239,7 +373,7 @@ impl VerifierAdapter for EsbmcAdapter {
                     combined,
                 );
             }
-            RunStatus::Timeout => {
+            RunStatus::Timeout | RunStatus::Cancelled => {
                 return AdapterVerifyResult::blocked(AdapterStatus::Timeout, "esbmc", combined);
             }
             _ => {}
@@ -308,5 +442,89 @@ impl VerifierAdapter for EsbmcAdapter {
             raw_output: combined,
             weak_spec_warning: weak_warning,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::{MockRunner, RunOutcome, RunnerLimits};
+    use cellproof_core::vacuity_ast::ContractSpec;
+
+    #[test]
+    fn esbmc_synthesizes_ordered_contract_harness_and_invokes_driver() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("math.c");
+        let src_text = "uint64_t sub(uint64_t x, uint64_t a) { return x - a; }\n";
+        std::fs::write(&src, src_text).unwrap();
+
+        let mut params = BTreeMap::new();
+        params.insert(String::from("a"), String::from("u64"));
+        params.insert(String::from("x"), String::from("u64"));
+        let ctx = VerifyRequestContext {
+            language: String::from("c"),
+            entry_file: src.clone(),
+            function_name: String::from("sub"),
+            contract: ContractSpec {
+                function: String::from("sub"),
+                params,
+                requires_expr: String::from("x >= a"),
+                ensures_expr: String::from("result == x - a"),
+            },
+            param_order: Vec::new(),
+            return_type: String::from("u64"),
+            strict_spec: false,
+            unwind: 8,
+            lean_model_path: None,
+            theorem_name: None,
+            v4_spec_path: None,
+            v4_spec_sha256: None,
+            v4_proof_path: None,
+            x86_lean_pkg_dir: None,
+            binary_artifact: None,
+            limits: RunnerLimits::default(),
+        };
+
+        let harness = synthesize_esbmc_harness(&ctx, src_text, "c").unwrap();
+        assert!(harness.contains("__ESBMC_assume((x >= a));"));
+        assert!(harness.contains("uint64_t result = sub(x, a);"));
+        assert!(harness.contains("__ESBMC_assert((result == (x - a))"));
+
+        // MockRunner responses: 1) clang -E, 2) z3 vacuity (fallback AST), 3) z3 weak-spec (skip), 4) esbmc
+        let unavail = RunOutcome {
+            status: RunStatus::ToolUnavailable,
+            stdout: String::new(),
+            stderr: String::new(),
+            elapsed_ms: 0,
+        };
+        let mock = MockRunner::new(
+            ["clang", "esbmc"],
+            vec![
+                RunOutcome {
+                    status: RunStatus::Success,
+                    stdout: src_text.to_string(),
+                    stderr: String::new(),
+                    elapsed_ms: 1,
+                },
+                unavail.clone(),
+                unavail,
+                RunOutcome {
+                    status: RunStatus::Success,
+                    stdout: String::from("VERIFICATION SUCCESSFUL\n"),
+                    stderr: String::new(),
+                    elapsed_ms: 5,
+                },
+            ],
+        );
+
+        let res = EsbmcAdapter.verify(&mock, &ctx);
+        assert_eq!(res.status, AdapterStatus::Proved);
+        let calls = mock.recorded_specs();
+        let esbmc_call = calls.iter().find(|c| c.program == "esbmc").unwrap();
+        assert!(esbmc_call
+            .args
+            .windows(2)
+            .any(|w| w[0] == "--function" && w[1] == "__cellproof_esbmc_spec_harness"));
+        assert!(esbmc_call.args.iter().any(|a| a == "-I"));
     }
 }

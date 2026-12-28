@@ -7,15 +7,83 @@ use std::collections::BTreeMap;
 use cellproof_core::anticheat::{scan_source, ScanOptions};
 use cellproof_core::receipt::ObligationRecord;
 use cellproof_core::subsets::python_monty::check_python_monty_subset;
+use cellproof_core::vacuity_ast::{expr_to_python, parse_predicate, type_bounds};
 
 use crate::adapters::{
-    AdapterStatus, AdapterVerifyResult, CounterexampleRecord, VerifierAdapter, VerifyRequestContext,
+    has_nontrivial_contract, resolve_ordered_params, AdapterStatus, AdapterVerifyResult,
+    CounterexampleRecord, VerifierAdapter, VerifyRequestContext,
 };
 use crate::mutation_sanity::{check_weak_spec, WeakSpecVerdict};
 use crate::runner::{CommandRunner, CommandSpec, RunStatus};
 use crate::vacuity_smt::check_non_vacuous_smt;
 
 pub struct CrossHairMontyAdapter;
+
+fn spec_type_to_py(ty: &str) -> &'static str {
+    match ty.trim().to_ascii_lowercase().as_str() {
+        "bool" | "boolean" => "bool",
+        "str" | "&str" | "string" => "str",
+        _ => "int",
+    }
+}
+
+/// Synthesize a CrossHair/icontract Python harness enforcing `.spec.toml`'s `requires`/`ensures`
+/// with source-ordered parameters.
+pub(crate) fn synthesize_python_harness(
+    ctx: &VerifyRequestContext,
+    src_text: &str,
+) -> Option<String> {
+    if ctx.function_name.starts_with("__cellproof_") || !has_nontrivial_contract(ctx) {
+        return None;
+    }
+    let req_ast = parse_predicate(&ctx.contract.requires_expr).ok()?;
+    let ens_ast = parse_predicate(&ctx.contract.ensures_expr).ok()?;
+    let req_py = expr_to_python(&req_ast).ok()?;
+    let ens_py = expr_to_python(&ens_ast).ok()?;
+
+    let ordered = resolve_ordered_params(ctx, src_text, "python");
+    if ordered.is_empty() {
+        return None;
+    }
+
+    let mut req_clauses = Vec::new();
+    let mut param_names = Vec::with_capacity(ordered.len());
+    let mut sig_parts = Vec::with_capacity(ordered.len());
+    for (name, ty) in &ordered {
+        let py_ty = spec_type_to_py(ty);
+        param_names.push(name.as_str());
+        sig_parts.push(format!("{name}: {py_ty}"));
+        let lower = ty.trim().to_ascii_lowercase();
+        if !matches!(lower.as_str(), "int" | "bigint") {
+            if let Some((lo, hi)) = type_bounds(&lower) {
+                req_clauses.push(format!("({lo} <= {name} <= {hi})"));
+            }
+        }
+    }
+    req_clauses.push(format!("({req_py})"));
+
+    let ret_py = spec_type_to_py(&ctx.return_type);
+    let params_csv = param_names.join(", ");
+    let req_combined = req_clauses.join(" and ");
+
+    let mut out = String::from(src_text);
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str("\nimport icontract as __cp_icontract\n\n");
+    out.push_str(&format!(
+        "@__cp_icontract.require(lambda {params_csv}: {req_combined})\n"
+    ));
+    out.push_str(&format!(
+        "@__cp_icontract.ensure(lambda result, {params_csv}: ({ens_py}))\n"
+    ));
+    out.push_str(&format!(
+        "def __cellproof_monty_spec_harness({}) -> {ret_py}:\n",
+        sig_parts.join(", ")
+    ));
+    out.push_str(&format!("    return {}({params_csv})\n", ctx.function_name));
+    Some(out)
+}
 
 /// Parse CrossHair lines of the form:
 /// `<file>:<line>: error: <msg> when calling <fn>(a = 1, b = -2)`
@@ -168,17 +236,38 @@ impl VerifierAdapter for CrossHairMontyAdapter {
             }
         }
 
-        let outcome = runner.run(
-            &CommandSpec::new(
-                "crosshair",
-                [
-                    "check",
-                    "--per_condition_timeout=10",
-                    &ctx.entry_file.to_string_lossy(),
-                ],
-            ),
-            &ctx.limits,
+        let _harness_tmp;
+        let check_path = if let Some(harness_code) = synthesize_python_harness(ctx, &src_text) {
+            match tempfile::tempdir() {
+                Ok(tmp) => {
+                    let hp = tmp.path().join("__cellproof_monty_harness.py");
+                    if std::fs::write(&hp, &harness_code).is_ok() {
+                        let hp_str = hp.to_string_lossy().into_owned();
+                        _harness_tmp = Some(tmp);
+                        hp_str
+                    } else {
+                        _harness_tmp = None;
+                        ctx.entry_file.to_string_lossy().into_owned()
+                    }
+                }
+                Err(_) => {
+                    _harness_tmp = None;
+                    ctx.entry_file.to_string_lossy().into_owned()
+                }
+            }
+        } else {
+            _harness_tmp = None;
+            ctx.entry_file.to_string_lossy().into_owned()
+        };
+
+        let mut cmd = CommandSpec::new(
+            "crosshair",
+            ["check", "--per_condition_timeout=10", &check_path],
         );
+        if let Some(parent) = ctx.entry_file.parent() {
+            cmd = cmd.with_cwd(parent.to_path_buf());
+        }
+        let outcome = runner.run(&cmd, &ctx.limits);
         let combined = format!("{}\n{}", outcome.stdout, outcome.stderr)
             .trim()
             .to_string();
@@ -190,7 +279,7 @@ impl VerifierAdapter for CrossHairMontyAdapter {
                     combined,
                 );
             }
-            RunStatus::Timeout => {
+            RunStatus::Timeout | RunStatus::Cancelled => {
                 return AdapterVerifyResult::blocked(
                     AdapterStatus::Timeout,
                     "crosshair+z3",
@@ -276,5 +365,76 @@ mod tests {
         assert_eq!(cexs[0].line, 14);
         assert_eq!(cexs[0].inputs.get("balance").map(String::as_str), Some("5"));
         assert_eq!(cexs[0].inputs.get("amount").map(String::as_str), Some("9"));
+    }
+
+    #[test]
+    fn python_monty_synthesizes_icontract_harness_for_crosshair() {
+        use cellproof_core::vacuity_ast::ContractSpec;
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("debit.py");
+        let src_text = "def sub(x: int, a: int) -> int:\n    return x - a\n";
+        std::fs::write(&src, src_text).unwrap();
+
+        let mut params = BTreeMap::new();
+        params.insert(String::from("a"), String::from("int"));
+        params.insert(String::from("x"), String::from("int"));
+        let ctx = VerifyRequestContext {
+            language: String::from("python"),
+            entry_file: src,
+            function_name: String::from("sub"),
+            contract: ContractSpec {
+                function: String::from("sub"),
+                params,
+                requires_expr: String::from("x >= a"),
+                ensures_expr: String::from("result == x - a"),
+            },
+            param_order: Vec::new(),
+            return_type: String::from("int"),
+            strict_spec: false,
+            unwind: 8,
+            lean_model_path: None,
+            theorem_name: None,
+            v4_spec_path: None,
+            v4_spec_sha256: None,
+            v4_proof_path: None,
+            x86_lean_pkg_dir: None,
+            binary_artifact: None,
+            limits: crate::runner::RunnerLimits::default(),
+        };
+
+        let harness = synthesize_python_harness(&ctx, src_text).unwrap();
+        assert!(harness.contains("@__cp_icontract.require(lambda x, a:"));
+        assert!(
+            harness.contains("@__cp_icontract.ensure(lambda result, x, a: ((result == (x - a))))")
+        );
+        assert!(harness.contains("return sub(x, a)"));
+
+        let unavail = crate::runner::RunOutcome {
+            status: RunStatus::ToolUnavailable,
+            stdout: String::new(),
+            stderr: String::new(),
+            elapsed_ms: 0,
+        };
+        let mock = crate::runner::MockRunner::new(
+            ["crosshair"],
+            vec![
+                unavail.clone(),
+                unavail,
+                crate::runner::RunOutcome {
+                    status: RunStatus::Success,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    elapsed_ms: 4,
+                },
+            ],
+        );
+        let res = CrossHairMontyAdapter.verify(&mock, &ctx);
+        assert_eq!(res.status, AdapterStatus::Proved);
+        let calls = mock.recorded_specs();
+        let ch = calls.iter().find(|c| c.program == "crosshair").unwrap();
+        assert!(ch
+            .args
+            .iter()
+            .any(|a| a.ends_with("__cellproof_monty_harness.py")));
     }
 }

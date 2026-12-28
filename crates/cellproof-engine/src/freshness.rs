@@ -2,12 +2,343 @@
 //! Filesystem Merkle SHA-256 closure computation and cryptographic receipt freshness validation
 //! matching `scripts/cellproof/receipt.py`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
+use cellproof_core::lexer::strip_rust_noncode;
 use cellproof_core::receipt::{
     assurance_code, compute_merkle_closure_digest, sha256_hex, ProofReceipt, ReceiptError,
 };
+
+const SKIP_DIRS: &[&str] = &[
+    "target",
+    ".git",
+    ".lake",
+    "dist",
+    "zig-out",
+    "zig-cache",
+    ".zig-cache",
+    "node_modules",
+    "__pycache__",
+    ".agents",
+    ".cellproof",
+    "build",
+];
+
+fn is_ignored_dir_name(name: &str) -> bool {
+    SKIP_DIRS.contains(&name)
+}
+
+fn is_binary_file(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(
+        ext.as_str(),
+        "elf" | "o" | "obj" | "so" | "dll" | "exe" | "dylib" | "bin" | "a" | "lib"
+    ) {
+        return true;
+    }
+    if let Ok(bytes) = std::fs::read(path) {
+        if bytes.len() >= 4 {
+            let m = &bytes[..4];
+            // ELF, PE ("MZ"), Mach-O 64/32 & Fat
+            if m == b"\x7fELF"
+                || &m[..2] == b"MZ"
+                || matches!(
+                    m,
+                    [0xcf, 0xfa, 0xed, 0xfe]
+                        | [0xfe, 0xed, 0xfa, 0xcf]
+                        | [0xce, 0xfa, 0xed, 0xfe]
+                        | [0xfe, 0xed, 0xfa, 0xce]
+                        | [0xca, 0xfe, 0xba, 0xbe]
+                        | [0xbe, 0xba, 0xfe, 0xca]
+                )
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_project_source_file(path: &Path) -> bool {
+    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if matches!(fname, "Cargo.toml" | "build.zig" | "build.zig.zon") {
+        return true;
+    }
+    if fname.ends_with(".spec.toml") || fname.ends_with(".proof.json") {
+        return false;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "rs" | "zig" | "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "py" | "ts" | "lean"
+    )
+}
+
+fn collect_project_tree(root: &Path, max_depth: usize) -> Vec<PathBuf> {
+    let mut files = BTreeSet::new();
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > max_depth {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                let name = entry.file_name();
+                if !is_ignored_dir_name(&name.to_string_lossy()) {
+                    stack.push((p, depth + 1));
+                }
+            } else if meta.is_file() && is_project_source_file(&p) {
+                if let Ok(canon) = std::fs::canonicalize(&p) {
+                    files.insert(canon);
+                } else {
+                    files.insert(p);
+                }
+            }
+        }
+    }
+    files.into_iter().collect()
+}
+
+fn discover_local_deps(file: &Path, text: &str) -> Vec<PathBuf> {
+    let Some(dir) = file.parent() else {
+        return Vec::new();
+    };
+    let ext = file
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let mut deps = Vec::new();
+
+    match ext.as_str() {
+        "rs" => {
+            let code = strip_rust_noncode(text);
+            let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            // Scan for `mod <ident>;` (external module declarations, not inline `mod foo { ... }`).
+            let bytes = code.as_bytes();
+            let mut pos = 0usize;
+            while let Some(rel) = code[pos..].find("mod") {
+                let start = pos + rel;
+                let end = start + 3;
+                let left_ok = start == 0
+                    || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+                let right_ok = end < bytes.len() && bytes[end].is_ascii_whitespace();
+                if left_ok && right_ok {
+                    let mut i = end;
+                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    let id_start = i;
+                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+                    {
+                        i += 1;
+                    }
+                    let ident = &code[id_start..i];
+                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if !ident.is_empty() && i < bytes.len() && bytes[i] == b';' {
+                        let candidates = [
+                            dir.join(format!("{ident}.rs")),
+                            dir.join(ident).join("mod.rs"),
+                            dir.join(stem).join(format!("{ident}.rs")),
+                        ];
+                        for cand in candidates {
+                            if cand.is_file() {
+                                deps.push(cand);
+                                break;
+                            }
+                        }
+                    }
+                }
+                pos = end;
+            }
+        }
+        "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" => {
+            for line in text.lines() {
+                let trimmed = line.trim_start();
+                if let Some(rest) = trimmed.strip_prefix("#include") {
+                    let rest = rest.trim_start();
+                    if let Some(after_q) = rest.strip_prefix('"') {
+                        if let Some(end_q) = after_q.find('"') {
+                            let rel_inc = &after_q[..end_q];
+                            let cand = dir.join(rel_inc);
+                            if cand.is_file() {
+                                deps.push(cand);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "zig" => {
+            for line in text.lines() {
+                let code_line = line.split("//").next().unwrap_or("");
+                let mut rest = code_line;
+                while let Some(idx) = rest.find("@import") {
+                    rest = &rest[idx + 7..];
+                    let trimmed = rest.trim_start();
+                    if let Some(after_p) = trimmed.strip_prefix('(') {
+                        let after_p = after_p.trim_start();
+                        if let Some(after_q) = after_p.strip_prefix('"') {
+                            if let Some(end_q) = after_q.find('"') {
+                                let target = &after_q[..end_q];
+                                if target.ends_with(".zig") {
+                                    let cand = dir.join(target);
+                                    if cand.is_file() {
+                                        deps.push(cand);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "py" => {
+            for line in text.lines() {
+                let trimmed = line.split('#').next().unwrap_or("").trim();
+                let mut mod_names: Vec<String> = Vec::new();
+                if let Some(rest) = trimmed.strip_prefix("from ") {
+                    if let Some(mod_part) = rest.split_whitespace().next() {
+                        let cleaned = mod_part.trim_start_matches('.');
+                        if !cleaned.is_empty() {
+                            mod_names.push(cleaned.replace('.', "/"));
+                        }
+                    }
+                } else if let Some(rest) = trimmed.strip_prefix("import ") {
+                    for part in rest.split(',') {
+                        if let Some(name) = part.split_whitespace().next() {
+                            if !name.is_empty() {
+                                mod_names.push(name.replace('.', "/"));
+                            }
+                        }
+                    }
+                }
+                for m in mod_names {
+                    let py_file = dir.join(format!("{m}.py"));
+                    let init_file = dir.join(&m).join("__init__.py");
+                    if py_file.is_file() {
+                        deps.push(py_file);
+                    } else if init_file.is_file() {
+                        deps.push(init_file);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    deps
+}
+
+/// Discover the complete local source closure for `entry`:
+/// - Binary files return `[entry]`.
+/// - Directories or `Cargo.toml` / `build.zig` manifests recursively collect project source files
+///   (up to depth 6, skipping build/VCS artifacts and symlinks).
+/// - Standalone source files recursively follow local `mod`, `#include "..."`, `@import("...")`,
+///   and local Python module imports.
+pub fn discover_source_closure(entry: &Path) -> Result<Vec<PathBuf>, ReceiptError> {
+    let canon = std::fs::canonicalize(entry).map_err(|_| {
+        ReceiptError::new(
+            "MissingSource",
+            format!("missing entry path: {}", entry.display()),
+        )
+    })?;
+
+    if canon.is_dir() {
+        let files = collect_project_tree(&canon, 6);
+        if files.is_empty() {
+            return Err(ReceiptError::new(
+                "MissingSource",
+                format!("no source files found in directory: {}", entry.display()),
+            ));
+        }
+        return Ok(files);
+    }
+
+    if !canon.is_file() {
+        return Err(ReceiptError::new(
+            "MissingSource",
+            format!("entry is neither file nor directory: {}", entry.display()),
+        ));
+    }
+
+    if is_binary_file(&canon) {
+        return Ok(vec![canon]);
+    }
+
+    let fname = canon.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if matches!(fname, "Cargo.toml" | "build.zig") {
+        if let Some(parent) = canon.parent() {
+            let files = collect_project_tree(parent, 6);
+            if !files.is_empty() {
+                return Ok(files);
+            }
+        }
+        return Ok(vec![canon]);
+    }
+
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(canon.clone());
+    queue.push_back(canon.clone());
+
+    // If verifying `src/lib.rs` or `src/main.rs` inside a Cargo crate, include its `Cargo.toml`.
+    if matches!(fname, "lib.rs" | "main.rs") {
+        if let Some(grandparent) = canon.parent().and_then(|p| p.parent()) {
+            let manifest = grandparent.join("Cargo.toml");
+            if manifest.is_file() {
+                if let Ok(m_canon) = std::fs::canonicalize(&manifest) {
+                    visited.insert(m_canon);
+                }
+            }
+        }
+    }
+
+    const MAX_CLOSURE_FILES: usize = 256;
+    while let Some(cur) = queue.pop_front() {
+        if visited.len() >= MAX_CLOSURE_FILES {
+            break;
+        }
+        let Ok(text) = std::fs::read_to_string(&cur) else {
+            continue;
+        };
+        for dep in discover_local_deps(&cur, &text) {
+            let Ok(meta) = std::fs::symlink_metadata(&dep) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            let dep_canon = std::fs::canonicalize(&dep).unwrap_or(dep);
+            if visited.insert(dep_canon.clone()) {
+                queue.push_back(dep_canon);
+            }
+        }
+    }
+
+    Ok(visited.into_iter().collect())
+}
 
 pub fn sha256_file(path: &Path) -> Result<String, ReceiptError> {
     let bytes = std::fs::read(path).map_err(|_| {
@@ -128,9 +459,22 @@ pub fn verify_receipt_freshness(
         ));
     }
 
-    if receipt.assurance_level == "V4" {
+    let has_artifact = receipt
+        .artifact_path
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if receipt.assurance_level == "V4" || has_artifact {
         let art_rel = receipt.artifact_path.as_deref().unwrap_or("");
         let art_sha = receipt.artifact_sha256.as_deref().unwrap_or("");
+        if art_rel.is_empty() || art_sha.is_empty() {
+            return Err(ReceiptError::new(
+                "MissingArtifact",
+                format!(
+                    "{} receipt missing artifact_path or artifact_sha256",
+                    receipt.assurance_level
+                ),
+            ));
+        }
         let art_p = Path::new(art_rel);
         let art_full = if art_p.is_absolute() {
             art_p.to_path_buf()
@@ -140,14 +484,17 @@ pub fn verify_receipt_freshness(
         if !art_full.is_file() {
             return Err(ReceiptError::new(
                 "MissingArtifact",
-                format!("V4 artifact missing: {art_rel}"),
+                format!("{} artifact missing: {art_rel}", receipt.assurance_level),
             ));
         }
         let live_art_sha = sha256_file(&art_full)?;
         if live_art_sha != art_sha {
             return Err(ReceiptError::new(
                 "StaleArtifact",
-                format!("V4 artifact drifted since proof: {art_rel}"),
+                format!(
+                    "{} artifact drifted since proof: {art_rel}",
+                    receipt.assurance_level
+                ),
             ));
         }
     }
@@ -236,6 +583,84 @@ mod tests {
 
         // Mutate source -> StaleSource
         std::fs::write(&src, "pub fn f(x: u64) -> u64 { x + 1 }\n").unwrap();
+        assert_eq!(
+            verify_receipt_freshness(&receipt, tmp.path(), Some("V2"), false)
+                .unwrap_err()
+                .code,
+            "StaleSource"
+        );
+    }
+
+    #[test]
+    fn closure_discovers_mod_helper_and_freshness_catches_v2_artifact_tamper() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let lib_rs = src_dir.join("lib.rs");
+        let helper_rs = src_dir.join("helper.rs");
+        let spec = tmp.path().join("lib.spec.toml");
+        let bin = tmp.path().join("app.bin");
+
+        std::fs::write(
+            &lib_rs,
+            "mod helper;\npub fn f(x: u64) -> u64 { helper::inc(x) }\n",
+        )
+        .unwrap();
+        std::fs::write(&helper_rs, "pub fn inc(x: u64) -> u64 { x + 1 }\n").unwrap();
+        std::fs::write(&spec, "target = 'f'\n").unwrap();
+        std::fs::write(&bin, b"\x7fELF\x02\x01\x01\x00original-binary").unwrap();
+
+        let closure_files = discover_source_closure(&lib_rs).unwrap();
+        assert_eq!(closure_files.len(), 2);
+        let (file_map, closure) = compute_closure_digest(tmp.path(), &closure_files).unwrap();
+        assert!(file_map.contains_key("src/lib.rs"));
+        assert!(file_map.contains_key("src/helper.rs"));
+
+        let receipt = ProofReceipt {
+            anticheat_passed: true,
+            artifact_path: Some(String::from("app.bin")),
+            artifact_sha256: Some(sha256_file(&bin).unwrap()),
+            assurance_level: String::from("V2"),
+            language: String::from("rust"),
+            obligations: vec![ObligationRecord {
+                detail: String::new(),
+                elapsed_ms: 1,
+                function: String::from("f"),
+                kind: String::from("vacuity_sat"),
+                obligation_id: String::from("f::vacuity_sat"),
+                solver: String::from("ast"),
+                status: String::from("Proved"),
+            }],
+            proved_count: 1,
+            residual_assumptions: vec![],
+            schema_version: 1,
+            smt_seed: 42,
+            source_closure_sha256: closure,
+            source_files: file_map,
+            spec_path: String::from("lib.spec.toml"),
+            spec_sha256: sha256_file(&spec).unwrap(),
+            target_name: String::from("f"),
+            total_count: 1,
+            vacuity_passed: true,
+            verified_ratio: 1.0,
+            verifier_tool: String::from("kani"),
+            verifier_version: String::from("0.3"),
+        };
+
+        assert!(verify_receipt_freshness(&receipt, tmp.path(), Some("V2"), false).is_ok());
+
+        // Tamper V2 artifact binary -> must fail with StaleArtifact (previously only V4 checked this!)
+        std::fs::write(&bin, b"\x7fELF\x02\x01\x01\x00tampered-binary").unwrap();
+        assert_eq!(
+            verify_receipt_freshness(&receipt, tmp.path(), Some("V2"), false)
+                .unwrap_err()
+                .code,
+            "StaleArtifact"
+        );
+
+        // Restore artifact, then mutate helper.rs -> must fail with StaleSource
+        std::fs::write(&bin, b"\x7fELF\x02\x01\x01\x00original-binary").unwrap();
+        std::fs::write(&helper_rs, "pub fn inc(x: u64) -> u64 { x + 2 }\n").unwrap();
         assert_eq!(
             verify_receipt_freshness(&receipt, tmp.path(), Some("V2"), false)
                 .unwrap_err()

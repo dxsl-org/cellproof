@@ -1371,8 +1371,10 @@ pub fn build_and_verify(
 
         if opts.embed_cprf && total_count > 0 && proved_count == total_count {
             let root = &opts.project_root;
-            let (file_map, closure) = compute_closure_digest(root, &[&opts.build.entry_path])
-                .unwrap_or_else(|_| {
+            let closure_files = crate::freshness::discover_source_closure(&opts.build.entry_path)
+                .unwrap_or_else(|_| vec![opts.build.entry_path.clone()]);
+            let (file_map, closure) =
+                compute_closure_digest(root, &closure_files).unwrap_or_else(|_| {
                     let digest =
                         sha256_file(&opts.build.entry_path).unwrap_or_else(|_| "0".repeat(64));
                     let mut m = std::collections::BTreeMap::new();
@@ -1413,7 +1415,7 @@ pub fn build_and_verify(
                 vacuity_passed: true,
                 verified_ratio: 1.0,
                 verifier_tool: format!("cellproof-build+{compiler_used}"),
-                verifier_version: String::from("0.2"),
+                verifier_version: String::from("0.3"),
             };
             if let Ok(note) = receipt.pack_elf_note() {
                 if let Ok(raw) = std::fs::read(&out_file) {

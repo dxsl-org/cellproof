@@ -898,6 +898,149 @@ pub fn check_contract_non_vacuous(spec: &ContractSpec) -> Result<VacuityResult, 
     }
 }
 
+/// Emit a parsed contract predicate `Expr` as a C/C++ (`is_rust = false`) or Rust (`is_rust = true`)
+/// boolean/arithmetic expression suitable for synthesized ESBMC/Kani/Verus contract harnesses.
+pub fn expr_to_c_or_rust(expr: &Expr, is_rust: bool) -> Result<String, String> {
+    match expr {
+        Expr::Int(v) => Ok(format!("{v}")),
+        Expr::Bool(b) => Ok(String::from(if *b { "true" } else { "false" })),
+        Expr::Str(s) => Ok(format!("{s:?}")),
+        Expr::Var(name) => Ok(name.clone()),
+        Expr::Unary(op, inner) => {
+            let e = expr_to_c_or_rust(inner, is_rust)?;
+            match op {
+                UnaryOp::Not => Ok(format!("(!({e}))")),
+                UnaryOp::Neg => Ok(format!("(-({e}))")),
+                UnaryOp::BitNot => {
+                    if is_rust {
+                        Ok(format!("(!({e}))"))
+                    } else {
+                        Ok(format!("(~({e}))"))
+                    }
+                }
+            }
+        }
+        Expr::Binary(op, l, r) => {
+            let ls = expr_to_c_or_rust(l, is_rust)?;
+            let rs = expr_to_c_or_rust(r, is_rust)?;
+            match op {
+                BinaryOp::Implies => Ok(format!("(!({ls}) || ({rs}))")),
+                BinaryOp::Or => Ok(format!("({ls} || {rs})")),
+                BinaryOp::And => Ok(format!("({ls} && {rs})")),
+                BinaryOp::Eq => Ok(format!("({ls} == {rs})")),
+                BinaryOp::Ne => Ok(format!("({ls} != {rs})")),
+                BinaryOp::Lt => Ok(format!("({ls} < {rs})")),
+                BinaryOp::Le => Ok(format!("({ls} <= {rs})")),
+                BinaryOp::Gt => Ok(format!("({ls} > {rs})")),
+                BinaryOp::Ge => Ok(format!("({ls} >= {rs})")),
+                BinaryOp::BitOr => Ok(format!("({ls} | {rs})")),
+                BinaryOp::BitXor => Ok(format!("({ls} ^ {rs})")),
+                BinaryOp::BitAnd => Ok(format!("({ls} & {rs})")),
+                BinaryOp::Shl => Ok(format!("({ls} << {rs})")),
+                BinaryOp::Shr => Ok(format!("({ls} >> {rs})")),
+                BinaryOp::Add => Ok(format!("({ls} + {rs})")),
+                BinaryOp::Sub => Ok(format!("({ls} - {rs})")),
+                BinaryOp::Mul => Ok(format!("({ls} * {rs})")),
+                BinaryOp::Div => Ok(format!("({ls} / {rs})")),
+                BinaryOp::Mod => Ok(format!("({ls} % {rs})")),
+            }
+        }
+        Expr::Call(name, args) => match name.as_str() {
+            "min" if args.len() == 2 => {
+                let a = expr_to_c_or_rust(&args[0], is_rust)?;
+                let b = expr_to_c_or_rust(&args[1], is_rust)?;
+                if is_rust {
+                    Ok(format!("(if ({a}) < ({b}) {{ ({a}) }} else {{ ({b}) }})"))
+                } else {
+                    Ok(format!("(({a}) < ({b}) ? ({a}) : ({b}))"))
+                }
+            }
+            "max" if args.len() == 2 => {
+                let a = expr_to_c_or_rust(&args[0], is_rust)?;
+                let b = expr_to_c_or_rust(&args[1], is_rust)?;
+                if is_rust {
+                    Ok(format!("(if ({a}) > ({b}) {{ ({a}) }} else {{ ({b}) }})"))
+                } else {
+                    Ok(format!("(({a}) > ({b}) ? ({a}) : ({b}))"))
+                }
+            }
+            "abs" if args.len() == 1 => {
+                let a = expr_to_c_or_rust(&args[0], is_rust)?;
+                if is_rust {
+                    Ok(format!("(if ({a}) < 0 {{ -({a}) }} else {{ ({a}) }})"))
+                } else {
+                    Ok(format!("(({a}) < 0 ? -({a}) : ({a}))"))
+                }
+            }
+            "len" if args.len() == 1 && is_rust => {
+                let a = expr_to_c_or_rust(&args[0], is_rust)?;
+                Ok(format!("(({a}).len())"))
+            }
+            _ => Err(format!(
+                "unsupported call '{name}' in C/Rust predicate emitter"
+            )),
+        },
+    }
+}
+
+/// Emit a parsed contract predicate `Expr` as a Python expression suitable for synthesized
+/// CrossHair / icontract harnesses.
+pub fn expr_to_python(expr: &Expr) -> Result<String, String> {
+    match expr {
+        Expr::Int(v) => Ok(format!("{v}")),
+        Expr::Bool(b) => Ok(String::from(if *b { "True" } else { "False" })),
+        Expr::Str(s) => Ok(format!("{s:?}")),
+        Expr::Var(name) => Ok(name.clone()),
+        Expr::Unary(op, inner) => {
+            let e = expr_to_python(inner)?;
+            match op {
+                UnaryOp::Not => Ok(format!("(not ({e}))")),
+                UnaryOp::Neg => Ok(format!("(-({e}))")),
+                UnaryOp::BitNot => Ok(format!("(~({e}))")),
+            }
+        }
+        Expr::Binary(op, l, r) => {
+            let ls = expr_to_python(l)?;
+            let rs = expr_to_python(r)?;
+            match op {
+                BinaryOp::Implies => Ok(format!("((not ({ls})) or ({rs}))")),
+                BinaryOp::Or => Ok(format!("({ls} or {rs})")),
+                BinaryOp::And => Ok(format!("({ls} and {rs})")),
+                BinaryOp::Eq => Ok(format!("({ls} == {rs})")),
+                BinaryOp::Ne => Ok(format!("({ls} != {rs})")),
+                BinaryOp::Lt => Ok(format!("({ls} < {rs})")),
+                BinaryOp::Le => Ok(format!("({ls} <= {rs})")),
+                BinaryOp::Gt => Ok(format!("({ls} > {rs})")),
+                BinaryOp::Ge => Ok(format!("({ls} >= {rs})")),
+                BinaryOp::BitOr => Ok(format!("({ls} | {rs})")),
+                BinaryOp::BitXor => Ok(format!("({ls} ^ {rs})")),
+                BinaryOp::BitAnd => Ok(format!("({ls} & {rs})")),
+                BinaryOp::Shl => Ok(format!("({ls} << {rs})")),
+                BinaryOp::Shr => Ok(format!("({ls} >> {rs})")),
+                BinaryOp::Add => Ok(format!("({ls} + {rs})")),
+                BinaryOp::Sub => Ok(format!("({ls} - {rs})")),
+                BinaryOp::Mul => Ok(format!("({ls} * {rs})")),
+                BinaryOp::Div => Ok(format!("({ls} // {rs})")),
+                BinaryOp::Mod => Ok(format!("({ls} % {rs})")),
+            }
+        }
+        Expr::Call(name, args) => match name.as_str() {
+            "min" | "max" if args.len() == 2 => {
+                let a = expr_to_python(&args[0])?;
+                let b = expr_to_python(&args[1])?;
+                Ok(format!("{name}({a}, {b})"))
+            }
+            "abs" | "len" if args.len() == 1 => {
+                let a = expr_to_python(&args[0])?;
+                Ok(format!("{name}({a})"))
+            }
+            _ => Err(format!(
+                "unsupported call '{name}' in Python predicate emitter"
+            )),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -936,5 +1079,27 @@ mod tests {
         };
         let ru = check_contract_non_vacuous(&unsat).unwrap();
         assert!(!ru.satisfiable);
+    }
+
+    #[test]
+    fn expr_emitters_lower_implies_min_and_bitnot() {
+        let ast = parse_predicate("x > 0 ==> result == min(x, cap)").unwrap();
+        let c_out = expr_to_c_or_rust(&ast, false).unwrap();
+        assert_eq!(
+            c_out,
+            "(!((x > 0)) || ((result == ((x) < (cap) ? (x) : (cap)))))"
+        );
+        let rust_out = expr_to_c_or_rust(&ast, true).unwrap();
+        assert_eq!(
+            rust_out,
+            "(!((x > 0)) || ((result == (if (x) < (cap) { (x) } else { (cap) }))))"
+        );
+        let py_out = expr_to_python(&ast).unwrap();
+        assert_eq!(py_out, "((not ((x > 0))) or ((result == min(x, cap))))");
+
+        let bitnot = parse_predicate("~x == 0").unwrap();
+        assert_eq!(expr_to_c_or_rust(&bitnot, false).unwrap(), "((~(x)) == 0)");
+        assert_eq!(expr_to_c_or_rust(&bitnot, true).unwrap(), "((!(x)) == 0)");
+        assert_eq!(expr_to_python(&bitnot).unwrap(), "((~(x)) == 0)");
     }
 }

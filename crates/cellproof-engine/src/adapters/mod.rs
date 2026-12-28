@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use cellproof_core::receipt::ObligationRecord;
-use cellproof_core::subsets::OutOfSubsetFinding;
+use cellproof_core::subsets::{extract_function_param_order, OutOfSubsetFinding};
 use cellproof_core::vacuity_ast::ContractSpec;
 use serde::{Deserialize, Serialize};
 
@@ -164,4 +164,39 @@ impl AdapterRegistry {
             ),
         }
     }
+}
+
+/// Resolve contract parameters in ABI/source declaration order (`ctx.param_order`, then
+/// source signature order via `extract_function_param_order`, finally `BTreeMap` key order).
+pub(crate) fn resolve_ordered_params(
+    ctx: &VerifyRequestContext,
+    src_text: &str,
+    lang: &str,
+) -> Vec<(String, String)> {
+    let mut ordered_names: Vec<String> = Vec::new();
+    let preferred = if !ctx.param_order.is_empty() {
+        ctx.param_order.clone()
+    } else {
+        extract_function_param_order(src_text, lang, &ctx.function_name)
+    };
+    for name in preferred {
+        if ctx.contract.params.contains_key(&name) && !ordered_names.iter().any(|n| n == &name) {
+            ordered_names.push(name);
+        }
+    }
+    for name in ctx.contract.params.keys() {
+        if !ordered_names.iter().any(|n| n == name) {
+            ordered_names.push(name.clone());
+        }
+    }
+    ordered_names
+        .into_iter()
+        .filter_map(|n| ctx.contract.params.get(&n).map(|ty| (n, ty.clone())))
+        .collect()
+}
+
+/// True when the contract defines parameters and a non-trivial `ensures` predicate.
+pub(crate) fn has_nontrivial_contract(ctx: &VerifyRequestContext) -> bool {
+    let ens = ctx.contract.ensures_expr.trim();
+    !ctx.contract.params.is_empty() && !ens.is_empty() && !matches!(ens, "true" | "True")
 }

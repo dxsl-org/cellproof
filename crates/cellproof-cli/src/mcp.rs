@@ -193,6 +193,8 @@ pub fn handle_mcp_request(cfg: &McpPinnedConfig, req: &Value) -> Option<Value> {
                                     .get("binary")
                                     .and_then(Value::as_str)
                                     .map(|b| cfg.project_root.join(b)),
+                                residuals: None,
+                                manual_lean: None,
                                 lock: Some(cfg.lock.clone()),
                                 pubkey: Some(cfg.pubkey.clone()),
                                 lang: args.get("lang").and_then(Value::as_str).map(String::from),

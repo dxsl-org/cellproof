@@ -18,7 +18,7 @@ use cellproof_core::wire::{BuildJobRequest, VerifyLanguage, VerifyVerdict};
 use cellproof_engine::compiler::{
     build_and_verify, ArtifactKind, BuildAndVerifyOpts, BuildMode, BuildRequest, CompilerBackend,
 };
-use cellproof_engine::freshness::sha256_file;
+use cellproof_engine::freshness::{discover_source_closure, sha256_file};
 use cellproof_engine::runner::container::ContainerRunner;
 use cellproof_engine::runner::daemon_client::Cpw1Client;
 use cellproof_engine::runner::local::LocalSandboxedRunner;
@@ -92,35 +92,92 @@ fn lang_to_wire(lang: &str) -> Result<VerifyLanguage, String> {
     }
 }
 
-fn run_build_via_daemon(
-    opts: &BuildCliOpts,
-    lang: &str,
-    targets: &[TargetTriple],
-    is_shared: bool,
-    zero_llvm: bool,
-) -> Result<serde_json::Value, String> {
-    let client = if let Some(dir) = &opts.watch_dir {
-        Cpw1Client::watch_dir(dir.clone())
+pub(crate) fn build_daemon_bundle(
+    entry: &Path,
+    spec: Option<&Path>,
+    function_override: Option<&str>,
+) -> Result<(Vec<u8>, [u8; 32], String), String> {
+    let entry_canon = std::fs::canonicalize(entry)
+        .map_err(|e| format!("cannot resolve {}: {e}", entry.display()))?;
+    let closure_files = discover_source_closure(&entry_canon).map_err(|e| e.to_string())?;
+
+    let bundle_root = if entry_canon.is_dir() {
+        entry_canon.clone()
     } else {
-        Cpw1Client::tcp(opts.daemon_addr.clone())
+        let fname = entry_canon
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        if matches!(fname, "Cargo.toml" | "build.zig") {
+            entry_canon
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| entry_canon.clone())
+        } else if matches!(fname, "lib.rs" | "main.rs")
+            && entry_canon
+                .parent()
+                .and_then(Path::parent)
+                .is_some_and(|gp| gp.join("Cargo.toml").is_file())
+        {
+            entry_canon
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .to_path_buf()
+        } else {
+            entry_canon
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."))
+        }
     };
-    let wire_lang = lang_to_wire(lang)?;
-    let entry_text = std::fs::read_to_string(&opts.entry)
-        .map_err(|e| format!("cannot read {}: {e}", opts.entry.display()))?;
-    let entry_name = opts
-        .entry
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("main.rs")
-        .to_string();
 
     let mut files = BTreeMap::new();
-    files.insert(entry_name.clone(), entry_text);
+    for f in &closure_files {
+        let content = std::fs::read_to_string(f)
+            .map_err(|e| format!("cannot read source closure file {}: {e}", f.display()))?;
+        let rel = f
+            .strip_prefix(&bundle_root)
+            .ok()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .filter(|s| !s.is_empty() && !s.starts_with('/'))
+            .unwrap_or_else(|| {
+                f.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("main.rs")
+                    .to_string()
+            });
+        files.insert(rel, content);
+    }
+
+    let entry_rel = if entry_canon.is_dir() {
+        if files.contains_key("Cargo.toml") {
+            String::from("Cargo.toml")
+        } else if files.contains_key("build.zig") {
+            String::from("build.zig")
+        } else {
+            String::from(".")
+        }
+    } else {
+        entry_canon
+            .strip_prefix(&bundle_root)
+            .ok()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                entry_canon
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("main.rs")
+                    .to_string()
+            })
+    };
 
     let mut spec_sha = [0u8; 32];
     let mut spec_rel_opt: Option<String> = None;
-    let mut fn_name = opts.function.clone().unwrap_or_default();
-    if let Some(sp) = &opts.spec {
+    let mut fn_name = function_override.unwrap_or_default().to_string();
+    if let Some(sp) = spec {
         let s_text = std::fs::read_to_string(sp)
             .map_err(|e| format!("cannot read spec {}: {e}", sp.display()))?;
         let s_name = sp
@@ -140,7 +197,7 @@ fn run_build_via_daemon(
     }
 
     let mut bundle_obj = serde_json::json!({
-        "entry_file": entry_name,
+        "entry_file": entry_rel,
         "function": fn_name,
         "files": files,
     });
@@ -148,6 +205,24 @@ fn run_build_via_daemon(
         bundle_obj["spec_file"] = serde_json::Value::String(sr);
     }
     let bundle_bytes = serde_json::to_vec(&bundle_obj).map_err(|e| e.to_string())?;
+    Ok((bundle_bytes, spec_sha, fn_name))
+}
+
+fn run_build_via_daemon(
+    opts: &BuildCliOpts,
+    lang: &str,
+    targets: &[TargetTriple],
+    is_shared: bool,
+    zero_llvm: bool,
+) -> Result<serde_json::Value, String> {
+    let client = if let Some(dir) = &opts.watch_dir {
+        Cpw1Client::watch_dir(dir.clone())
+    } else {
+        Cpw1Client::tcp(opts.daemon_addr.clone())
+    };
+    let wire_lang = lang_to_wire(lang)?;
+    let (bundle_bytes, spec_sha, fn_name) =
+        build_daemon_bundle(&opts.entry, opts.spec.as_deref(), opts.function.as_deref())?;
     let mut results = Vec::new();
     let mut all_ok = true;
 

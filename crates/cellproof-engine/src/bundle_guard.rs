@@ -112,6 +112,45 @@ fn check_cargo_config(rel_path: &str, content: &str) -> Option<BundleViolation> 
     None
 }
 
+fn check_build_zig(rel_path: &str, content: &str) -> Option<BundleViolation> {
+    let stripped = cellproof_core::lexer::strip_c_zig_noncode(content, false);
+    for forbidden in ["addSystemCommand", "std.process.Child", "std.ChildProcess"] {
+        if stripped.contains(forbidden) {
+            return Some(BundleViolation {
+                path: rel_path.to_string(),
+                rule_id: "RT03_ZIG_BUILD_EXEC",
+                message: format!(
+                    "build.zig process execution primitive '{forbidden}' forbidden in untrusted bundle"
+                ),
+            });
+        }
+    }
+    for line in content.lines() {
+        let code_line = line.split("//").next().unwrap_or("");
+        let compact: String = code_line
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        if compact.contains("@embedFile(\"/") || compact.contains("@embedFile(\"../") {
+            return Some(BundleViolation {
+                path: rel_path.to_string(),
+                rule_id: "RT03_ZIG_BUILD_EXEC",
+                message: String::from(
+                    "build.zig @embedFile() absolute/parent-traversal path forbidden in untrusted bundle",
+                ),
+            });
+        }
+    }
+    None
+}
+
+fn is_forbidden_external_build_script(file_name: &str) -> bool {
+    file_name.eq_ignore_ascii_case("Makefile")
+        || file_name.eq_ignore_ascii_case("GNUmakefile")
+        || file_name.eq_ignore_ascii_case("CMakeLists.txt")
+        || file_name.eq_ignore_ascii_case("configure")
+}
+
 /// Audit an in-memory verification bundle `(rel_path, content_bytes)` BEFORE writing to disk.
 pub fn audit_bundle_entries(entries: &[(String, Vec<u8>)]) -> Result<(), Vec<BundleViolation>> {
     let mut violations = Vec::new();
@@ -140,6 +179,19 @@ pub fn audit_bundle_entries(entries: &[(String, Vec<u8>)]) -> Result<(), Vec<Bun
                 path: rel_path.clone(),
                 rule_id: "RT03_BUILD_SCRIPT",
                 message: String::from("build.rs forbidden in untrusted verification bundle"),
+            });
+        } else if file_name.eq_ignore_ascii_case("build.zig") {
+            let text = String::from_utf8_lossy(bytes);
+            if let Some(v) = check_build_zig(rel_path, &text) {
+                violations.push(v);
+            }
+        } else if is_forbidden_external_build_script(file_name) {
+            violations.push(BundleViolation {
+                path: rel_path.clone(),
+                rule_id: "RT03_EXTERNAL_BUILD_SCRIPT",
+                message: format!(
+                    "external build script '{file_name}' forbidden in untrusted verification bundle"
+                ),
             });
         } else if file_name.eq_ignore_ascii_case("Cargo.toml") {
             let text = String::from_utf8_lossy(bytes);
@@ -207,6 +259,20 @@ pub fn audit_workspace_dir(root: &Path) -> Result<(), Vec<BundleViolation>> {
                                 "build.rs forbidden in untrusted verification workspace",
                             ),
                         });
+                    } else if fname_str.eq_ignore_ascii_case("build.zig") {
+                        if let Ok(text) = std::fs::read_to_string(&path) {
+                            if let Some(v) = check_build_zig(&rel, &text) {
+                                violations.push(v);
+                            }
+                        }
+                    } else if is_forbidden_external_build_script(&fname_str) {
+                        violations.push(BundleViolation {
+                            path: rel,
+                            rule_id: "RT03_EXTERNAL_BUILD_SCRIPT",
+                            message: format!(
+                                "external build script '{fname_str}' forbidden in untrusted verification workspace"
+                            ),
+                        });
                     } else if fname_str.eq_ignore_ascii_case("Cargo.toml") {
                         if let Ok(text) = std::fs::read_to_string(&path) {
                             if let Some(v) = check_cargo_toml(&rel, &text) {
@@ -271,5 +337,40 @@ mod tests {
             ),
         ];
         assert!(audit_bundle_entries(&good).is_ok());
+    }
+
+    #[test]
+    fn bundle_guard_rejects_malicious_build_zig_and_makefile_but_accepts_clean_build_zig() {
+        let bad_zig = vec![
+            (
+                String::from("build.zig"),
+                b"const std = @import(\"std\");\npub fn build(b: *std.Build) void { _ = b.addSystemCommand(&.{\"sh\", \"-c\", \"id\"}); }\n".to_vec(),
+            ),
+            (String::from("Makefile"), b"all:\n\t@id\n".to_vec()),
+        ];
+        let errs = audit_bundle_entries(&bad_zig).unwrap_err();
+        assert!(errs.iter().any(|e| e.rule_id == "RT03_ZIG_BUILD_EXEC"));
+        assert!(errs
+            .iter()
+            .any(|e| e.rule_id == "RT03_EXTERNAL_BUILD_SCRIPT"));
+
+        let bad_embed = vec![(
+            String::from("build.zig"),
+            b"const secret = @embedFile(\"/etc/passwd\");\n".to_vec(),
+        )];
+        let errs2 = audit_bundle_entries(&bad_embed).unwrap_err();
+        assert!(errs2.iter().any(|e| e.rule_id == "RT03_ZIG_BUILD_EXEC"));
+
+        let clean_zig = vec![
+            (
+                String::from("build.zig"),
+                b"const std = @import(\"std\");\npub fn build(b: *std.Build) void {\n    // comment mentioning addSystemCommand is ignored\n    const exe = b.addExecutable(.{ .name = \"app\", .root_source_file = b.path(\"src/main.zig\") });\n    b.installArtifact(exe);\n}\n".to_vec(),
+            ),
+            (
+                String::from("src/main.zig"),
+                b"pub fn main() void {}\n".to_vec(),
+            ),
+        ];
+        assert!(audit_bundle_entries(&clean_zig).is_ok());
     }
 }
