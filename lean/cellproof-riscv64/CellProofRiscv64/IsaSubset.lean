@@ -51,6 +51,7 @@ structure RvState where
 inductive Instr where
   | nop
   | li (rd : Reg) (imm : BitVec 64)
+  | auipc (rd : Reg) (val : BitVec 64)
   | mv (rd : Reg) (rs : Reg)
   | addReg (w : Width) (rd rs1 rs2 : Reg)
   | addImm (w : Width) (rd rs1 : Reg) (imm : BitVec 64)
@@ -128,6 +129,7 @@ inductive Instr where
       match ins with
       | .nop => stepProg prog entry fuel (pc + 1) s
       | .li rd imm => stepProg prog entry fuel (pc + 1) (s.set .w64 rd imm)
+      | .auipc rd val => stepProg prog entry fuel (pc + 1) (s.set .w64 rd val)
       | .mv rd rs => stepProg prog entry fuel (pc + 1) (s.set .w64 rd (s.get rs))
       | .addReg w rd rs1 rs2 =>
         stepProg prog entry fuel (pc + 1) (s.set w rd (s.get rs1 + s.get rs2))
@@ -200,5 +202,91 @@ inductive Instr where
       | .ret =>
         if calleeSavedPreserved entry s then (true, s.get .x10) else (false, 0#64)
       | .unsupported _ => (false, 0#64)
+
+/-- Execute up to `fuel` steps starting at `pc`, returning `(ok, x10, x11)` (`a0, a1`) for
+    2-register LP64 aggregate (`<= 16` byte struct / tuple) returns. Fails closed on trap/unsupported. -/
+@[simp] def stepProgPair (prog : List Instr) (entry : RvState) :
+    Nat → Nat → RvState → Bool × BitVec 64 × BitVec 64
+  | 0, _, _ => (false, 0#64, 0#64)
+  | fuel + 1, pc, s =>
+    match fetchInstr prog pc with
+    | none => (false, 0#64, 0#64)
+    | some ins =>
+      match ins with
+      | .nop => stepProgPair prog entry fuel (pc + 1) s
+      | .li rd imm => stepProgPair prog entry fuel (pc + 1) (s.set .w64 rd imm)
+      | .auipc rd val => stepProgPair prog entry fuel (pc + 1) (s.set .w64 rd val)
+      | .mv rd rs => stepProgPair prog entry fuel (pc + 1) (s.set .w64 rd (s.get rs))
+      | .addReg w rd rs1 rs2 =>
+        stepProgPair prog entry fuel (pc + 1) (s.set w rd (s.get rs1 + s.get rs2))
+      | .addImm w rd rs1 imm =>
+        stepProgPair prog entry fuel (pc + 1) (s.set w rd (s.get rs1 + imm))
+      | .subReg w rd rs1 rs2 =>
+        stepProgPair prog entry fuel (pc + 1) (s.set w rd (s.get rs1 - s.get rs2))
+      | .andReg rd rs1 rs2 =>
+        stepProgPair prog entry fuel (pc + 1) (s.set .w64 rd (s.get rs1 &&& s.get rs2))
+      | .andImm rd rs1 imm =>
+        stepProgPair prog entry fuel (pc + 1) (s.set .w64 rd (s.get rs1 &&& imm))
+      | .orReg rd rs1 rs2 =>
+        stepProgPair prog entry fuel (pc + 1) (s.set .w64 rd (s.get rs1 ||| s.get rs2))
+      | .orImm rd rs1 imm =>
+        stepProgPair prog entry fuel (pc + 1) (s.set .w64 rd (s.get rs1 ||| imm))
+      | .xorReg rd rs1 rs2 =>
+        stepProgPair prog entry fuel (pc + 1) (s.set .w64 rd (s.get rs1 ^^^ s.get rs2))
+      | .xorImm rd rs1 imm =>
+        stepProgPair prog entry fuel (pc + 1) (s.set .w64 rd (s.get rs1 ^^^ imm))
+      | .sllReg w rd rs1 rs2 =>
+        let sh := shiftAmt w (s.get rs2)
+        stepProgPair prog entry fuel (pc + 1) (s.set w rd (s.get rs1 <<< sh))
+      | .sllImm w rd rs1 shamt =>
+        let sh := shiftAmt w shamt
+        stepProgPair prog entry fuel (pc + 1) (s.set w rd (s.get rs1 <<< sh))
+      | .srlReg w rd rs1 rs2 =>
+        let sh := shiftAmt w (s.get rs2)
+        let base := match w with | .w64 => s.get rs1 | .w32 => ((s.get rs1).truncate 32).zeroExtend 64
+        stepProgPair prog entry fuel (pc + 1) (s.set w rd (base >>> sh))
+      | .srlImm w rd rs1 shamt =>
+        let sh := shiftAmt w shamt
+        let base := match w with | .w64 => s.get rs1 | .w32 => ((s.get rs1).truncate 32).zeroExtend 64
+        stepProgPair prog entry fuel (pc + 1) (s.set w rd (base >>> sh))
+      | .sraReg w rd rs1 rs2 =>
+        let sh := shiftAmt w (s.get rs2)
+        stepProgPair prog entry fuel (pc + 1) (s.set w rd (BitVec.sshiftRight (maskW w (s.get rs1)) sh))
+      | .sraImm w rd rs1 shamt =>
+        let sh := shiftAmt w shamt
+        stepProgPair prog entry fuel (pc + 1) (s.set w rd (BitVec.sshiftRight (maskW w (s.get rs1)) sh))
+      | .sltReg rd rs1 rs2 =>
+        let v := if BitVec.slt (s.get rs1) (s.get rs2) then 1#64 else 0#64
+        stepProgPair prog entry fuel (pc + 1) (s.set .w64 rd v)
+      | .sltuReg rd rs1 rs2 =>
+        let v := if BitVec.ult (s.get rs1) (s.get rs2) then 1#64 else 0#64
+        stepProgPair prog entry fuel (pc + 1) (s.set .w64 rd v)
+      | .sltImm rd rs1 imm =>
+        let v := if BitVec.slt (s.get rs1) imm then 1#64 else 0#64
+        stepProgPair prog entry fuel (pc + 1) (s.set .w64 rd v)
+      | .sltuImm rd rs1 imm =>
+        let v := if BitVec.ult (s.get rs1) imm then 1#64 else 0#64
+        stepProgPair prog entry fuel (pc + 1) (s.set .w64 rd v)
+      | .mulReg w rd rs1 rs2 =>
+        stepProgPair prog entry fuel (pc + 1) (s.set w rd (s.get rs1 * s.get rs2))
+      | .divReg w rd rs1 rs2 =>
+        stepProgPair prog entry fuel (pc + 1) (s.set w rd (rvDivS64 (maskW w (s.get rs1)) (maskW w (s.get rs2))))
+      | .divuReg w rd rs1 rs2 =>
+        let a := match w with | .w64 => s.get rs1 | .w32 => ((s.get rs1).truncate 32).zeroExtend 64
+        let b := match w with | .w64 => s.get rs2 | .w32 => ((s.get rs2).truncate 32).zeroExtend 64
+        stepProgPair prog entry fuel (pc + 1) (s.set w rd (rvDivU64 a b))
+      | .remReg w rd rs1 rs2 =>
+        stepProgPair prog entry fuel (pc + 1) (s.set w rd (rvRemS64 (maskW w (s.get rs1)) (maskW w (s.get rs2))))
+      | .remuReg w rd rs1 rs2 =>
+        let a := match w with | .w64 => s.get rs1 | .w32 => ((s.get rs1).truncate 32).zeroExtend 64
+        let b := match w with | .w64 => s.get rs2 | .w32 => ((s.get rs2).truncate 32).zeroExtend 64
+        stepProgPair prog entry fuel (pc + 1) (s.set w rd (rvRemU64 a b))
+      | .j tgt => stepProgPair prog entry fuel tgt s
+      | .branch cc rs1 rs2 tgt =>
+        if evalBCond cc (s.get rs1) (s.get rs2) then stepProgPair prog entry fuel tgt s
+        else stepProgPair prog entry fuel (pc + 1) s
+      | .ret =>
+        if calleeSavedPreserved entry s then (true, s.get .x10, s.get .x11) else (false, 0#64, 0#64)
+      | .unsupported _ => (false, 0#64, 0#64)
 
 end CellProofRiscv64

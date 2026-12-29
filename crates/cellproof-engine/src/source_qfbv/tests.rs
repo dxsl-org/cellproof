@@ -466,3 +466,225 @@ buf[0] + buf[1] + buf[2]
         r_arr.raw_output
     );
 }
+
+#[test]
+fn source_qfbv_proves_rust_option_result_try_zig_optionals_and_enums_offline() {
+    let tmp = tempfile::tempdir().unwrap();
+    let empty_mock = MockRunner::new(Vec::<String>::new(), vec![]);
+
+    // 1. Rust Result<u64, u32> + Option<u64> + `?` try operator + `if let` + `match` + Rust enum
+    let rs_adt = tmp.path().join("cap_checked.rs");
+    std::fs::write(
+        &rs_adt,
+        r#"
+pub enum ErrCode {
+    ZeroDiv = 1,
+    Denied = 2,
+}
+
+fn checked_sub_cap(balance: u64, amount: u64) -> Result<u64, u32> {
+    if amount > balance {
+        return Err(ErrCode::Denied as u32);
+    }
+    Ok(balance - amount)
+}
+
+pub fn charge_with_fee(balance: u64, amount: u64, fee: Option<u64>) -> Result<u64, u32> {
+    let f = match fee {
+        Some(v) => v,
+        None => 0,
+    };
+    let after_amt = checked_sub_cap(balance, amount)?;
+    let after_fee = checked_sub_cap(after_amt, f)?;
+    Ok(after_fee)
+}
+
+pub fn unsafe_unwrap_opt(x: Option<u64>) -> u64 {
+    x.unwrap()
+}
+"#,
+    )
+    .unwrap();
+
+    let r_res = AdapterRegistry::verify(
+        &empty_mock,
+        &make_ctx(
+            "rust",
+            rs_adt.clone(),
+            "charge_with_fee",
+            &[
+                ("balance", "u64"),
+                ("amount", "u64"),
+                ("fee", "Option<u64>"),
+            ],
+            "Result<u64, u32>",
+            "balance <= 1000 && amount <= 1000 && fee.value <= 100",
+            "((!fee.is_some && amount <= balance) ==> (result == Ok(balance - amount))) && ((fee.is_some && amount <= balance && fee.value <= balance - amount) ==> (result == Ok(balance - amount - fee.value))) && ((amount > balance || (fee.is_some && fee.value > balance - amount)) ==> (result == Err(2)))",
+        ),
+    );
+    assert_eq!(
+        r_res.status,
+        AdapterStatus::Proved,
+        "Rust Result + ? + Option + enum failed: {}",
+        r_res.raw_output
+    );
+    assert_eq!(r_res.assurance_level, "V2");
+
+    // Unchecked `.unwrap()` on `Option<u64>` MUST be caught as a Counterexample when `is_some == false`
+    let r_unwrap_bad = AdapterRegistry::verify(
+        &empty_mock,
+        &make_ctx(
+            "rust",
+            rs_adt,
+            "unsafe_unwrap_opt",
+            &[("x", "Option<u64>")],
+            "u64",
+            "x.value <= 100",
+            "result == x.value",
+        ),
+    );
+    assert_eq!(
+        r_unwrap_bad.status,
+        AdapterStatus::Counterexample,
+        "expected unwrap panic counterexample, got: {:?}",
+        r_unwrap_bad
+    );
+
+    // 2. Zig `?u64` optional + implicit `T -> ?T` return + `null` + `orelse` + `if (opt) |v|` + Zig enum
+    let zig_opt = tmp.path().join("quota_opt.zig");
+    std::fs::write(
+        &zig_opt,
+        r#"
+const Mode = enum(u8) {
+    strict = 0,
+    clamp = 1,
+};
+
+pub fn safe_debit(balance: u64, amount: u64, mode: u64) ?u64 {
+    if (mode == .strict) {
+        if (amount > balance) {
+            return null;
+        }
+        return balance - amount;
+    }
+    if (amount > balance) {
+        return 0;
+    }
+    return balance - amount;
+}
+
+pub fn unwrap_or_add(opt: ?u64, fallback: u64) u64 {
+    if (opt) |v| {
+        return v + 1;
+    } else {
+        return fallback;
+    }
+}
+
+pub fn use_orelse(opt: ?u64, fallback: u64) u64 {
+    const val = opt orelse fallback;
+    return val;
+}
+"#,
+    )
+    .unwrap();
+
+    let r_zopt = AdapterRegistry::verify(
+        &empty_mock,
+        &make_ctx(
+            "zig",
+            zig_opt.clone(),
+            "safe_debit",
+            &[("balance", "u64"), ("amount", "u64"), ("mode", "u64")],
+            "?u64",
+            "balance <= 500 && amount <= 500 && mode <= 1",
+            "((mode == 0 && amount > balance) ==> (result == None)) && ((mode == 1 && amount > balance) ==> (result == Some(0))) && ((amount <= balance) ==> (result == Some(balance - amount)))",
+        ),
+    );
+    assert_eq!(
+        r_zopt.status,
+        AdapterStatus::Proved,
+        "Zig ?u64 + enum failed: {}",
+        r_zopt.raw_output
+    );
+
+    let r_zif = AdapterRegistry::verify(
+        &empty_mock,
+        &make_ctx(
+            "zig",
+            zig_opt.clone(),
+            "unwrap_or_add",
+            &[("opt", "?u64"), ("fallback", "u64")],
+            "u64",
+            "opt.value <= 100 && fallback <= 100",
+            "(opt.is_some ==> (result == opt.value + 1)) && (opt.is_none ==> (result == fallback))",
+        ),
+    );
+    assert_eq!(
+        r_zif.status,
+        AdapterStatus::Proved,
+        "Zig if (opt) |v| failed: {}",
+        r_zif.raw_output
+    );
+
+    let r_zorelse = AdapterRegistry::verify(
+        &empty_mock,
+        &make_ctx(
+            "zig",
+            zig_opt,
+            "use_orelse",
+            &[("opt", "?u64"), ("fallback", "u64")],
+            "u64",
+            "opt.value <= 100 && fallback <= 100",
+            "(opt.is_some ==> (result == opt.value)) && (opt.is_none ==> (result == fallback))",
+        ),
+    );
+    assert_eq!(
+        r_zorelse.status,
+        AdapterStatus::Proved,
+        "Zig orelse failed: {}",
+        r_zorelse.raw_output
+    );
+
+    // 3. C enum switch
+    let c_enum = tmp.path().join("status.c");
+    std::fs::write(
+        &c_enum,
+        r#"
+#include <stdint.h>
+typedef enum {
+    ST_OK = 0,
+    ST_RETRY = 1,
+    ST_DENY = 2
+} Status;
+
+uint64_t status_weight(uint64_t s) {
+    switch (s) {
+        case ST_OK: return 10;
+        case ST_RETRY: return 20;
+        case ST_DENY: return 30;
+        default: return 0;
+    }
+}
+"#,
+    )
+    .unwrap();
+    let r_cenum = AdapterRegistry::verify(
+        &empty_mock,
+        &make_ctx(
+            "c",
+            c_enum,
+            "status_weight",
+            &[("s", "u64")],
+            "u64",
+            "s <= 3",
+            "((s == 0) ==> (result == 10)) && ((s == 1) ==> (result == 20)) && ((s == 2) ==> (result == 30)) && ((s == 3) ==> (result == 0))",
+        ),
+    );
+    assert_eq!(
+        r_cenum.status,
+        AdapterStatus::Proved,
+        "C enum switch failed: {}",
+        r_cenum.raw_output
+    );
+}

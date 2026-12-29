@@ -3,9 +3,239 @@
 
 use super::*;
 
+/// Pre-scan top-level C-like integer `enum` definitions across Rust, Zig, C, and C++ so
+/// variant constants resolve in expressions and `match`/`switch` arms regardless of declaration order.
+pub(super) fn collect_module_enums(toks: &[Tok], lang: SourceLang) -> BTreeMap<String, i128> {
+    let mut enums = BTreeMap::new();
+    let n = toks.len();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+
+    let parse_signed_int = |toks: &[Tok], pos: &mut usize| -> Option<i128> {
+        let neg = matches!(toks.get(*pos), Some(Tok::Sym("-")));
+        if neg {
+            *pos += 1;
+        }
+        if let Some(&Tok::Int(v, _)) = toks.get(*pos) {
+            *pos += 1;
+            let sv = i128::try_from(v).ok()?;
+            Some(if neg { -sv } else { sv })
+        } else {
+            None
+        }
+    };
+
+    while i < n {
+        match &toks[i] {
+            Tok::Sym("{") => {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            Tok::Sym("}") => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if depth > 0 {
+            i += 1;
+            continue;
+        }
+
+        // Rust: `enum Name { A = 0, B, ... }`
+        if lang == SourceLang::Rust && matches!(&toks[i], Tok::Ident(w) if w == "enum") {
+            let mut k = i + 1;
+            if let Some(Tok::Ident(ename)) = toks.get(k).cloned() {
+                k += 1;
+                if matches!(toks.get(k), Some(Tok::Sym("{"))) {
+                    k += 1;
+                    let mut next_disc = 0i128;
+                    let mut local = Vec::new();
+                    let mut ok_c_like = true;
+                    while k < n && !matches!(toks.get(k), Some(Tok::Sym("}"))) {
+                        if let Some(Tok::Ident(vname)) = toks.get(k).cloned() {
+                            k += 1;
+                            if matches!(toks.get(k), Some(Tok::Sym("(" | "{"))) {
+                                ok_c_like = false;
+                                break;
+                            }
+                            if matches!(toks.get(k), Some(Tok::Sym("="))) {
+                                k += 1;
+                                if let Some(val) = parse_signed_int(toks, &mut k) {
+                                    next_disc = val;
+                                } else {
+                                    ok_c_like = false;
+                                    break;
+                                }
+                            }
+                            local.push((format!("{ename}::{vname}"), next_disc));
+                            next_disc += 1;
+                            if matches!(toks.get(k), Some(Tok::Sym(","))) {
+                                k += 1;
+                            }
+                        } else {
+                            ok_c_like = false;
+                            break;
+                        }
+                    }
+                    if ok_c_like {
+                        for (full, val) in local {
+                            enums.insert(full, val);
+                        }
+                    }
+                    i = k;
+                    continue;
+                }
+            }
+        }
+
+        // Zig: `const Name = enum [(u8)] { a = 0, b, ... };`
+        if lang == SourceLang::Zig
+            && matches!(&toks[i], Tok::Ident(w) if w == "const")
+            && matches!(toks.get(i + 2), Some(Tok::Sym("=")))
+            && matches!(toks.get(i + 3), Some(Tok::Ident(w)) if w == "enum")
+        {
+            if let Some(Tok::Ident(ename)) = toks.get(i + 1).cloned() {
+                let mut k = i + 4;
+                if matches!(toks.get(k), Some(Tok::Sym("("))) {
+                    let mut pd = 1usize;
+                    k += 1;
+                    while k < n && pd > 0 {
+                        match toks.get(k) {
+                            Some(Tok::Sym("(")) => pd += 1,
+                            Some(Tok::Sym(")")) => pd -= 1,
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                }
+                if matches!(toks.get(k), Some(Tok::Sym("{"))) {
+                    k += 1;
+                    let mut next_disc = 0i128;
+                    while k < n && !matches!(toks.get(k), Some(Tok::Sym("}"))) {
+                        // Stop scanning variants if methods (`pub fn` / `fn`) begin inside enum
+                        if matches!(toks.get(k), Some(Tok::Ident(w)) if w == "pub" || w == "fn") {
+                            break;
+                        }
+                        if let Some(Tok::Ident(vname)) = toks.get(k).cloned() {
+                            k += 1;
+                            if matches!(toks.get(k), Some(Tok::Sym("="))) {
+                                k += 1;
+                                if let Some(val) = parse_signed_int(toks, &mut k) {
+                                    next_disc = val;
+                                }
+                            }
+                            enums.insert(format!("{ename}.{vname}"), next_disc);
+                            enums.insert(format!(".{vname}"), next_disc);
+                            next_disc += 1;
+                            if matches!(toks.get(k), Some(Tok::Sym(","))) {
+                                k += 1;
+                            }
+                        } else {
+                            k += 1;
+                        }
+                    }
+                    i = k;
+                    continue;
+                }
+            }
+        }
+
+        // C / C++: `[typedef] enum [class|struct] [Name] [: base] { A = 0, B } [TypedefName];`
+        if lang.is_c_like() && matches!(&toks[i], Tok::Ident(w) if w == "enum") {
+            let mut k = i + 1;
+            let is_scoped =
+                matches!(toks.get(k), Some(Tok::Ident(w)) if w == "class" || w == "struct");
+            if is_scoped {
+                k += 1;
+            }
+            let ename = if let Some(Tok::Ident(nm)) = toks.get(k).cloned() {
+                k += 1;
+                Some(nm)
+            } else {
+                None
+            };
+            if matches!(toks.get(k), Some(Tok::Sym(":"))) {
+                k += 1;
+                while k < n && !matches!(toks.get(k), Some(Tok::Sym("{"))) {
+                    k += 1;
+                }
+            }
+            if matches!(toks.get(k), Some(Tok::Sym("{"))) {
+                k += 1;
+                let mut next_disc = 0i128;
+                let mut local = Vec::new();
+                while k < n && !matches!(toks.get(k), Some(Tok::Sym("}"))) {
+                    if let Some(Tok::Ident(vname)) = toks.get(k).cloned() {
+                        k += 1;
+                        if matches!(toks.get(k), Some(Tok::Sym("="))) {
+                            k += 1;
+                            if let Some(val) = parse_signed_int(toks, &mut k) {
+                                next_disc = val;
+                            }
+                        }
+                        local.push((vname, next_disc));
+                        next_disc += 1;
+                        if matches!(toks.get(k), Some(Tok::Sym(","))) {
+                            k += 1;
+                        }
+                    } else {
+                        k += 1;
+                    }
+                }
+                if matches!(toks.get(k), Some(Tok::Sym("}"))) {
+                    k += 1;
+                }
+                let typedef_name = if let Some(Tok::Ident(tn)) = toks.get(k).cloned() {
+                    Some(tn)
+                } else {
+                    None
+                };
+                for (vname, val) in local {
+                    if !is_scoped {
+                        enums.insert(vname.clone(), val);
+                    }
+                    if let Some(ref en) = ename {
+                        enums.insert(format!("{en}::{vname}"), val);
+                    }
+                    if let Some(ref tn) = typedef_name {
+                        enums.insert(format!("{tn}::{vname}"), val);
+                    }
+                }
+                i = k;
+                continue;
+            }
+        }
+
+        i += 1;
+    }
+    enums
+}
+
 impl<'a> Parser<'a> {
     pub(super) fn new(toks: &'a [Tok], lang: SourceLang) -> Self {
-        Self { toks, pos: 0, lang }
+        let enums = collect_module_enums(toks, lang);
+        Self {
+            toks,
+            pos: 0,
+            lang,
+            enums,
+        }
+    }
+
+    pub(super) fn new_with_enums(
+        toks: &'a [Tok],
+        lang: SourceLang,
+        enums: BTreeMap<String, i128>,
+    ) -> Self {
+        Self {
+            toks,
+            pos: 0,
+            lang,
+            enums,
+        }
     }
 
     fn peek(&self) -> Option<&'a Tok> {
@@ -580,6 +810,82 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             return Ok(Some(MatchPat::Bool(b)));
         }
+        // Zig inferred enum literal `.variant`
+        if self.lang == SourceLang::Zig && matches!(self.peek(), Some(Tok::Sym("."))) {
+            if let Some(Tok::Ident(vname)) = self.peek_n(1).cloned() {
+                if let Some(&disc) = self.enums.get(&format!(".{vname}")) {
+                    self.pos += 2;
+                    return Ok(Some(MatchPat::Int(disc)));
+                }
+            }
+        }
+        // ADT patterns (`Some(v)`, `Option::Some(v)`, `None`, `Option::None`, `Ok(v)`, `Result::Ok(v)`, `Err(e)`, `Result::Err(e)`, `null`)
+        // and integer enum variant patterns (`Status::Ok`, `Status.ok`, `STATUS_OK`)
+        if let Some(Tok::Ident(ident)) = self.peek().cloned() {
+            let save = self.pos;
+            self.pos += 1;
+            let qualified_variant = if self.eat_sym("::") {
+                let member = self.expect_ident_name()?;
+                Some((format!("{ident}::{member}"), member))
+            } else if self.lang == SourceLang::Zig && self.eat_sym(".") {
+                let member = self.expect_ident_name()?;
+                Some((format!("{ident}.{member}"), member))
+            } else {
+                None
+            };
+
+            let adt_kind: Option<&'static str> = match (&ident, qualified_variant.as_ref()) {
+                (n, None) if n == "None" || (self.lang == SourceLang::Zig && n == "null") => {
+                    Some("None")
+                }
+                (n, None) if n == "Some" => Some("Some"),
+                (n, None) if n == "Ok" => Some("Ok"),
+                (n, None) if n == "Err" => Some("Err"),
+                (n, Some((_, m))) if n == "Option" && m == "None" => Some("None"),
+                (n, Some((_, m))) if n == "Option" && m == "Some" => Some("Some"),
+                (n, Some((_, m))) if n == "Result" && m == "Ok" => Some("Ok"),
+                (n, Some((_, m))) if n == "Result" && m == "Err" => Some("Err"),
+                _ => None,
+            };
+
+            if let Some(kind) = adt_kind {
+                if kind == "None" {
+                    return Ok(Some(MatchPat::Adt {
+                        kind,
+                        bind: None,
+                        subpat: None,
+                    }));
+                }
+                self.expect_sym("(")?;
+                let (bind, subpat) = if self.eat_ident("_") {
+                    (None, None)
+                } else if matches!(self.peek(), Some(Tok::Ident(_)))
+                    && !matches!(self.peek_n(1), Some(Tok::Sym("(" | "::" | ".")))
+                    && !self.enums.contains_key(match self.peek() {
+                        Some(Tok::Ident(w)) => w.as_str(),
+                        _ => "",
+                    })
+                {
+                    let b = self.expect_ident_name()?;
+                    (Some(b), None)
+                } else {
+                    let inner = self.parse_match_pattern()?;
+                    (None, inner.map(Box::new))
+                };
+                self.expect_sym(")")?;
+                return Ok(Some(MatchPat::Adt { kind, bind, subpat }));
+            }
+
+            if let Some((full, _)) = &qualified_variant {
+                if let Some(&disc) = self.enums.get(full) {
+                    return Ok(Some(MatchPat::Int(disc)));
+                }
+            } else if let Some(&disc) = self.enums.get(&ident) {
+                return Ok(Some(MatchPat::Int(disc)));
+            }
+            self.pos = save;
+        }
+
         let lo = self.parse_pat_int()?;
         if self.eat_sym("..=") || self.eat_sym("...") {
             let hi = self.parse_pat_int()?;
@@ -589,28 +895,28 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn pat_cond_expr(scrutinee: &SExpr, pats: &[MatchPat]) -> SExpr {
-        let mut iter = pats.iter().map(|p| match *p {
+        let mut iter = pats.iter().map(|p| match p {
             MatchPat::Bool(b) => {
-                SExpr::Binary("==", Box::new(scrutinee.clone()), Box::new(SExpr::Bool(b)))
+                SExpr::Binary("==", Box::new(scrutinee.clone()), Box::new(SExpr::Bool(*b)))
             }
             MatchPat::Int(v) => {
-                let lit = if v < 0 {
+                let lit = if *v < 0 {
                     SExpr::Unary("-", Box::new(SExpr::Int(v.unsigned_abs(), None)))
                 } else {
-                    SExpr::Int(v as u128, None)
+                    SExpr::Int(*v as u128, None)
                 };
                 SExpr::Binary("==", Box::new(scrutinee.clone()), Box::new(lit))
             }
             MatchPat::Range(lo, hi) => {
-                let lo_e = if lo < 0 {
+                let lo_e = if *lo < 0 {
                     SExpr::Unary("-", Box::new(SExpr::Int(lo.unsigned_abs(), None)))
                 } else {
-                    SExpr::Int(lo as u128, None)
+                    SExpr::Int(*lo as u128, None)
                 };
-                let hi_e = if hi < 0 {
+                let hi_e = if *hi < 0 {
                     SExpr::Unary("-", Box::new(SExpr::Int(hi.unsigned_abs(), None)))
                 } else {
-                    SExpr::Int(hi as u128, None)
+                    SExpr::Int(*hi as u128, None)
                 };
                 SExpr::Binary(
                     "&&",
@@ -626,6 +932,7 @@ impl<'a> Parser<'a> {
                     )),
                 )
             }
+            MatchPat::Adt { .. } => SExpr::Bool(false),
         });
         let first = iter.next().unwrap_or(SExpr::Bool(false));
         iter.fold(first, |acc, e| {
@@ -834,7 +1141,11 @@ impl<'a> Parser<'a> {
                     let _ = self.eat_sym("]");
                     elem_ty
                 } else {
-                    self.parse_type_tokens()
+                    let t = self.parse_type_tokens();
+                    while !matches!(self.peek(), None | Some(Tok::Sym("=" | ";"))) {
+                        self.pos += 1;
+                    }
+                    t
                 }
             } else {
                 None
@@ -998,16 +1309,48 @@ impl<'a> Parser<'a> {
             }
         }
 
-        // Tail expression (Rust implicit return without `;`, or expression statement)
+        // Tail expression (Rust implicit return without `;`) or expression statement (`foo()?;`)
         let expr = self.parse_expr()?;
-        if self.eat_sym(";") {
-            Ok(Stmt::Noop)
+        if self.eat_sym(";")
+            || (self.lang == SourceLang::Rust
+                && matches!(expr, SExpr::Match { .. } | SExpr::Block { .. })
+                && !matches!(self.peek(), None | Some(Tok::Sym("}"))))
+        {
+            Ok(Stmt::Expr(expr))
         } else {
             Ok(Stmt::TailExpr(expr))
         }
     }
 
     fn parse_brace_if(&mut self) -> Result<Stmt, String> {
+        // Rust `if let Some(v) / Ok(v) / Err(e) / None = scrutinee { ... } [else ...]`
+        if self.lang == SourceLang::Rust && self.eat_ident("let") {
+            let pat = self.parse_match_pattern()?;
+            let Some(MatchPat::Adt { kind, bind, .. }) = pat else {
+                return Err(String::from(
+                    "only Option/Result `if let` patterns are modeled in source_qfbv",
+                ));
+            };
+            self.expect_sym("=")?;
+            let scrutinee = self.parse_expr()?;
+            let then_body = self.parse_brace_block()?;
+            let else_body = if self.eat_ident("else") {
+                if self.eat_ident("if") {
+                    vec![self.parse_brace_if()?]
+                } else {
+                    self.parse_brace_block()?
+                }
+            } else {
+                Vec::new()
+            };
+            return Ok(Stmt::IfLet {
+                kind,
+                bind,
+                scrutinee,
+                then_body,
+                else_body,
+            });
+        }
         let cond = if self.lang != SourceLang::Rust {
             self.expect_sym("(")?;
             let c = self.parse_expr()?;
@@ -1016,6 +1359,38 @@ impl<'a> Parser<'a> {
         } else {
             self.parse_expr()?
         };
+        // Zig optional payload capture: `if (opt) |v| { ... } [else ...]`
+        if self.lang == SourceLang::Zig && self.eat_sym("|") {
+            let bind_name = self.expect_ident_name()?;
+            self.expect_sym("|")?;
+            let then_body = if matches!(self.peek(), Some(Tok::Sym("{"))) {
+                self.parse_brace_block()?
+            } else {
+                vec![self.parse_brace_stmt()?]
+            };
+            let else_body = if self.eat_ident("else") {
+                if self.eat_ident("if") {
+                    vec![self.parse_brace_if()?]
+                } else if matches!(self.peek(), Some(Tok::Sym("{"))) {
+                    self.parse_brace_block()?
+                } else {
+                    vec![self.parse_brace_stmt()?]
+                }
+            } else {
+                Vec::new()
+            };
+            return Ok(Stmt::IfLet {
+                kind: "Some",
+                bind: if bind_name == "_" {
+                    None
+                } else {
+                    Some(bind_name)
+                },
+                scrutinee: cond,
+                then_body,
+                else_body,
+            });
+        }
         let then_body = if matches!(self.peek(), Some(Tok::Sym("{"))) {
             self.parse_brace_block()?
         } else {
@@ -1101,8 +1476,17 @@ impl<'a> Parser<'a> {
 
     fn parse_ternary(&mut self) -> Result<SExpr, String> {
         let e = self.parse_or()?;
-        // C/TS `cond ? then_e : else_e`
-        if self.eat_sym("?") {
+        // Zig `opt orelse default` / `opt orelse return expr`
+        if self.lang == SourceLang::Zig && self.eat_ident("orelse") {
+            let rhs = if self.eat_ident("return") {
+                SExpr::EarlyReturn(Box::new(self.parse_expr()?))
+            } else {
+                self.parse_expr()?
+            };
+            return Ok(SExpr::Orelse(Box::new(e), Box::new(rhs)));
+        }
+        // C/TS `cond ? then_e : else_e` (never steal Rust's postfix `?` try operator)
+        if self.lang != SourceLang::Rust && self.eat_sym("?") {
             let then_e = self.parse_expr()?;
             self.expect_sym(":")?;
             let else_e = self.parse_expr()?;
@@ -1314,7 +1698,19 @@ impl<'a> Parser<'a> {
     fn parse_postfix(&mut self) -> Result<SExpr, String> {
         let mut expr = self.parse_primary()?;
         loop {
+            if self.lang == SourceLang::Rust && self.eat_sym("?") {
+                expr = SExpr::Try(Box::new(expr));
+                continue;
+            }
             if self.eat_sym(".") || (self.lang.is_c_like() && self.eat_sym("->")) {
+                if self.lang == SourceLang::Zig && self.eat_sym("?") {
+                    expr = SExpr::MethodCall {
+                        recv: Box::new(expr),
+                        method: String::from("unwrap"),
+                        args: Vec::new(),
+                    };
+                    continue;
+                }
                 if let Some(&Tok::Int(tidx, _)) = self.peek() {
                     self.pos += 1;
                     expr = SExpr::FieldAccess {
@@ -1325,6 +1721,21 @@ impl<'a> Parser<'a> {
                 }
                 let method = self.expect_ident_name()?;
                 if !self.eat_sym("(") {
+                    if self.lang == SourceLang::Zig {
+                        if let SExpr::Var(ref base_name) = expr {
+                            if let Some(&disc) = self.enums.get(&format!("{base_name}.{method}")) {
+                                expr = if disc < 0 {
+                                    SExpr::Unary(
+                                        "-",
+                                        Box::new(SExpr::Int(disc.unsigned_abs(), None)),
+                                    )
+                                } else {
+                                    SExpr::Int(disc as u128, None)
+                                };
+                                continue;
+                            }
+                        }
+                    }
                     if method == "length" && self.lang == SourceLang::TypeScript {
                         expr = SExpr::MethodCall {
                             recv: Box::new(expr),
@@ -1437,6 +1848,22 @@ impl<'a> Parser<'a> {
             self.expect_sym(")")?;
             return Ok(first);
         }
+        // Zig inferred enum literal `.variant` (distinct from anonymous struct literal `.{ ... }`)
+        if self.lang == SourceLang::Zig
+            && matches!(self.peek(), Some(Tok::Sym(".")))
+            && matches!(self.peek_n(1), Some(Tok::Ident(_)))
+        {
+            if let Some(Tok::Ident(vname)) = self.peek_n(1).cloned() {
+                if let Some(&disc) = self.enums.get(&format!(".{vname}")) {
+                    self.pos += 2;
+                    return Ok(if disc < 0 {
+                        SExpr::Unary("-", Box::new(SExpr::Int(disc.unsigned_abs(), None)))
+                    } else {
+                        SExpr::Int(disc as u128, None)
+                    });
+                }
+            }
+        }
         // Zig anonymous struct literal `.{ .field = val, ... }`
         if self.lang == SourceLang::Zig
             && matches!(self.peek(), Some(Tok::Sym(".")))
@@ -1546,10 +1973,23 @@ impl<'a> Parser<'a> {
         }
         if let Some(Tok::Ident(name)) = self.peek().cloned() {
             self.pos += 1;
-            // Handle Rust `u64::MAX`/`MIN` OR cross-module `helper::fn_name(...)` calls
+            if self.lang == SourceLang::Zig && name == "null" {
+                return Ok(SExpr::NullLit);
+            }
+            if self.lang == SourceLang::Rust
+                && name == "None"
+                && !matches!(self.peek(), Some(Tok::Sym("(" | "::")))
+            {
+                return Ok(SExpr::NullLit);
+            }
+            // Handle Rust `u64::MAX`/`MIN`, `Option::None`/`Some`, `Result::Ok`/`Err`, enum variants,
+            // OR cross-module `helper::fn_name(...)` calls
             if matches!(self.lang, SourceLang::Rust | SourceLang::Cpp) && self.eat_sym("::") {
                 let member = self.expect_ident_name()?;
                 if self.lang == SourceLang::Rust {
+                    if name == "Option" && member == "None" {
+                        return Ok(SExpr::NullLit);
+                    }
                     if let Some(ty) = SymType::parse(&name, self.lang) {
                         if let Some((lo, hi)) = type_bounds(&name.to_ascii_lowercase()) {
                             match member.as_str() {
@@ -1566,18 +2006,32 @@ impl<'a> Parser<'a> {
                         }
                     }
                 }
+                let qual = format!("{name}::{member}");
+                if let Some(&disc) = self.enums.get(&qual) {
+                    return Ok(if disc < 0 {
+                        SExpr::Unary("-", Box::new(SExpr::Int(disc.unsigned_abs(), None)))
+                    } else {
+                        SExpr::Int(disc as u128, None)
+                    });
+                }
                 if self.eat_sym("(") {
                     let mut args = Vec::new();
                     while !self.eat_sym(")") {
                         args.push(self.parse_expr()?);
                         let _ = self.eat_sym(",");
                     }
-                    return Ok(SExpr::Call {
-                        name: format!("{name}::{member}"),
-                        args,
+                    return Ok(SExpr::Call { name: qual, args });
+                }
+                return Err(format!("unsupported path '{qual}'"));
+            }
+            if self.lang.is_c_like() && !matches!(self.peek(), Some(Tok::Sym("("))) {
+                if let Some(&disc) = self.enums.get(&name) {
+                    return Ok(if disc < 0 {
+                        SExpr::Unary("-", Box::new(SExpr::Int(disc.unsigned_abs(), None)))
+                    } else {
+                        SExpr::Int(disc as u128, None)
                     });
                 }
-                return Err(format!("unsupported path '{name}::{member}'"));
             }
             if self.eat_sym("(") {
                 let mut args = Vec::new();

@@ -299,6 +299,9 @@ impl CdclSolver {
     }
 
     pub fn add_clause(&mut self, raw_lits: &[i32]) {
+        if self.decision_level() > 0 {
+            self.cancel_until(0);
+        }
         if self.unsat {
             return;
         }
@@ -581,6 +584,22 @@ impl CdclSolver {
         timeout_ms: u32,
         cancel: Option<&CancelToken>,
     ) -> SatOutcome {
+        self.solve_with_assumptions(&[], max_conflicts, timeout_ms, cancel)
+    }
+
+    /// Incremental CDCL solving under temporary `assumptions` (signed 1-based literals).
+    ///
+    /// Preserves learnt conflict clauses, variable activities, and saved phases across calls
+    /// while leaving the solver cleanly reset at decision level 0 on every exit. Never marks
+    /// the base formula permanently `unsat` when a conflict depends on an assumption.
+    pub fn solve_with_assumptions(
+        &mut self,
+        assumptions: &[i32],
+        max_conflicts: usize,
+        timeout_ms: u32,
+        cancel: Option<&CancelToken>,
+    ) -> SatOutcome {
+        self.cancel_until(0);
         if self.unsat {
             return SatOutcome::Unsat;
         }
@@ -588,6 +607,29 @@ impl CdclSolver {
             self.unsat = true;
             return SatOutcome::Unsat;
         }
+
+        let mut assumps: Vec<Lit> = Vec::with_capacity(assumptions.len());
+        for &s in assumptions {
+            debug_assert!(s != 0);
+            let var_idx = (s.unsigned_abs() - 1) as usize;
+            while self.num_vars <= var_idx {
+                self.new_var();
+            }
+            let lit = Lit::from_signed(s);
+            match self.lit_val(lit) {
+                Some(false) => return SatOutcome::Unsat,
+                Some(true) => continue,
+                None => {
+                    if assumps.contains(&lit.not()) {
+                        return SatOutcome::Unsat;
+                    }
+                    if !assumps.contains(&lit) {
+                        assumps.push(lit);
+                    }
+                }
+            }
+        }
+        let num_assumps = assumps.len() as u32;
 
         let start = Instant::now();
         let deadline = Duration::from_millis(u64::from(timeout_ms.max(100)));
@@ -604,15 +646,18 @@ impl CdclSolver {
                     return SatOutcome::Unsat;
                 }
                 if conflicts >= max_conflicts {
+                    self.cancel_until(0);
                     return SatOutcome::Unknown(format!(
                         "conflict budget ({max_conflicts}) reached"
                     ));
                 }
                 if (conflicts & 0x7f) == 0 {
                     if cancel.is_some_and(CancelToken::is_cancelled) {
+                        self.cancel_until(0);
                         return SatOutcome::Unknown(String::from("cancelled"));
                     }
                     if start.elapsed() >= deadline {
+                        self.cancel_until(0);
                         return SatOutcome::Unknown(String::from("timeout"));
                     }
                 }
@@ -650,14 +695,38 @@ impl CdclSolver {
                     next_reduce += 2_000;
                 }
                 if conflicts >= next_restart {
-                    self.cancel_until(0);
+                    self.cancel_until(num_assumps.min(self.decision_level()));
                     restart_idx = restart_idx.saturating_add(1);
                     next_restart = conflicts + (luby(restart_idx) as usize) * 100;
                 }
             } else {
+                let mut assumed_new = false;
+                while self.decision_level() < num_assumps {
+                    let p = assumps[self.decision_level() as usize];
+                    match self.lit_val(p) {
+                        Some(true) => {
+                            self.trail_lim.push(self.trail.len());
+                        }
+                        Some(false) => {
+                            self.cancel_until(0);
+                            return SatOutcome::Unsat;
+                        }
+                        None => {
+                            self.trail_lim.push(self.trail.len());
+                            self.enqueue(p, None);
+                            assumed_new = true;
+                            break;
+                        }
+                    }
+                }
+                if assumed_new {
+                    continue;
+                }
+
                 let Some(branch) = self.pick_branch_lit() else {
                     let model: Vec<bool> =
                         self.assigns.iter().map(|a| a.unwrap_or(false)).collect();
+                    self.cancel_until(0);
                     return SatOutcome::Sat(model);
                 };
                 self.trail_lim.push(self.trail.len());
@@ -1325,6 +1394,10 @@ impl BvSolver {
         self.sat.add_clause(&[lit]);
     }
 
+    pub fn add_clause(&mut self, lits: &[i32]) {
+        self.sat.add_clause(lits);
+    }
+
     pub fn solve(
         &mut self,
         max_conflicts: usize,
@@ -1332,6 +1405,19 @@ impl BvSolver {
         cancel: Option<&CancelToken>,
     ) -> SatOutcome {
         self.sat.solve(max_conflicts, timeout_ms, cancel)
+    }
+
+    /// Solve incrementally under temporary assumption literals, reusing all base Tseitin clauses
+    /// and learnt conflict clauses across sequential queries.
+    pub fn solve_with_assumptions(
+        &mut self,
+        assumptions: &[i32],
+        max_conflicts: usize,
+        timeout_ms: u32,
+        cancel: Option<&CancelToken>,
+    ) -> SatOutcome {
+        self.sat
+            .solve_with_assumptions(assumptions, max_conflicts, timeout_ms, cancel)
     }
 
     pub fn model_u128(&self, model: &[bool], name: &str) -> Option<u128> {
@@ -1703,7 +1789,8 @@ pub fn check_contract_non_vacuous_qfbv(
 }
 
 /// Offline Pure-Rust `QF_BV` universal `WeakSpec` check (`requires(x) && !ensures(x, const)` UNSAT),
-/// used automatically when `z3` is not installed.
+/// reusing a single bit-blasted `BvSolver` across all constant mutation candidates via incremental
+/// `solve_with_assumptions`.
 pub fn check_weak_spec_qfbv(
     spec: &ContractSpec,
     return_type: &str,
@@ -1715,132 +1802,98 @@ pub fn check_weak_spec_qfbv(
 
     let mut ret_expanded = BTreeMap::new();
     expand_named_type("result", return_type, &mut ret_expanded);
-    if ret_expanded.len() > 1 || !ret_expanded.contains_key("result") {
-        // Composite return type (struct/tuple/array): test all-zero and all-one trivial constants
-        for (label, fill_val) in [("0", 0u128), ("1", 1u128)] {
-            let mut solver = BvSolver::new();
-            let mut vars = declare_math_params(&mut solver, &spec.params)?;
-            for (rname, rty) in &ret_expanded {
-                let rt = rty.trim().to_ascii_lowercase();
-                if rt == "bool" || rt == "boolean" {
-                    vars.insert(
-                        rname.clone(),
-                        MathTerm::Bool(if fill_val == 0 { LIT_FALSE } else { LIT_TRUE }),
-                    );
-                } else {
-                    vars.insert(
-                        rname.clone(),
-                        MathTerm::Int(solver.bv_const(fill_val, MATH_BV_WIDTH)),
-                    );
-                }
-            }
-            let MathTerm::Bool(req_lit) = lower_contract_expr_math(&mut solver, &req_ast, &vars)?
-            else {
-                return None;
-            };
-            let MathTerm::Bool(ens_lit) = lower_contract_expr_math(&mut solver, &ens_ast, &vars)?
-            else {
-                return None;
-            };
-            solver.assert_true(req_lit);
-            solver.assert_true(solver.not(ens_lit));
-            if solver.solve(
-                DEFAULT_MAX_CONFLICTS / 2,
-                limits.timeout_ms.min(3_000),
-                limits.cancel_token.as_ref(),
-            ) == SatOutcome::Unsat
-            {
-                let detail = format!(
-                    "trivial constant composite result={label} satisfies `requires => ensures` universally (cellproof-qfbv-cdcl)"
-                );
-                return Some(if strict_spec {
-                    WeakSpecVerdict::WeakSpecRefused {
-                        trivial_constant: String::from(label),
-                        detail,
-                    }
-                } else {
-                    WeakSpecVerdict::WeakSpecWarning {
-                        trivial_constant: String::from(label),
-                        detail,
-                    }
-                });
-            }
-        }
-        return Some(WeakSpecVerdict::Strong);
+    if ret_expanded.is_empty() {
+        return None;
     }
 
-    let ret_lower = return_type.trim().to_ascii_lowercase();
-    let candidates: Vec<(String, MathTerm)> = if ret_lower == "bool" || ret_lower == "boolean" {
-        vec![
-            (String::from("false"), MathTerm::Bool(LIT_FALSE)),
-            (String::from("true"), MathTerm::Bool(LIT_TRUE)),
-        ]
-    } else if matches!(
-        ret_lower.as_str(),
-        "u8" | "u16" | "u32" | "u64" | "usize" | "nat"
-    ) {
-        let tmp = BvSolver::new();
-        vec![
-            (
-                String::from("0"),
-                MathTerm::Int(tmp.bv_const(0, MATH_BV_WIDTH)),
-            ),
-            (
-                String::from("1"),
-                MathTerm::Int(tmp.bv_const(1, MATH_BV_WIDTH)),
-            ),
-        ]
-    } else if type_bounds(&ret_lower).is_some() {
-        let tmp = BvSolver::new();
-        vec![
-            (
-                String::from("0"),
-                MathTerm::Int(tmp.bv_const(0, MATH_BV_WIDTH)),
-            ),
-            (
-                String::from("1"),
-                MathTerm::Int(tmp.bv_const(1, MATH_BV_WIDTH)),
-            ),
-            (
-                String::from("-1"),
-                MathTerm::Int(tmp.bv_const(i128_to_twos_comp(-1, MATH_BV_WIDTH), MATH_BV_WIDTH)),
-            ),
-        ]
-    } else {
+    let mut solver = BvSolver::new();
+    let mut vars = declare_math_params(&mut solver, &spec.params)?;
+
+    // Allocate symbolic bitvector variables for every return component once.
+    let mut ret_bit_vars: Vec<(String, bool, bool, Vec<i32>)> = Vec::new();
+    for (rname, rty) in &ret_expanded {
+        let rt = rty.trim().to_ascii_lowercase();
+        if rt == "bool" || rt == "boolean" {
+            let b = solver.bv_var(rname, 1);
+            vars.insert(rname.clone(), MathTerm::Bool(b.bits[0]));
+            ret_bit_vars.push((rname.clone(), true, false, b.bits));
+        } else if let Some((lo, _)) = type_bounds(&rt) {
+            let signed = lo < 0;
+            let raw = solver.bv_var(rname, 64);
+            let widened = if signed {
+                solver.bv_sign_extend(&raw, MATH_BV_WIDTH - 64)
+            } else {
+                solver.bv_zero_extend(&raw, MATH_BV_WIDTH - 64)
+            };
+            vars.insert(rname.clone(), MathTerm::Int(widened));
+            ret_bit_vars.push((rname.clone(), false, signed, raw.bits));
+        } else {
+            return None;
+        }
+    }
+
+    let MathTerm::Bool(req_lit) = lower_contract_expr_math(&mut solver, &req_ast, &vars)? else {
         return None;
     };
+    let MathTerm::Bool(ens_lit) = lower_contract_expr_math(&mut solver, &ens_ast, &vars)? else {
+        return None;
+    };
+    solver.assert_true(req_lit);
+    solver.assert_true(solver.not(ens_lit));
 
-    for (label, const_term) in candidates {
-        let mut solver = BvSolver::new();
-        let mut vars = declare_math_params(&mut solver, &spec.params)?;
-        vars.insert(String::from("result"), const_term);
-        let MathTerm::Bool(req_lit) = lower_contract_expr_math(&mut solver, &req_ast, &vars)?
-        else {
-            return None;
-        };
-        let MathTerm::Bool(ens_lit) = lower_contract_expr_math(&mut solver, &ens_ast, &vars)?
-        else {
-            return None;
-        };
-        solver.assert_true(req_lit);
-        solver.assert_true(solver.not(ens_lit));
-        match solver.solve(
+    let is_composite = ret_expanded.len() > 1 || !ret_expanded.contains_key("result");
+    let candidates: Vec<(&'static str, bool, i128)> = if is_composite {
+        // Test all-false/zero (e.g. None / Err(0) / {0,0}), tag-true+zero (Some(0) / Ok(0)), and all-one
+        vec![("0", false, 0), ("Some(0)/Ok(0)", true, 0), ("1", true, 1)]
+    } else {
+        let (_, is_bool, is_signed, _) = &ret_bit_vars[0];
+        if *is_bool {
+            vec![("false", false, 0), ("true", true, 1)]
+        } else if *is_signed {
+            vec![("0", false, 0), ("1", true, 1), ("-1", true, -1)]
+        } else {
+            vec![("0", false, 0), ("1", true, 1)]
+        }
+    };
+
+    for (label, bool_val, int_val) in candidates {
+        let mut assumps = Vec::new();
+        for (_rname, is_bool, _is_signed, bits) in &ret_bit_vars {
+            if *is_bool {
+                let lit = bits[0];
+                assumps.push(if bool_val { lit } else { -lit });
+            } else {
+                let raw_bits = i128_to_twos_comp(int_val, bits.len());
+                for (i, &lit) in bits.iter().enumerate() {
+                    let bit_set = ((raw_bits >> i) & 1) != 0;
+                    assumps.push(if bit_set { lit } else { -lit });
+                }
+            }
+        }
+        match solver.solve_with_assumptions(
+            &assumps,
             DEFAULT_MAX_CONFLICTS / 2,
             limits.timeout_ms.min(3_000),
             limits.cancel_token.as_ref(),
         ) {
             SatOutcome::Unsat => {
-                let detail = format!(
-                    "trivial constant result={label} satisfies `requires => ensures` universally (cellproof-qfbv-cdcl)"
-                );
+                let detail = if is_composite {
+                    format!(
+                        "trivial constant composite result={label} satisfies `requires => ensures` universally (cellproof-qfbv-cdcl)"
+                    )
+                } else {
+                    format!(
+                        "trivial constant result={label} satisfies `requires => ensures` universally (cellproof-qfbv-cdcl)"
+                    )
+                };
                 return Some(if strict_spec {
                     WeakSpecVerdict::WeakSpecRefused {
-                        trivial_constant: label,
+                        trivial_constant: String::from(label),
                         detail,
                     }
                 } else {
                     WeakSpecVerdict::WeakSpecWarning {
-                        trivial_constant: label,
+                        trivial_constant: String::from(label),
                         detail,
                     }
                 });
@@ -1850,6 +1903,69 @@ pub fn check_weak_spec_qfbv(
         }
     }
     Some(WeakSpecVerdict::Strong)
+}
+
+/// Generate up to `max_examples` distinct concrete witnesses for `spec.requires_expr` offline
+/// using a single incremental `BvSolver` with model-blocking clauses.
+pub fn explain_spec_witnesses_qfbv(
+    spec: &ContractSpec,
+    max_examples: usize,
+    limits: &RunnerLimits,
+) -> Option<Vec<BTreeMap<String, Val>>> {
+    let req_ast = parse_predicate(&spec.requires_expr).ok()?;
+    let expanded = expand_composite_params(&spec.params);
+    if expanded.is_empty() {
+        return None;
+    }
+    let mut solver = BvSolver::new();
+    let vars = declare_math_params(&mut solver, &spec.params)?;
+    let MathTerm::Bool(req_lit) = lower_contract_expr_math(&mut solver, &req_ast, &vars)? else {
+        return None;
+    };
+    solver.assert_true(req_lit);
+
+    let mut out = Vec::new();
+    for _ in 0..max_examples.max(1) {
+        let SatOutcome::Sat(model) = solver.solve(
+            DEFAULT_MAX_CONFLICTS / 2,
+            limits.timeout_ms.min(2_000),
+            limits.cancel_token.as_ref(),
+        ) else {
+            break;
+        };
+        let mut witness = BTreeMap::new();
+        let mut block_clause = Vec::new();
+        for (name, ty) in &expanded {
+            let t = ty.trim().to_ascii_lowercase();
+            if t == "bool" || t == "boolean" {
+                let b = solver.model_u64(&model, name).unwrap_or(0) != 0;
+                witness.insert(name.clone(), Val::Bool(b));
+            } else {
+                let signed = type_bounds(&t).is_some_and(|(lo, _)| lo < 0);
+                let v = solver.model_i128(&model, name, signed)?;
+                witness.insert(name.clone(), Val::Int(v));
+            }
+            if let Some(bits) = solver.named_vars.get(name) {
+                for &lit in bits {
+                    let var = (lit.unsigned_abs() - 1) as usize;
+                    let raw = model.get(var).copied().unwrap_or(false);
+                    let val = if lit < 0 { !raw } else { raw };
+                    block_clause.push(if val { -lit } else { lit });
+                }
+            }
+        }
+        if !matches!(eval_expr(&req_ast, &witness), Ok(Val::Bool(true))) {
+            break;
+        }
+        if !out.contains(&witness) {
+            out.push(witness);
+        }
+        if block_clause.is_empty() {
+            break;
+        }
+        solver.add_clause(&block_clause);
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 #[cfg(test)]

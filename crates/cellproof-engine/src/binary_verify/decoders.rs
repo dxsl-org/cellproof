@@ -1752,7 +1752,7 @@ fn decode_aarch64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
             continue;
         }
         // Variable shifts: LSLV / LSRV / ASRV
-        if (insn & 0x7fe0_fc00) == 0x1ac0_2000 {
+        if (insn & 0x7fe0_f000) == 0x1ac0_2000 {
             let op2 = (insn >> 10) & 3;
             let kind = match op2 {
                 0 => Some(AluKind::Shl),

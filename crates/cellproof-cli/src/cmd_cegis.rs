@@ -54,8 +54,16 @@ pub fn execute_cegis_diagnose_with_runner(
     runner: &dyn CommandRunner,
     opts: &CegisDiagnoseCliOpts,
 ) -> Result<CegisFeedbackPacket, String> {
+    execute_cegis_diagnose_with_runner_in_root(runner, opts, Path::new("."))
+}
+
+pub fn execute_cegis_diagnose_with_runner_in_root(
+    runner: &dyn CommandRunner,
+    opts: &CegisDiagnoseCliOpts,
+    root: &Path,
+) -> Result<CegisFeedbackPacket, String> {
     if let Some(lock_path) = &opts.lock {
-        verify_lock_file(lock_path, opts.pubkey.as_deref(), None, Path::new("."))?;
+        verify_lock_file(lock_path, opts.pubkey.as_deref(), None, root)?;
     }
     let spec_doc = load_spec_toml(&opts.spec)?;
     let entry_is_bin = std::fs::read(&opts.entry)

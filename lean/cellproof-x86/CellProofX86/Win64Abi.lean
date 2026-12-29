@@ -25,6 +25,10 @@ Unlike System V AMD64, Win64 additionally treats `rdi` and `rsi` as callee-saved
 @[simp] def initWin64_4 (s0 : MachineState) (a0 a1 a2 a3 : BitVec 64) : MachineState :=
   { entryState s0 with rcx := a0, rdx := a1, r8 := a2, r9 := a3 }
 
+@[simp] def runWin64_0 (prog : List Instr) (fuel : Nat) (s0 : MachineState) :
+    Bool × BitVec 64 :=
+  runFrom prog fuel (entryState s0)
+
 @[simp] def runWin64_1 (prog : List Instr) (fuel : Nat) (s0 : MachineState) (a0 : BitVec 64) :
     Bool × BitVec 64 :=
   runFrom prog fuel (initWin64_1 s0 a0)
@@ -40,5 +44,25 @@ Unlike System V AMD64, Win64 additionally treats `rdi` and `rsi` as callee-saved
 @[simp] def runWin64_4 (prog : List Instr) (fuel : Nat) (s0 : MachineState)
     (a0 a1 a2 a3 : BitVec 64) : Bool × BitVec 64 :=
   runFrom prog fuel (initWin64_4 s0 a0 a1 a2 a3)
+
+@[simp] def runWin64Pair0 (prog : List Instr) (fuel : Nat) (s0 : MachineState) :
+    Bool × BitVec 64 × BitVec 64 :=
+  runFromPair prog fuel (entryState s0)
+
+@[simp] def runWin64Pair1 (prog : List Instr) (fuel : Nat) (s0 : MachineState)
+    (a0 : BitVec 64) : Bool × BitVec 64 × BitVec 64 :=
+  runFromPair prog fuel (initWin64_1 s0 a0)
+
+@[simp] def runWin64Pair2 (prog : List Instr) (fuel : Nat) (s0 : MachineState)
+    (a0 a1 : BitVec 64) : Bool × BitVec 64 × BitVec 64 :=
+  runFromPair prog fuel (initWin64_2 s0 a0 a1)
+
+@[simp] def runWin64Pair3 (prog : List Instr) (fuel : Nat) (s0 : MachineState)
+    (a0 a1 a2 : BitVec 64) : Bool × BitVec 64 × BitVec 64 :=
+  runFromPair prog fuel (initWin64_3 s0 a0 a1 a2)
+
+@[simp] def runWin64Pair4 (prog : List Instr) (fuel : Nat) (s0 : MachineState)
+    (a0 a1 a2 a3 : BitVec 64) : Bool × BitVec 64 × BitVec 64 :=
+  runFromPair prog fuel (initWin64_4 s0 a0 a1 a2 a3)
 
 end CellProofX86

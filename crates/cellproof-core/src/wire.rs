@@ -13,6 +13,8 @@ use alloc::vec::Vec;
 
 pub const MAGIC: [u8; 4] = *b"CPW1";
 pub const VERSION: u8 = 1;
+pub const CPW1_VERIFY_REPLY_HMAC_DOMAIN: &[u8] = b"CPW1-VERIFY-REPLY-V2\0";
+pub const CPW1_BUILD_REPLY_HMAC_DOMAIN: &[u8] = b"CPW1-BUILD-REPLY-V2\0";
 
 pub const REQUEST_HEADER_LEN: usize = 96;
 pub const CANCEL_FRAME_LEN: usize = 16;
@@ -990,6 +992,113 @@ impl BuildJobReply {
     }
 }
 
+#[cfg(feature = "signing")]
+impl VerifyJobReply {
+    fn feed_worker_hmac(&self, mac: &mut hmac::Hmac<sha2::Sha256>) {
+        use hmac::Mac;
+        mac.update(CPW1_VERIFY_REPLY_HMAC_DOMAIN);
+        mac.update(&self.job_id.to_le_bytes());
+        mac.update(&[self.verdict as u8, self.assurance as u8]);
+        mac.update(&self.proved_count.to_le_bytes());
+        mac.update(&self.total_count.to_le_bytes());
+        mac.update(&self.residual_count.to_le_bytes());
+        mac.update(&self.elapsed_ms.to_le_bytes());
+        mac.update(&self.proof_note);
+        mac.update(&(self.summary.len() as u32).to_le_bytes());
+        mac.update(self.summary.as_bytes());
+        mac.update(&(self.counterexample.len() as u32).to_le_bytes());
+        mac.update(self.counterexample.as_bytes());
+        mac.update(&(self.obligations.len() as u32).to_le_bytes());
+        for ob in &self.obligations {
+            mac.update(&[ob.kind as u8, ob.status as u8]);
+            mac.update(&ob.elapsed_ms.to_le_bytes());
+            mac.update(&(ob.function.len() as u32).to_le_bytes());
+            mac.update(ob.function.as_bytes());
+            mac.update(&(ob.solver.len() as u32).to_le_bytes());
+            mac.update(ob.solver.as_bytes());
+            mac.update(&(ob.detail.len() as u32).to_le_bytes());
+            mac.update(ob.detail.as_bytes());
+        }
+    }
+
+    /// Compute the full-payload HMAC-SHA256 `worker_sig_tag` covering every authenticated field
+    /// of this `VerifyJobReply` (verdict, assurance, counts, proof_note, summary, counterexample,
+    /// and all obligations).
+    pub fn compute_worker_hmac(&self, key: &[u8]) -> [u8; 32] {
+        use hmac::{Hmac, KeyInit, Mac};
+        use sha2::Sha256;
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key)
+            .expect("HMAC accepts keys of any length");
+        self.feed_worker_hmac(&mut mac);
+        mac.finalize().into_bytes().into()
+    }
+
+    /// Populate `self.worker_sig_tag` with the full-payload HMAC-SHA256 tag.
+    pub fn sign_worker_hmac(&mut self, key: &[u8]) {
+        self.worker_sig_tag = self.compute_worker_hmac(key);
+    }
+
+    /// Verify `self.worker_sig_tag` in constant time against every authenticated field of this reply.
+    pub fn verify_worker_hmac(&self, key: &[u8]) -> bool {
+        use hmac::{Hmac, KeyInit, Mac};
+        use sha2::Sha256;
+        let Ok(mut mac) = <Hmac<Sha256> as KeyInit>::new_from_slice(key) else {
+            return false;
+        };
+        self.feed_worker_hmac(&mut mac);
+        mac.verify_slice(&self.worker_sig_tag).is_ok()
+    }
+}
+
+#[cfg(feature = "signing")]
+impl BuildJobReply {
+    fn feed_worker_hmac(&self, mac: &mut hmac::Hmac<sha2::Sha256>) {
+        use hmac::Mac;
+        mac.update(CPW1_BUILD_REPLY_HMAC_DOMAIN);
+        mac.update(&self.job_id.to_le_bytes());
+        mac.update(&[self.verdict as u8, self.assurance as u8]);
+        mac.update(&self.proved_count.to_le_bytes());
+        mac.update(&self.total_count.to_le_bytes());
+        mac.update(&self.elapsed_ms.to_le_bytes());
+        mac.update(&self.artifact_sha256);
+        mac.update(&self.proof_note);
+        mac.update(&(self.artifact_name.len() as u32).to_le_bytes());
+        mac.update(self.artifact_name.as_bytes());
+        mac.update(&(self.summary.len() as u32).to_le_bytes());
+        mac.update(self.summary.as_bytes());
+        mac.update(&(self.artifact_bytes.len() as u32).to_le_bytes());
+        mac.update(&self.artifact_bytes);
+    }
+
+    /// Compute the full-payload HMAC-SHA256 `worker_sig_tag` covering every authenticated field
+    /// of this `BuildJobReply` (verdict, assurance, counts, artifact_sha256, proof_note,
+    /// artifact_name, summary, and raw `artifact_bytes`).
+    pub fn compute_worker_hmac(&self, key: &[u8]) -> [u8; 32] {
+        use hmac::{Hmac, KeyInit, Mac};
+        use sha2::Sha256;
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key)
+            .expect("HMAC accepts keys of any length");
+        self.feed_worker_hmac(&mut mac);
+        mac.finalize().into_bytes().into()
+    }
+
+    /// Populate `self.worker_sig_tag` with the full-payload HMAC-SHA256 tag.
+    pub fn sign_worker_hmac(&mut self, key: &[u8]) {
+        self.worker_sig_tag = self.compute_worker_hmac(key);
+    }
+
+    /// Verify `self.worker_sig_tag` in constant time against every authenticated field of this reply.
+    pub fn verify_worker_hmac(&self, key: &[u8]) -> bool {
+        use hmac::{Hmac, KeyInit, Mac};
+        use sha2::Sha256;
+        let Ok(mut mac) = <Hmac<Sha256> as KeyInit>::new_from_slice(key) else {
+            return false;
+        };
+        self.feed_worker_hmac(&mut mac);
+        mac.verify_slice(&self.worker_sig_tag).is_ok()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1126,5 +1235,85 @@ mod tests {
         };
         let rep_bytes = rep.encode().expect("encode build reply");
         assert_eq!(BuildJobReply::decode(&rep_bytes).unwrap(), rep);
+    }
+
+    #[cfg(feature = "signing")]
+    #[test]
+    fn reply_worker_hmac_authenticates_full_payload_and_rejects_tampering() {
+        let key = b"super-secret-worker-key";
+        let mut vrep = VerifyJobReply {
+            job_id: 77,
+            verdict: VerifyVerdict::Proved,
+            assurance: AssuranceLevelWire::V2,
+            proved_count: 1,
+            total_count: 1,
+            residual_count: 0,
+            elapsed_ms: 12,
+            summary: String::from("ok"),
+            counterexample: String::new(),
+            proof_note: [0x11; PROOF_NOTE_LEN],
+            worker_sig_tag: [0u8; 32],
+            obligations: alloc::vec![ObligationStatusRecord {
+                function: String::from("f"),
+                kind: ObligationKindWire::Contract,
+                status: ObligationStatusWire::Proved,
+                elapsed_ms: 5,
+                solver: String::from("cellproof-source-qfbv"),
+                detail: String::from("proved"),
+            }],
+        };
+        vrep.sign_worker_hmac(key);
+        assert!(vrep.verify_worker_hmac(key));
+        assert!(!vrep.verify_worker_hmac(b"wrong-key"));
+
+        let mut bad_assurance = vrep.clone();
+        bad_assurance.assurance = AssuranceLevelWire::V4;
+        assert!(!bad_assurance.verify_worker_hmac(key));
+
+        let mut bad_counts = vrep.clone();
+        bad_counts.proved_count = 2;
+        assert!(!bad_counts.verify_worker_hmac(key));
+
+        let mut bad_note = vrep.clone();
+        bad_note.proof_note[0] ^= 0x01;
+        assert!(!bad_note.verify_worker_hmac(key));
+
+        let mut bad_ob = vrep.clone();
+        bad_ob.obligations[0].solver = String::from("forged");
+        assert!(!bad_ob.verify_worker_hmac(key));
+
+        let mut brep = BuildJobReply {
+            job_id: 88,
+            verdict: VerifyVerdict::Proved,
+            assurance: AssuranceLevelWire::V3,
+            proved_count: 2,
+            total_count: 2,
+            elapsed_ms: 42,
+            artifact_name: String::from("libmath.so"),
+            artifact_sha256: [0x22; 32],
+            proof_note: [0x33; PROOF_NOTE_LEN],
+            worker_sig_tag: [0u8; 32],
+            summary: String::from("built"),
+            artifact_bytes: alloc::vec![0x7f, b'E', b'L', b'F', 0x02],
+        };
+        brep.sign_worker_hmac(key);
+        assert!(brep.verify_worker_hmac(key));
+        assert!(!brep.verify_worker_hmac(b"wrong-key"));
+
+        let mut bad_b_assur = brep.clone();
+        bad_b_assur.assurance = AssuranceLevelWire::V4;
+        assert!(!bad_b_assur.verify_worker_hmac(key));
+
+        let mut bad_b_sha = brep.clone();
+        bad_b_sha.artifact_sha256[31] ^= 0x80;
+        assert!(!bad_b_sha.verify_worker_hmac(key));
+
+        let mut bad_b_note = brep.clone();
+        bad_b_note.proof_note[63] ^= 0x01;
+        assert!(!bad_b_note.verify_worker_hmac(key));
+
+        let mut bad_b_bytes = brep.clone();
+        bad_b_bytes.artifact_bytes[4] ^= 0x01;
+        assert!(!bad_b_bytes.verify_worker_hmac(key));
     }
 }

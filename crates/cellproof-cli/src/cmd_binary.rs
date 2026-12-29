@@ -220,6 +220,68 @@ pub fn run_verify_bin(opts: VerifyBinOpts) -> ExitCode {
     }
 }
 
+/// Run `B1` (structural/hardening/CPRF) or `B1+B2` (when `opts.spec` is set) binary inspection
+/// and return the structured JSON representation.
+pub fn execute_inspect_bin(opts: &InspectBinOpts) -> Result<serde_json::Value, String> {
+    let expected_target = match &opts.target {
+        Some(t) => Some(TargetTriple::parse(t).map_err(String::from)?),
+        None => None,
+    };
+
+    if let Some(spec_path) = &opts.spec {
+        let fns = load_spec_toml(spec_path)
+            .and_then(|d| d.resolved_functions(opts.function.as_deref()))?;
+        let runner: Box<dyn CommandRunner> = match opts.runner.to_ascii_lowercase().as_str() {
+            "local" => Box::new(LocalSandboxedRunner::new()),
+            "wsl" => Box::new(WslRunner::new(None)),
+            "docker" => Box::new(ContainerRunner::new(
+                "docker",
+                "cellproof-toolchains:latest",
+            )),
+            other => return Err(format!("unknown runner '{other}'")),
+        };
+        let mut all_results = Vec::new();
+        let mut all_proved = true;
+        for fspec in &fns {
+            let contract = ContractSpec {
+                function: fspec.function.clone(),
+                params: fspec.params.clone(),
+                requires_expr: fspec.requires.clone(),
+                ensures_expr: fspec.ensures.clone(),
+            };
+            let res = verify_binary_b2_smt(
+                runner.as_ref(),
+                &opts.binary,
+                &contract,
+                &fspec.param_order,
+                &fspec.return_type,
+                opts.strict_spec,
+                expected_target,
+                &RunnerLimits::default(),
+            );
+            if res.status != AdapterStatus::Proved {
+                all_proved = false;
+            }
+            all_results.push(res);
+        }
+        if all_results.len() == 1 {
+            return serde_json::to_value(&all_results[0]).map_err(|e| e.to_string());
+        }
+        return Ok(serde_json::json!({
+            "ok": all_proved,
+            "functions": all_results,
+        }));
+    }
+
+    let b1_opts = BinaryCheckOptions {
+        expected_target,
+        function_name: opts.function.clone(),
+        require_hardening: opts.require_hardening,
+    };
+    let (dto, _ob) = verify_binary_b1(&opts.binary, &b1_opts)?;
+    serde_json::to_value(&dto).map_err(|e| e.to_string())
+}
+
 pub fn run_inspect_bin(opts: InspectBinOpts) -> ExitCode {
     let expected_target = match &opts.target {
         Some(t) => match TargetTriple::parse(t) {

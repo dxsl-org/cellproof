@@ -395,7 +395,7 @@ fn collect_proof_receipts(dir: &Path, max_depth: usize, out: &mut Vec<PathBuf>) 
     }
 }
 
-fn normalize_rel_to_root(raw_path: &str, root: &Path) -> String {
+pub(crate) fn normalize_rel_to_root(raw_path: &str, root: &Path) -> String {
     let root_norm = normalize_lexical_path(&root.to_string_lossy());
     let p_norm = normalize_lexical_path(raw_path);
     if !root_norm.is_empty() && root_norm != "." {
@@ -407,7 +407,7 @@ fn normalize_rel_to_root(raw_path: &str, root: &Path) -> String {
     p_norm.trim_start_matches("./").to_string()
 }
 
-fn spec_paths_match(a: &str, b: &str) -> bool {
+pub(crate) fn spec_paths_match(a: &str, b: &str) -> bool {
     a == b || a.ends_with(&format!("/{b}")) || b.ends_with(&format!("/{a}"))
 }
 

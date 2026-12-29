@@ -289,6 +289,21 @@ pub fn explain_spec_witnesses(
     }
 
     if results.len() < max_examples {
+        if let Some(qfbv_witnesses) =
+            crate::qfbv_solver::explain_spec_witnesses_qfbv(spec, max_examples, limits)
+        {
+            for w in qfbv_witnesses {
+                if !results.contains(&w) {
+                    results.push(w);
+                    if results.len() >= max_examples {
+                        return Ok(results);
+                    }
+                }
+            }
+        }
+    }
+
+    if results.len() < max_examples {
         // Supplement with deterministic AST boundary witnesses
         let ast_res = check_contract_non_vacuous(spec)?;
         if let Some(w) = ast_res.witness {

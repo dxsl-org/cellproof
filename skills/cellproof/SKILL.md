@@ -3,9 +3,9 @@ name: cellproof
 description: CLI-first formal verification, multi-format binary verification (ELF64 / PE32+ / Mach-O 64), hybrid cross-platform compiler, and universal Spec-Guard for Rust, Zig, C, C++, and Python (plus optional TypeScript).
 ---
 
-# CellProof v0.10 — Universal OS & AI Coding Agent Skill
+# CellProof v0.12 — Universal OS & AI Coding Agent Skill
 
-Use the single cross-platform `cellproof` binary during your implementation, compilation, PCE signing, draft spec inference, parallel/watch workspace `check`, Zero-Manual-Proof `--v4-auto`, and Auto-CEGIS self-repair loop across Linux, macOS, Windows, and CellOS (with built-in Zero-Prover offline `V2` source verification across all 6 languages supporting Spec Language v2 structs/tuples/arrays/`old()`/`forall()` + cross-file helpers + `match`/`switch`, and Zero-Z3 `V3` binary verification with `.rodata` PC-relative lookup tables).
+Use the single cross-platform `cellproof` binary during your implementation, compilation, PCE signing, draft spec inference, parallel/watch workspace `check`, Zero-Manual-Proof `--v4-auto` (with 2-register structs and full ABI arities), and Auto-CEGIS self-repair loop across Linux, macOS, Windows, and CellOS (with built-in Zero-Prover offline `V2` source verification across all 6 languages supporting Spec Language v2 structs/tuples/`Option<T>`/`Result<T, E>`/Zig `?T`/enums/arrays/`old()`/`forall()` + cross-file helpers + `match`/`if let`/`?`/`orelse`/`switch`, incremental CDCL multi-query solving, and Zero-Z3 `V3` binary verification with `.rodata` PC-relative lookup tables).
 
 ## Hard Rules (Non-Negotiable)
 1. **Spec-Guard:** NEVER edit files under `.agents/specs/**`, `.cellproof/**`, `.git/hooks/**`, `.claude/**`, `.omy/**`, `.opencode/**`, or `.cursor/**`. Specs are authored/approved and cryptographically signed by a human via `cellproof lock-spec --sign`.

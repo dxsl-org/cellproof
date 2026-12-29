@@ -164,6 +164,18 @@ pub fn inspection_to_dto(
     }
 }
 
+/// Decode and concretely simulate raw machine-code bytes for `arch`/`abi` (used by the
+/// differential equivalence & soundness fuzzer to cross-check decoders against `B2` symbolic execution).
+pub fn simulate_raw_machine_code(
+    arch: BinaryArch,
+    abi: CallingAbi,
+    code: &[u8],
+    args: &[u64],
+) -> Result<u64, String> {
+    let ops = decoders::decode_arch_ops(arch, code, 0x1000)?;
+    sim::simulate_micro_ops(&ops, None, arch, abi, args)
+}
+
 /// Layer B1: Multi-format structural, ABI, symbol, hardening, and `CPRF` note verification.
 pub fn verify_binary_b1(
     binary_path: &Path,
@@ -2212,6 +2224,11 @@ fn lift_binary_to_dag(
                     return Err(String::from("tuple parameter > 2 fields not modeled in B2"));
                 }
             }
+            Some(CompositeType::Option(_)) | Some(CompositeType::Result { .. }) => {
+                return Err(String::from(
+                    "Option/Result layout is unspecified in compiled binaries; use a #[repr(C)] struct for binary B2/V4",
+                ));
+            }
             None => {
                 if reg_cursor >= arg_regs.len() {
                     return Err(format!(
@@ -2280,6 +2297,11 @@ fn lift_binary_to_dag(
         Some(CompositeType::Tuple(elems)) if elems.len() == 2 => {
             post_bvs.insert(String::from("result.0"), exit.ret_val);
             post_bvs.insert(String::from("result.1"), sec_ret);
+        }
+        Some(CompositeType::Option(_)) | Some(CompositeType::Result { .. }) => {
+            return Err(String::from(
+                "Option/Result return layout is unspecified in compiled binaries; use a #[repr(C)] struct for binary B2/V4",
+            ));
         }
         _ => {}
     }

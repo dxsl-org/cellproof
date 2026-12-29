@@ -1,6 +1,6 @@
 # CellOS / Haily Reference Verification Suite (`examples/cellos-reference`)
 
-End-to-end 4-language formal verification reference workspace exercising CellProof `v0.10.0`:
+End-to-end 4-language formal verification reference workspace exercising CellProof `v0.12.0`:
 
 - **`src/cspace.rs`** (Rust): `CapRights` struct attenuation (`{ rights: u64, badge: u64 }`)
 - **`src/charge_journal.c`** (C): mutable pointer `*mut u64` quota debit with pre/post `old(balance)`

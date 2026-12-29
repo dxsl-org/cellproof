@@ -2,6 +2,7 @@
 //! `cellproof receipt`: verifies `ProofReceipt` JSON freshness, `.note.cellproof` ELF notes,
 //! optional signed `spec.lock` binding, and minimum assurance levels (`V1..V4`).
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -10,7 +11,27 @@ use cellproof_core::pce::{extract_binary_pce_v2, verify_pce_at_exec, PceNoteV2};
 use cellproof_core::receipt::{assurance_code, hex_encode, unpack_elf_note};
 use cellproof_engine::freshness::{load_receipt, verify_receipt_freshness};
 
+use crate::cmd_gate::{normalize_rel_to_root, spec_paths_match};
 use crate::cmd_lock::{read_trusted_pubkey, verify_lock_file};
+
+fn ensure_prefix_in_lock(
+    prefix: &[u8; 16],
+    entries: &BTreeMap<String, String>,
+    lock_path: &Path,
+    label: &str,
+) -> Result<(), String> {
+    let prefix_hex = hex_encode(prefix);
+    let matched = entries
+        .values()
+        .any(|sha| sha.to_ascii_lowercase().starts_with(&prefix_hex));
+    if !matched {
+        return Err(format!(
+            "UnpinnedSpec: {label} spec_sha256_prefix ({prefix_hex}) is not pinned in {}",
+            lock_path.display()
+        ));
+    }
+    Ok(())
+}
 
 pub fn check_receipt_target(
     target: &Path,
@@ -20,9 +41,10 @@ pub fn check_receipt_target(
     require: Option<&str>,
     allow_partial: bool,
 ) -> Result<serde_json::Value, String> {
-    if let Some(lock_p) = lock {
-        verify_lock_file(lock_p, pubkey, None, root)?;
-    }
+    let locked_entries = match lock {
+        Some(lock_p) => Some((lock_p, verify_lock_file(lock_p, pubkey, None, root)?)),
+        None => None,
+    };
 
     let raw_bytes =
         std::fs::read(target).map_err(|e| format!("cannot read {}: {e}", target.display()))?;
@@ -33,6 +55,9 @@ pub fn check_receipt_target(
             let pk = read_trusted_pubkey(pk_path)?;
             let note = verify_pce_at_exec(&raw_bytes, &[pk], require, allow_partial)
                 .map_err(|e| format!("{}: {}", e.code, e.detail))?;
+            if let Some((lp, ref entries)) = locked_entries {
+                ensure_prefix_in_lock(&note.spec_sha256_prefix, entries, lp, "CPRF v2 PCE")?;
+            }
             return Ok(serde_json::json!({
                 "ok": true,
                 "format": "cprf-v2-signed-pce",
@@ -63,6 +88,9 @@ pub fn check_receipt_target(
                 ));
             }
         }
+        if let Some((lp, ref entries)) = locked_entries {
+            ensure_prefix_in_lock(&note.spec_sha256_prefix, entries, lp, "CPRF v2 PCE")?;
+        }
         return Ok(serde_json::json!({
             "ok": true,
             "format": "cprf-v2-signed-pce",
@@ -80,7 +108,12 @@ pub fn check_receipt_target(
 
     // Check raw 64B `CPRF` v1 note or ELF64 / PE32+ / Mach-O 64 binary containing embedded `CPRF`
     if let Some(note) = extract_binary_proof_note(&raw_bytes) {
-        return check_binary_note(&note, require, allow_partial);
+        return check_binary_note(
+            &note,
+            require,
+            allow_partial,
+            locked_entries.as_ref().map(|(lp, e)| (*lp, e)),
+        );
     }
     if looks_like_binary(&raw_bytes) {
         let fmt = inspect_binary(&raw_bytes)
@@ -94,6 +127,21 @@ pub fn check_receipt_target(
     // JSON ProofReceipt
     let receipt = load_receipt(target).map_err(|e| e.to_string())?;
     verify_receipt_freshness(&receipt, root, require, allow_partial).map_err(|e| e.to_string())?;
+    if let Some((lp, ref entries)) = locked_entries {
+        let rec_spec = normalize_rel_to_root(&receipt.spec_path, root);
+        let pinned = entries.iter().any(|(locked_spec, locked_sha)| {
+            locked_sha.eq_ignore_ascii_case(&receipt.spec_sha256)
+                && spec_paths_match(&rec_spec, &normalize_rel_to_root(locked_spec, root))
+        });
+        if !pinned {
+            return Err(format!(
+                "UnpinnedSpec: receipt spec '{}' ({}) is not pinned in {}",
+                receipt.spec_path,
+                receipt.spec_sha256,
+                lp.display()
+            ));
+        }
+    }
     Ok(serde_json::json!({
         "ok": true,
         "target_name": receipt.target_name,
@@ -111,6 +159,7 @@ fn check_binary_note(
     note: &[u8],
     require: Option<&str>,
     allow_partial: bool,
+    locked_entries: Option<(&Path, &BTreeMap<String, String>)>,
 ) -> Result<serde_json::Value, String> {
     let summary = unpack_elf_note(note).map_err(|e| e.to_string())?;
     if summary.assurance_level == "PartialVerified" && !allow_partial {
@@ -127,6 +176,9 @@ fn check_binary_note(
                 summary.assurance_level
             ));
         }
+    }
+    if let Some((lp, entries)) = locked_entries {
+        ensure_prefix_in_lock(&summary.spec_sha256_prefix, entries, lp, "CPRF v1 note")?;
     }
     Ok(serde_json::json!({
         "ok": true,

@@ -222,6 +222,9 @@ enum Commands {
         /// VirtIO/shared watch-dir path for `CPW1` daemon offload on CellOS.
         #[arg(long)]
         watch_dir: Option<PathBuf>,
+        /// HMAC-SHA256 worker key for verifying remote `CPW1` daemon replies (defaults to `CELLPROOF_WORKER_KEY` when set).
+        #[arg(long)]
+        worker_key: Option<String>,
         /// Output directory for compiled binaries.
         #[arg(long, default_value = "dist")]
         out_dir: PathBuf,
@@ -787,6 +790,7 @@ fn main() -> ExitCode {
             runner,
             daemon_addr,
             watch_dir,
+            worker_key,
             out_dir,
             out,
             strict_spec,
@@ -813,6 +817,7 @@ fn main() -> ExitCode {
             runner,
             daemon_addr,
             watch_dir,
+            worker_key,
             out_dir,
             receipt_out: out,
             strict_spec,
@@ -1276,12 +1281,52 @@ mod tests {
 
     #[cfg(feature = "mcp")]
     #[test]
-    fn mcp_exposes_only_four_tools_and_blocks_override_injection() {
+    fn mcp_exposes_eight_pinned_tools_blocks_overrides_and_confines_paths() {
         let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        let specs_dir = tmp.path().join(".agents/specs");
+        let cfg_dir = tmp.path().join(".cellproof");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&specs_dir).unwrap();
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+
+        let py_file = src_dir.join("ops.py");
+        std::fs::write(&py_file, "def inc(x: int) -> int:\n    return x + 1\n").unwrap();
+        let spec_file = specs_dir.join("ops.spec.toml");
+        std::fs::write(
+            &spec_file,
+            "target = \"ops\"\nlanguage = \"python\"\nfunction = \"inc\"\nreturn_type = \"int\"\nrequires = \"x >= 0 && x <= 100\"\nensures = \"result == x + 1\"\n[params]\nx = \"int\"\n",
+        )
+        .unwrap();
+
+        let seed = [0x33u8; 32];
+        let sk = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let pk = sk.verifying_key().to_bytes();
+        let pub_path = cfg_dir.join("maintainer.pub");
+        let lock_path = specs_dir.join("spec.lock");
+        std::fs::write(
+            &pub_path,
+            format!("{}\n", cellproof_core::receipt::hex_encode(&pk)),
+        )
+        .unwrap();
+        let signed = cellproof_core::spec_guard::SignedSpecLock::sign_ed25519(
+            std::collections::BTreeMap::from([(
+                String::from(".agents/specs/ops.spec.toml"),
+                sha256_file(&spec_file).unwrap(),
+            )]),
+            &sk,
+        );
+        std::fs::write(&lock_path, signed.format()).unwrap();
+        std::fs::write(
+            tmp.path().join("cellproof.toml"),
+            "[workspace]\nname = \"mcp-test\"\nrequire = \"V2\"\nstrict_spec = true\n\n[[target]]\nname = \"ops\"\nentry = \"src/ops.py\"\nspec = \".agents/specs/ops.spec.toml\"\nlanguage = \"python\"\n",
+        )
+        .unwrap();
+
         let cfg = mcp::McpPinnedConfig {
             project_root: tmp.path().to_path_buf(),
-            lock: tmp.path().join("spec.lock"),
-            pubkey: tmp.path().join("maintainer.pub"),
+            lock: lock_path,
+            pubkey: pub_path,
             strict_spec: true,
         };
         let list_resp = mcp::handle_mcp_request(
@@ -1297,53 +1342,165 @@ mod tests {
                 "proof_scan",
                 "proof_verify",
                 "proof_check_receipt",
-                "proof_explain_spec"
+                "proof_explain_spec",
+                "proof_check",
+                "proof_cegis_diagnose",
+                "proof_infer_spec",
+                "proof_inspect_bin"
             ]
         );
 
-        // Attempting to inject `allow_partial` or custom `pubkey` MUST be refused!
-        let bad_call = mcp::handle_mcp_request(
-            &cfg,
-            &serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": {
-                    "name": "proof_verify",
-                    "arguments": {
-                        "entry": "a.rs",
-                        "spec": "a.spec.toml",
-                        "allow_partial": true
-                    }
-                }
-            }),
-        )
-        .unwrap();
-        assert!(bad_call["error"]["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("SecurityRefused"));
+        // Attempting to inject forbidden overrides (`allow_partial`, `pubkey`, `out`, `project_root`, `watch`) MUST be refused!
+        for (id, tool, args) in [
+            (
+                2,
+                "proof_verify",
+                serde_json::json!({"entry": "src/ops.py", "spec": ".agents/specs/ops.spec.toml", "allow_partial": true}),
+            ),
+            (
+                3,
+                "proof_check_receipt",
+                serde_json::json!({"target": "a.proof.json", "pubkey": "/tmp/attacker.pub"}),
+            ),
+            (
+                4,
+                "proof_infer_spec",
+                serde_json::json!({"entry": "src/ops.py", "out": ".agents/specs/evil.spec.toml"}),
+            ),
+            (
+                5,
+                "proof_check",
+                serde_json::json!({"project_root": "/tmp", "watch": true}),
+            ),
+        ] {
+            let resp = mcp::handle_mcp_request(
+                &cfg,
+                &serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": args }
+                }),
+            )
+            .unwrap();
+            assert!(
+                resp["error"]["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("SecurityRefused"),
+                "expected override refusal for {tool}: {resp}"
+            );
+        }
 
-        let bad_pubkey = mcp::handle_mcp_request(
+        // Path traversal and absolute paths MUST be refused by resolve_confined_path!
+        for escape in [
+            "../outside.py",
+            "src/../../etc/passwd",
+            "/etc/hosts",
+            "..\\outside.py",
+            "C:\\Windows\\System32\\cmd.exe",
+        ] {
+            let err = mcp::resolve_confined_path(&cfg.project_root, escape).unwrap_err();
+            assert!(
+                err.contains("PathEscape"),
+                "expected PathEscape for '{escape}', got: {err}"
+            );
+        }
+
+        // Symlink pointing outside project_root MUST be refused with SymlinkEscape!
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            let secret = outside.path().join("secret.py");
+            std::fs::write(&secret, "def s(x: int) -> int:\n    return x\n").unwrap();
+            let link = src_dir.join("escape_link.py");
+            std::os::unix::fs::symlink(&secret, &link).unwrap();
+            let err =
+                mcp::resolve_confined_path(&cfg.project_root, "src/escape_link.py").unwrap_err();
+            assert!(
+                err.contains("SymlinkEscape"),
+                "expected SymlinkEscape, got: {err}"
+            );
+            std::fs::remove_file(&link).unwrap();
+        }
+
+        // Read-only `proof_infer_spec`, `proof_cegis_diagnose`, and `proof_check` work inside project_root
+        let infer_resp = mcp::handle_mcp_request(
             &cfg,
             &serde_json::json!({
                 "jsonrpc": "2.0",
-                "id": 3,
+                "id": 10,
+                "method": "tools/call",
+                "params": { "name": "proof_infer_spec", "arguments": { "entry": "src/ops.py" } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(infer_resp["result"]["isError"].as_bool(), Some(false));
+        assert!(infer_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("\"verified_v2\": true"));
+
+        let cegis_resp = mcp::handle_mcp_request(
+            &cfg,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 11,
                 "method": "tools/call",
                 "params": {
-                    "name": "proof_check_receipt",
-                    "arguments": {
-                        "target": "a.proof.json",
-                        "pubkey": "/tmp/attacker.pub"
-                    }
+                    "name": "proof_cegis_diagnose",
+                    "arguments": { "entry": "src/ops.py", "spec": ".agents/specs/ops.spec.toml" }
                 }
             }),
         )
         .unwrap();
-        assert!(bad_pubkey["error"]["message"]
+        assert_eq!(cegis_resp["result"]["isError"].as_bool(), Some(false));
+        let cegis_txt = cegis_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            cegis_txt.contains("\"status\": \"Proved\""),
+            "unexpected cegis_resp: {cegis_txt}"
+        );
+
+        let check_resp = mcp::handle_mcp_request(
+            &cfg,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": { "name": "proof_check", "arguments": { "jobs": 1 } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(check_resp["result"]["isError"].as_bool(), Some(false));
+        assert!(check_resp["result"]["content"][0]["text"]
             .as_str()
-            .unwrap_or("")
-            .contains("SecurityRefused"));
+            .unwrap()
+            .contains("\"proved_targets\": 1"));
+
+        // `proof_inspect_bin` on a minimal ELF64 inside project_root succeeds at B1
+        let mut elf = vec![0u8; 64];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[6] = 1;
+        elf[16..18].copy_from_slice(&3u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&62u16.to_le_bytes());
+        std::fs::write(tmp.path().join("mini.elf"), &elf).unwrap();
+        let bin_resp = mcp::handle_mcp_request(
+            &cfg,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": { "name": "proof_inspect_bin", "arguments": { "binary": "mini.elf" } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(bin_resp["result"]["isError"].as_bool(), Some(false));
+        assert!(bin_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("\"format\": \"elf64\""));
     }
 
     #[test]
@@ -1494,7 +1651,7 @@ mod tests {
         .unwrap();
 
         let (bundle_bytes, spec_sha, fn_name) =
-            cmd_build::build_daemon_bundle(proj.path(), Some(&spec_path), None).unwrap();
+            cmd_build::build_daemon_bundle(proj.path(), Some(&spec_path), None, true).unwrap();
         let parsed: serde_json::Value = serde_json::from_slice(&bundle_bytes).unwrap();
         assert_eq!(parsed["entry_file"].as_str(), Some("Cargo.toml"));
         assert!(parsed["files"]["Cargo.toml"].is_string());
@@ -2734,5 +2891,326 @@ mod tests {
         let loaded = cellproof_engine::freshness::load_receipt(&rec_out).unwrap();
         assert_eq!(loaded.assurance_level, "V4");
         assert_eq!(loaded.language, "lean4");
+    }
+
+    #[test]
+    fn cpw1_client_enforces_full_payload_hmac_bundle_digest_and_strict_spec() {
+        use cellproof_core::receipt::{hex_decode_exact, sha256_hex};
+        use cellproof_core::wire::AssuranceLevelWire;
+        use cellproof_engine::runner::daemon_client::Cpw1Client;
+
+        let spec_body = "target = \"m\"\nlanguage = \"python\"\nfunction = \"inc\"\nreturn_type = \"int\"\nrequires = \"x >= 0 && x <= 100\"\nensures = \"result == x + 1\"\n[params]\nx = \"int\"\n";
+        let spec_sha: [u8; 32] = hex_decode_exact(&sha256_hex(spec_body.as_bytes())).unwrap();
+        let bundle = serde_json::json!({
+            "entry_file": "src/m.py",
+            "spec_file": "m.spec.toml",
+            "strict_spec": true,
+            "files": {
+                "src/m.py": "def inc(x: int) -> int:\n    return x + 1\n",
+                "m.spec.toml": spec_body,
+            }
+        });
+        let bundle_bytes = serde_json::to_vec(&bundle).unwrap();
+        let bundle_sha: [u8; 32] = hex_decode_exact(&sha256_hex(&bundle_bytes)).unwrap();
+
+        let worker_key = b"cpw1-v011-hmac-key";
+        let watch = tempfile::tempdir().unwrap();
+        let req = VerifyJobRequest {
+            job_id: 901,
+            language: VerifyLanguage::Python,
+            target_tier: VerifyTargetTier::L3Contract,
+            allow_partial_manual: false,
+            timeout_ms: 5000,
+            spec_sha256: spec_sha,
+            source_bundle_sha256: bundle_sha,
+            function: String::from("inc"),
+            bundle: bundle_bytes.clone(),
+        };
+
+        // 1. Valid worker key succeeds over watch-dir Cpw1Client
+        let watch_bg = watch.path().to_path_buf();
+        let bg = std::thread::spawn(move || {
+            let mock = MockRunner::new(Vec::<String>::new(), vec![]);
+            for _ in 0..80 {
+                if daemon::process_watch_dir_once(&watch_bg, &mock, worker_key).unwrap_or(0) > 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+        let client_ok = Cpw1Client::watch_dir(watch.path().to_path_buf())
+            .with_worker_key(worker_key.to_vec())
+            .with_timeout_ms(5000);
+        let rep = client_ok.submit_verify(&req).unwrap();
+        bg.join().unwrap();
+        assert_eq!(rep.verdict, VerifyVerdict::Proved);
+        assert_eq!(rep.assurance, AssuranceLevelWire::V2);
+        assert!(rep.verify_worker_hmac(worker_key));
+
+        // 2. Tampering `assurance` (V2 -> V4) in the reply frame is rejected by Cpw1Client!
+        let watch_tamper = tempfile::tempdir().unwrap();
+        let mut tampered_rep = rep.clone();
+        tampered_rep.assurance = AssuranceLevelWire::V4;
+        let tampered_bytes = tampered_rep.encode().unwrap();
+        let watch_tamper_bg = watch_tamper.path().to_path_buf();
+        let bg2 = std::thread::spawn(move || {
+            let req_path = watch_tamper_bg.join("job_901.req.cpw1");
+            for _ in 0..80 {
+                if req_path.is_file() {
+                    std::fs::write(watch_tamper_bg.join("job_901.rep.cpw1"), &tampered_bytes)
+                        .unwrap();
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+        let client_tamper = Cpw1Client::watch_dir(watch_tamper.path().to_path_buf())
+            .with_worker_key(worker_key.to_vec())
+            .with_timeout_ms(5000);
+        let err = client_tamper.submit_verify(&req).unwrap_err();
+        bg2.join().unwrap();
+        assert!(
+            err.contains("InvalidWorkerSignature"),
+            "expected InvalidWorkerSignature, got: {err}"
+        );
+
+        // 3. Wrong worker_key is rejected
+        let watch_wrong = tempfile::tempdir().unwrap();
+        let watch_wrong_bg = watch_wrong.path().to_path_buf();
+        let bg3 = std::thread::spawn(move || {
+            let mock = MockRunner::new(Vec::<String>::new(), vec![]);
+            for _ in 0..80 {
+                if daemon::process_watch_dir_once(&watch_wrong_bg, &mock, worker_key).unwrap_or(0)
+                    > 0
+                {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+        let client_wrong = Cpw1Client::watch_dir(watch_wrong.path().to_path_buf())
+            .with_worker_key(b"wrong-key".to_vec())
+            .with_timeout_ms(5000);
+        let err_wrong = client_wrong.submit_verify(&req).unwrap_err();
+        bg3.join().unwrap();
+        assert!(err_wrong.contains("InvalidWorkerSignature"));
+
+        // 4. Mismatched `source_bundle_sha256` fails closed with SecurityRefused
+        let mut bad_bundle_req = req.clone();
+        bad_bundle_req.job_id = 902;
+        bad_bundle_req.source_bundle_sha256[0] ^= 0xff;
+        let mock = MockRunner::new(Vec::<String>::new(), vec![]);
+        let bad_b_rep_bytes =
+            daemon::handle_cpw1_frame(&bad_bundle_req.encode().unwrap(), &mock, worker_key);
+        let bad_b_rep = VerifyJobReply::decode(&bad_b_rep_bytes).unwrap();
+        assert_eq!(bad_b_rep.verdict, VerifyVerdict::SecurityRefused);
+        assert!(bad_b_rep.verify_worker_hmac(worker_key));
+
+        // 5. `"strict_spec": true` in bundle rejects trivial WeakSpec (`ensures = "true"`)
+        let weak_spec = "target = \"w\"\nlanguage = \"python\"\nfunction = \"inc\"\nreturn_type = \"int\"\nrequires = \"x >= 0 && x <= 10\"\nensures = \"true\"\n[params]\nx = \"int\"\n";
+        let weak_sha: [u8; 32] = hex_decode_exact(&sha256_hex(weak_spec.as_bytes())).unwrap();
+        let weak_bundle = serde_json::json!({
+            "entry_file": "src/m.py",
+            "spec_file": "w.spec.toml",
+            "strict_spec": true,
+            "files": {
+                "src/m.py": "def inc(x: int) -> int:\n    return x + 1\n",
+                "w.spec.toml": weak_spec,
+            }
+        });
+        let weak_req = VerifyJobRequest {
+            job_id: 903,
+            language: VerifyLanguage::Python,
+            target_tier: VerifyTargetTier::L3Contract,
+            allow_partial_manual: false,
+            timeout_ms: 5000,
+            spec_sha256: weak_sha,
+            source_bundle_sha256: [0u8; 32],
+            function: String::from("inc"),
+            bundle: serde_json::to_vec(&weak_bundle).unwrap(),
+        };
+        let weak_rep_bytes =
+            daemon::handle_cpw1_frame(&weak_req.encode().unwrap(), &mock, worker_key);
+        let weak_rep = VerifyJobReply::decode(&weak_rep_bytes).unwrap();
+        assert_eq!(weak_rep.verdict, VerifyVerdict::VacuousSpec);
+        assert!(weak_rep.verify_worker_hmac(worker_key));
+    }
+
+    #[test]
+    fn receipt_with_lock_rejects_unpinned_json_receipt_and_stale_pce_binary() {
+        use cellproof_core::binary::embed_binary_proof_note;
+        use cellproof_core::pce::sign_binary_pce_v2;
+        use cellproof_core::receipt::unpack_elf_note;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let specs = tmp.path().join(".agents/specs");
+        let cfg = tmp.path().join(".cellproof");
+        let src_dir = tmp.path().join("src");
+        std::fs::create_dir_all(&specs).unwrap();
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let src_ok = src_dir.join("ok.py");
+        let src_unpinned = src_dir.join("rogue.py");
+        std::fs::write(&src_ok, "def ok(x: int) -> int:\n    return x + 1\n").unwrap();
+        std::fs::write(&src_unpinned, "def rogue(x: int) -> int:\n    return x\n").unwrap();
+
+        let spec_ok = specs.join("ok.spec.toml");
+        let spec_unpinned = specs.join("rogue.spec.toml");
+        std::fs::write(&spec_ok, "function = \"ok\"\n").unwrap();
+        std::fs::write(&spec_unpinned, "function = \"rogue\"\n").unwrap();
+
+        let seed = [0x55u8; 32];
+        let sk = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let pk = sk.verifying_key().to_bytes();
+        let pub_path = cfg.join("maintainer.pub");
+        let lock_path = specs.join("spec.lock");
+        std::fs::write(
+            &pub_path,
+            format!("{}\n", cellproof_core::receipt::hex_encode(&pk)),
+        )
+        .unwrap();
+
+        let lock_v1 = cellproof_core::spec_guard::SignedSpecLock::sign_ed25519(
+            std::collections::BTreeMap::from([(
+                String::from(".agents/specs/ok.spec.toml"),
+                sha256_file(&spec_ok).unwrap(),
+            )]),
+            &sk,
+        );
+        std::fs::write(&lock_path, lock_v1.format()).unwrap();
+
+        let mk_receipt =
+            |src: &std::path::Path, spec: &std::path::Path, spec_rel: &str, name: &str| {
+                let (file_map, closure) = compute_closure_digest(tmp.path(), &[src]).unwrap();
+                ProofReceipt {
+                    anticheat_passed: true,
+                    artifact_path: None,
+                    artifact_sha256: None,
+                    assurance_level: String::from("V3"),
+                    language: String::from("python"),
+                    obligations: vec![
+                        ObligationRecord {
+                            detail: String::new(),
+                            elapsed_ms: 1,
+                            function: String::from(name),
+                            kind: String::from("vacuity_sat"),
+                            obligation_id: format!("{name}::vacuity_sat"),
+                            solver: String::from("cellproof-qfbv-cdcl"),
+                            status: String::from("Proved"),
+                        },
+                        ObligationRecord {
+                            detail: String::new(),
+                            elapsed_ms: 1,
+                            function: String::from(name),
+                            kind: String::from("contract"),
+                            obligation_id: format!("{name}::c"),
+                            solver: String::from("cellproof-source-qfbv"),
+                            status: String::from("Proved"),
+                        },
+                    ],
+                    proved_count: 2,
+                    residual_assumptions: Vec::new(),
+                    schema_version: 1,
+                    smt_seed: 42,
+                    source_closure_sha256: closure,
+                    source_files: file_map,
+                    spec_path: String::from(spec_rel),
+                    spec_sha256: sha256_file(spec).unwrap(),
+                    target_name: String::from(name),
+                    total_count: 2,
+                    vacuity_passed: true,
+                    verified_ratio: 1.0,
+                    verifier_tool: String::from("cellproof-source-qfbv"),
+                    verifier_version: String::from("0.11.0"),
+                }
+            };
+
+        let rec_ok = mk_receipt(&src_ok, &spec_ok, ".agents/specs/ok.spec.toml", "ok");
+        let rec_ok_path = tmp.path().join("ok.proof.json");
+        std::fs::write(&rec_ok_path, rec_ok.to_pretty_json().unwrap()).unwrap();
+
+        let rec_rogue = mk_receipt(
+            &src_unpinned,
+            &spec_unpinned,
+            ".agents/specs/rogue.spec.toml",
+            "rogue",
+        );
+        let rec_rogue_path = tmp.path().join("rogue.proof.json");
+        std::fs::write(&rec_rogue_path, rec_rogue.to_pretty_json().unwrap()).unwrap();
+
+        // 1. Pinned JSON receipt passes; unpinned JSON receipt fails with UnpinnedSpec
+        let ok_res = cmd_receipt::check_receipt_target(
+            &rec_ok_path,
+            tmp.path(),
+            Some(&lock_path),
+            Some(&pub_path),
+            Some("V2"),
+            false,
+        );
+        assert!(ok_res.is_ok(), "unexpected error: {ok_res:?}");
+        let err_json = cmd_receipt::check_receipt_target(
+            &rec_rogue_path,
+            tmp.path(),
+            Some(&lock_path),
+            Some(&pub_path),
+            Some("V2"),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err_json.contains("UnpinnedSpec"),
+            "expected UnpinnedSpec for unlocked JSON receipt, got: {err_json}"
+        );
+
+        // 2. Signed CPRF v2 PCE binary passes against lock_v1, then FAILS with UnpinnedSpec once spec.lock rotates!
+        let mut elf = vec![0u8; 64];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[6] = 1;
+        elf[16..18].copy_from_slice(&3u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&62u16.to_le_bytes());
+        let note_v1 = rec_ok.pack_elf_note().unwrap();
+        let elf_v1 = embed_binary_proof_note(&elf, &note_v1).unwrap();
+        let summary = unpack_elf_note(&note_v1).unwrap();
+        let elf_v2 = sign_binary_pce_v2(&elf_v1, &summary, &sk).unwrap();
+        let bin_path = tmp.path().join("ok.elf");
+        std::fs::write(&bin_path, &elf_v2).unwrap();
+
+        assert!(cmd_receipt::check_receipt_target(
+            &bin_path,
+            tmp.path(),
+            Some(&lock_path),
+            Some(&pub_path),
+            Some("V3"),
+            false,
+        )
+        .is_ok());
+
+        // Rotate spec & re-sign spec.lock -> old signed PCE binary MUST now fail with UnpinnedSpec!
+        std::fs::write(&spec_ok, "function = \"ok\"\n# rotated spec v2\n").unwrap();
+        let lock_v2 = cellproof_core::spec_guard::SignedSpecLock::sign_ed25519(
+            std::collections::BTreeMap::from([(
+                String::from(".agents/specs/ok.spec.toml"),
+                sha256_file(&spec_ok).unwrap(),
+            )]),
+            &sk,
+        );
+        std::fs::write(&lock_path, lock_v2.format()).unwrap();
+
+        let err_pce = cmd_receipt::check_receipt_target(
+            &bin_path,
+            tmp.path(),
+            Some(&lock_path),
+            Some(&pub_path),
+            Some("V3"),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err_pce.contains("UnpinnedSpec"),
+            "expected UnpinnedSpec for rotated PCE binary, got: {err_pce}"
+        );
     }
 }

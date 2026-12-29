@@ -169,9 +169,14 @@ impl SymType {
 #[derive(Clone, Debug)]
 enum SymVal {
     Bool(i32),
-    Int { bv: Bv, ty: SymType },
+    Int {
+        bv: Bv,
+        ty: SymType,
+    },
     Array(Vec<SymVal>),
     Struct(BTreeMap<String, SymVal>),
+    /// Internal placeholder for the inactive payload slot of `None`, `Ok`, or `Err`.
+    Uninit,
 }
 
 impl SymVal {
@@ -183,7 +188,137 @@ impl SymVal {
                 .first()
                 .map(Self::ty)
                 .unwrap_or_else(|| SymType::fixed(64, false)),
-            Self::Struct(_) => SymType::fixed(64, false),
+            Self::Struct(_) | Self::Uninit => SymType::fixed(64, false),
+        }
+    }
+}
+
+fn make_option_some(val: SymVal) -> SymVal {
+    let mut m = BTreeMap::new();
+    m.insert(String::from("is_some"), SymVal::Bool(LIT_TRUE));
+    m.insert(String::from("value"), val);
+    SymVal::Struct(m)
+}
+
+fn make_option_none() -> SymVal {
+    let mut m = BTreeMap::new();
+    m.insert(String::from("is_some"), SymVal::Bool(LIT_FALSE));
+    m.insert(String::from("value"), SymVal::Uninit);
+    SymVal::Struct(m)
+}
+
+fn make_result_ok(val: SymVal) -> SymVal {
+    let mut m = BTreeMap::new();
+    m.insert(String::from("is_ok"), SymVal::Bool(LIT_TRUE));
+    m.insert(String::from("value"), val);
+    m.insert(String::from("err"), SymVal::Uninit);
+    SymVal::Struct(m)
+}
+
+fn make_result_err(err: SymVal) -> SymVal {
+    let mut m = BTreeMap::new();
+    m.insert(String::from("is_ok"), SymVal::Bool(LIT_FALSE));
+    m.insert(String::from("value"), SymVal::Uninit);
+    m.insert(String::from("err"), err);
+    SymVal::Struct(m)
+}
+
+fn is_option_struct(v: &SymVal) -> bool {
+    matches!(v, SymVal::Struct(m) if m.len() == 2 && m.contains_key("is_some") && m.contains_key("value"))
+}
+
+fn is_result_struct(v: &SymVal) -> bool {
+    matches!(v, SymVal::Struct(m) if m.len() == 3 && m.contains_key("is_ok") && m.contains_key("value") && m.contains_key("err"))
+}
+
+fn is_none_sentinel(v: &SymVal) -> bool {
+    matches!(
+        v,
+        SymVal::Struct(m)
+            if m.len() == 2
+                && matches!(m.get("is_some"), Some(SymVal::Bool(b)) if *b == LIT_FALSE)
+                && matches!(m.get("value"), Some(SymVal::Uninit))
+    )
+}
+
+fn zero_symval_like(solver: &BvSolver, template: &SymVal) -> SymVal {
+    match template {
+        SymVal::Bool(_) => SymVal::Bool(LIT_FALSE),
+        SymVal::Int { ty, .. } => SymVal::Int {
+            bv: solver.bv_const(0, ty.width),
+            ty: *ty,
+        },
+        SymVal::Array(elems) => {
+            SymVal::Array(elems.iter().map(|e| zero_symval_like(solver, e)).collect())
+        }
+        SymVal::Struct(fields) => SymVal::Struct(
+            fields
+                .iter()
+                .map(|(k, v)| (k.clone(), zero_symval_like(solver, v)))
+                .collect(),
+        ),
+        SymVal::Uninit => SymVal::Uninit,
+    }
+}
+
+fn zero_symval_for_type(
+    solver: &BvSolver,
+    type_str: &str,
+    lang: SourceLang,
+) -> Result<SymVal, String> {
+    match parse_composite_type(type_str) {
+        Some(CompositeType::MutScalar(inner)) => zero_symval_for_type(solver, &inner, lang),
+        Some(CompositeType::FixedArray { elem, len, .. }) => {
+            let z = zero_symval_for_type(solver, &elem, lang)?;
+            Ok(SymVal::Array(vec![z; len]))
+        }
+        Some(CompositeType::Struct { fields, .. }) => {
+            let mut m = BTreeMap::new();
+            for (fname, fty) in fields {
+                m.insert(fname, zero_symval_for_type(solver, &fty, lang)?);
+            }
+            Ok(SymVal::Struct(m))
+        }
+        Some(CompositeType::Tuple(elems)) => {
+            let mut m = BTreeMap::new();
+            for (idx, ety) in elems.into_iter().enumerate() {
+                m.insert(idx.to_string(), zero_symval_for_type(solver, &ety, lang)?);
+            }
+            Ok(SymVal::Struct(m))
+        }
+        Some(CompositeType::Option(inner)) => {
+            let mut m = BTreeMap::new();
+            m.insert(String::from("is_some"), SymVal::Bool(LIT_FALSE));
+            m.insert(
+                String::from("value"),
+                zero_symval_for_type(solver, &inner, lang)?,
+            );
+            Ok(SymVal::Struct(m))
+        }
+        Some(CompositeType::Result { ok, err }) => {
+            let mut m = BTreeMap::new();
+            m.insert(String::from("is_ok"), SymVal::Bool(LIT_FALSE));
+            m.insert(
+                String::from("value"),
+                zero_symval_for_type(solver, &ok, lang)?,
+            );
+            m.insert(
+                String::from("err"),
+                zero_symval_for_type(solver, &err, lang)?,
+            );
+            Ok(SymVal::Struct(m))
+        }
+        None => {
+            let ty = SymType::parse(type_str, lang)
+                .ok_or_else(|| format!("unsupported type '{type_str}' in source_qfbv"))?;
+            if ty.is_bool {
+                Ok(SymVal::Bool(LIT_FALSE))
+            } else {
+                Ok(SymVal::Int {
+                    bv: solver.bv_const(0, ty.width),
+                    ty,
+                })
+            }
         }
     }
 }
@@ -502,6 +637,13 @@ enum Stmt {
         then_body: Vec<Stmt>,
         else_body: Vec<Stmt>,
     },
+    IfLet {
+        kind: &'static str,
+        bind: Option<String>,
+        scrutinee: SExpr,
+        then_body: Vec<Stmt>,
+        else_body: Vec<Stmt>,
+    },
     While {
         cond: SExpr,
         body: Vec<Stmt>,
@@ -515,6 +657,7 @@ enum Stmt {
         body: Vec<Stmt>,
     },
     Assert(SExpr),
+    Expr(SExpr),
     Return(SExpr),
     TailExpr(SExpr),
     Noop,
@@ -525,12 +668,18 @@ enum MatchPat {
     Int(i128),
     Bool(bool),
     Range(i128, i128),
+    Adt {
+        kind: &'static str,
+        bind: Option<String>,
+        subpat: Option<Box<MatchPat>>,
+    },
 }
 
 #[derive(Clone, Debug)]
 enum SExpr {
     Int(u128, Option<SymType>),
     Bool(bool),
+    NullLit,
     Var(String),
     Unary(&'static str, Box<SExpr>),
     Binary(&'static str, Box<SExpr>, Box<SExpr>),
@@ -539,6 +688,9 @@ enum SExpr {
         then_e: Box<SExpr>,
         else_e: Box<SExpr>,
     },
+    Try(Box<SExpr>),
+    Orelse(Box<SExpr>, Box<SExpr>),
+    EarlyReturn(Box<SExpr>),
     Block {
         stmts: Vec<Stmt>,
         tail: Option<Box<SExpr>>,
@@ -576,6 +728,7 @@ struct Parser<'a> {
     toks: &'a [Tok],
     pos: usize,
     lang: SourceLang,
+    enums: BTreeMap<String, i128>,
 }
 
 mod exec;
@@ -641,7 +794,7 @@ fn to_contract_term(solver: &BvSolver, val: &SymVal) -> Result<ContractTerm, Str
                 orig_signed: ty.signed,
             })
         }
-        SymVal::Array(_) | SymVal::Struct(_) => Err(String::from(
+        SymVal::Array(_) | SymVal::Struct(_) | SymVal::Uninit => Err(String::from(
             "aggregate values cannot appear directly in scalar contract",
         )),
     }
@@ -670,6 +823,7 @@ fn flatten_symval_to_contract(
             }
             Ok(())
         }
+        SymVal::Uninit => Ok(()),
     }
 }
 
@@ -1046,8 +1200,14 @@ fn parse_closure_functions(
     lang: SourceLang,
 ) -> Result<BTreeMap<String, SourceFnDef>, String> {
     let mut all_fns = BTreeMap::new();
+    let mut all_enums = BTreeMap::new();
     let entry_canon = std::fs::canonicalize(entry_file).ok();
 
+    let stripped = strip_for_lang(src_text, lang);
+    let toks = lex_code(&stripped, lang)?;
+    all_enums.extend(parser::collect_module_enums(&toks, lang));
+
+    let mut sib_lexed: Vec<(String, Vec<Tok>)> = Vec::new();
     if entry_file.is_file() {
         if let Ok(closure) = crate::freshness::discover_source_closure(entry_file) {
             for f in closure {
@@ -1058,30 +1218,33 @@ fn parse_closure_functions(
                 if let Ok(sib_text) = std::fs::read_to_string(&f) {
                     let sib_stripped = strip_for_lang(&sib_text, lang);
                     if let Ok(sib_toks) = lex_code(&sib_stripped, lang) {
-                        let mut sib_parser = Parser::new(&sib_toks, lang);
-                        if let Ok(sib_fns) = sib_parser.parse_module_functions() {
-                            let stem = f
-                                .file_stem()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or("")
-                                .to_string();
-                            for (fname, def) in sib_fns {
-                                if !stem.is_empty() {
-                                    all_fns.insert(format!("{stem}::{fname}"), def.clone());
-                                    all_fns.insert(format!("{stem}.{fname}"), def.clone());
-                                }
-                                all_fns.entry(fname).or_insert(def);
-                            }
-                        }
+                        all_enums.extend(parser::collect_module_enums(&sib_toks, lang));
+                        let stem = f
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_string();
+                        sib_lexed.push((stem, sib_toks));
                     }
                 }
             }
         }
     }
 
-    let stripped = strip_for_lang(src_text, lang);
-    let toks = lex_code(&stripped, lang)?;
-    let mut parser = Parser::new(&toks, lang);
+    for (stem, sib_toks) in &sib_lexed {
+        let mut sib_parser = Parser::new_with_enums(sib_toks, lang, all_enums.clone());
+        if let Ok(sib_fns) = sib_parser.parse_module_functions() {
+            for (fname, def) in sib_fns {
+                if !stem.is_empty() {
+                    all_fns.insert(format!("{stem}::{fname}"), def.clone());
+                    all_fns.insert(format!("{stem}.{fname}"), def.clone());
+                }
+                all_fns.entry(fname).or_insert(def);
+            }
+        }
+    }
+
+    let mut parser = Parser::new_with_enums(&toks, lang, all_enums);
     let entry_fns = parser.parse_module_functions()?;
     for (k, v) in entry_fns {
         all_fns.insert(k, v);
@@ -1246,8 +1409,16 @@ fn scan_stmt_features(
                 scan_expr(l, uses_loops, uses_div, uses_sub);
                 scan_expr(r, uses_loops, uses_div, uses_sub);
             }
-            SExpr::Unary(_, x) | SExpr::Cast(x, _) | SExpr::ArrayRepeat(x, _) => {
+            SExpr::Unary(_, x)
+            | SExpr::Cast(x, _)
+            | SExpr::ArrayRepeat(x, _)
+            | SExpr::Try(x)
+            | SExpr::EarlyReturn(x) => {
                 scan_expr(x, uses_loops, uses_div, uses_sub);
+            }
+            SExpr::Orelse(l, r) => {
+                scan_expr(l, uses_loops, uses_div, uses_sub);
+                scan_expr(r, uses_loops, uses_div, uses_sub);
             }
             SExpr::Ternary {
                 cond,
@@ -1305,7 +1476,7 @@ fn scan_stmt_features(
                     scan_expr(e, uses_loops, uses_div, uses_sub);
                 }
             }
-            SExpr::Int(_, _) | SExpr::Bool(_) | SExpr::Var(_) => {}
+            SExpr::Int(_, _) | SExpr::Bool(_) | SExpr::NullLit | SExpr::Var(_) => {}
         }
     }
     for s in stmts {
@@ -1339,9 +1510,20 @@ fn scan_stmt_features(
                 scan_stmt_features(then_body, uses_loops, uses_div, uses_sub);
                 scan_stmt_features(else_body, uses_loops, uses_div, uses_sub);
             }
+            Stmt::IfLet {
+                scrutinee,
+                then_body,
+                else_body,
+                ..
+            } => {
+                scan_expr(scrutinee, uses_loops, uses_div, uses_sub);
+                scan_stmt_features(then_body, uses_loops, uses_div, uses_sub);
+                scan_stmt_features(else_body, uses_loops, uses_div, uses_sub);
+            }
             Stmt::Let { init, .. }
             | Stmt::Return(init)
             | Stmt::TailExpr(init)
+            | Stmt::Expr(init)
             | Stmt::Assert(init) => {
                 scan_expr(init, uses_loops, uses_div, uses_sub);
             }
@@ -1424,6 +1606,262 @@ pub(crate) fn inspect_source_functions(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn alloc_param_symval(
+    solver: &mut BvSolver,
+    spec_name: &str,
+    src_ty_opt: Option<SymType>,
+    spec_ty_str: &str,
+    lang: SourceLang,
+    extra_preconds: &mut Vec<i32>,
+    param_meta: &mut Vec<(String, SymType)>,
+) -> Result<SymVal, String> {
+    let alloc_scalar = |solver: &mut BvSolver,
+                        var_name: &str,
+                        ty: SymType,
+                        extra_preconds: &mut Vec<i32>,
+                        param_meta: &mut Vec<(String, SymType)>|
+     -> SymVal {
+        let sym_val = if ty.is_bool {
+            let bv = solver.bv_var(var_name, 1);
+            SymVal::Bool(bv.bits[0])
+        } else {
+            let bv = solver.bv_var(var_name, ty.width);
+            if ty.safe_int53 {
+                let max53: i128 = (1i128 << 53) - 1;
+                let hi = solver.bv_const(max53 as u128, MATH_WIDTH);
+                let lo = solver.bv_const((-max53) as u128, MATH_WIDTH);
+                let le_hi = solver.bv_sle(&bv, &hi);
+                let ge_lo = solver.bv_sle(&lo, &bv);
+                extra_preconds.push(solver.and(le_hi, ge_lo));
+            } else if ty.math_unbounded {
+                let max64 = solver.bv_const(i64::MAX as u128, MATH_WIDTH);
+                let min64 = solver.bv_const((i64::MIN as i128) as u128, MATH_WIDTH);
+                let le_hi = solver.bv_sle(&bv, &max64);
+                let ge_lo = solver.bv_sle(&min64, &bv);
+                extra_preconds.push(solver.and(le_hi, ge_lo));
+            }
+            SymVal::Int { bv, ty }
+        };
+        param_meta.push((String::from(var_name), ty));
+        sym_val
+    };
+
+    match parse_composite_type(spec_ty_str) {
+        Some(CompositeType::MutScalar(inner)) => {
+            let ty = src_ty_opt
+                .or_else(|| SymType::parse(&inner, lang))
+                .ok_or_else(|| format!("unsupported parameter type '{spec_ty_str}'"))?;
+            Ok(alloc_scalar(
+                solver,
+                spec_name,
+                ty,
+                extra_preconds,
+                param_meta,
+            ))
+        }
+        Some(CompositeType::FixedArray { elem, len, .. }) => {
+            let mut elems = Vec::with_capacity(len);
+            for k in 0..len {
+                let ename = format!("{spec_name}[{k}]");
+                elems.push(alloc_param_symval(
+                    solver,
+                    &ename,
+                    None,
+                    &elem,
+                    lang,
+                    extra_preconds,
+                    param_meta,
+                )?);
+            }
+            Ok(SymVal::Array(elems))
+        }
+        Some(CompositeType::Struct { fields, .. }) => {
+            let mut map = BTreeMap::new();
+            for (fname, fty_str) in fields {
+                let vname = format!("{spec_name}.{fname}");
+                map.insert(
+                    fname,
+                    alloc_param_symval(
+                        solver,
+                        &vname,
+                        None,
+                        &fty_str,
+                        lang,
+                        extra_preconds,
+                        param_meta,
+                    )?,
+                );
+            }
+            Ok(SymVal::Struct(map))
+        }
+        Some(CompositeType::Tuple(elems)) => {
+            let mut map = BTreeMap::new();
+            for (idx, ety_str) in elems.into_iter().enumerate() {
+                let vname = format!("{spec_name}.{idx}");
+                map.insert(
+                    idx.to_string(),
+                    alloc_param_symval(
+                        solver,
+                        &vname,
+                        None,
+                        &ety_str,
+                        lang,
+                        extra_preconds,
+                        param_meta,
+                    )?,
+                );
+            }
+            Ok(SymVal::Struct(map))
+        }
+        Some(CompositeType::Option(inner)) => {
+            let mut map = BTreeMap::new();
+            let tag_name = format!("{spec_name}.is_some");
+            map.insert(
+                String::from("is_some"),
+                alloc_scalar(solver, &tag_name, SymType::BOOL, extra_preconds, param_meta),
+            );
+            let val_name = format!("{spec_name}.value");
+            map.insert(
+                String::from("value"),
+                alloc_param_symval(
+                    solver,
+                    &val_name,
+                    None,
+                    &inner,
+                    lang,
+                    extra_preconds,
+                    param_meta,
+                )?,
+            );
+            Ok(SymVal::Struct(map))
+        }
+        Some(CompositeType::Result { ok, err }) => {
+            let mut map = BTreeMap::new();
+            let tag_name = format!("{spec_name}.is_ok");
+            map.insert(
+                String::from("is_ok"),
+                alloc_scalar(solver, &tag_name, SymType::BOOL, extra_preconds, param_meta),
+            );
+            let val_name = format!("{spec_name}.value");
+            map.insert(
+                String::from("value"),
+                alloc_param_symval(
+                    solver,
+                    &val_name,
+                    None,
+                    &ok,
+                    lang,
+                    extra_preconds,
+                    param_meta,
+                )?,
+            );
+            let err_name = format!("{spec_name}.err");
+            map.insert(
+                String::from("err"),
+                alloc_param_symval(
+                    solver,
+                    &err_name,
+                    None,
+                    &err,
+                    lang,
+                    extra_preconds,
+                    param_meta,
+                )?,
+            );
+            Ok(SymVal::Struct(map))
+        }
+        None => {
+            let ty = src_ty_opt
+                .or_else(|| SymType::parse(spec_ty_str, lang))
+                .ok_or_else(|| format!("unsupported parameter type '{spec_ty_str}'"))?;
+            Ok(alloc_scalar(
+                solver,
+                spec_name,
+                ty,
+                extra_preconds,
+                param_meta,
+            ))
+        }
+    }
+}
+
+fn finalize_return_symval(
+    solver: &BvSolver,
+    val: SymVal,
+    return_type: &str,
+    lang: SourceLang,
+) -> Result<SymVal, String> {
+    let resize_scalar = |v: SymVal, ty_str: &str| -> Result<SymVal, String> {
+        let Some(target) = SymType::parse(ty_str, lang) else {
+            return Ok(v);
+        };
+        match v {
+            SymVal::Int { bv, ty } if !target.is_bool => {
+                let resized = if bv.width() == target.width {
+                    bv
+                } else if bv.width() < target.width {
+                    let extra = target.width - bv.width();
+                    if ty.signed {
+                        solver.bv_sign_extend(&bv, extra)
+                    } else {
+                        solver.bv_zero_extend(&bv, extra)
+                    }
+                } else {
+                    solver.bv_extract(&bv, target.width - 1, 0)
+                };
+                Ok(SymVal::Int {
+                    bv: resized,
+                    ty: target,
+                })
+            }
+            other => Ok(other),
+        }
+    };
+
+    match parse_composite_type(return_type) {
+        Some(CompositeType::Option(inner)) => {
+            let wrapped = if is_option_struct(&val) {
+                val
+            } else if lang == SourceLang::Zig {
+                make_option_some(val)
+            } else {
+                return Err(String::from("function return value is not an Option"));
+            };
+            let SymVal::Struct(mut fields) = wrapped else {
+                unreachable!()
+            };
+            let inner_v = match fields.remove("value") {
+                Some(SymVal::Uninit) | None => zero_symval_for_type(solver, &inner, lang)?,
+                Some(other) => finalize_return_symval(solver, other, &inner, lang)?,
+            };
+            fields.insert(String::from("value"), inner_v);
+            Ok(SymVal::Struct(fields))
+        }
+        Some(CompositeType::Result { ok, err }) => {
+            if !is_result_struct(&val) {
+                return Err(String::from("function return value is not a Result"));
+            }
+            let SymVal::Struct(mut fields) = val else {
+                unreachable!()
+            };
+            let ok_v = match fields.remove("value") {
+                Some(SymVal::Uninit) | None => zero_symval_for_type(solver, &ok, lang)?,
+                Some(other) => finalize_return_symval(solver, other, &ok, lang)?,
+            };
+            let err_v = match fields.remove("err") {
+                Some(SymVal::Uninit) | None => zero_symval_for_type(solver, &err, lang)?,
+                Some(other) => finalize_return_symval(solver, other, &err, lang)?,
+            };
+            fields.insert(String::from("value"), ok_v);
+            fields.insert(String::from("err"), err_v);
+            Ok(SymVal::Struct(fields))
+        }
+        None => resize_scalar(val, return_type),
+        _ => Ok(val),
+    }
+}
+
 /// Verify a pure source function across Rust, Zig, C, C++, Python (Monty), or TypeScript (`ts_pure`)
 /// completely offline at `V2` using the embedded `cellproof-qfbv-cdcl` solver.
 ///
@@ -1469,120 +1907,18 @@ pub fn verify_source_function_qfbv(
     let mut param_meta: Vec<(String, SymType)> = Vec::new();
     let mut extra_preconds: Vec<i32> = Vec::new();
 
-    let alloc_scalar_param = |solver: &mut BvSolver,
-                              var_name: &str,
-                              ty: SymType,
-                              extra_preconds: &mut Vec<i32>,
-                              param_meta: &mut Vec<(String, SymType)>|
-     -> SymVal {
-        let sym_val = if ty.is_bool {
-            let bv = solver.bv_var(var_name, 1);
-            SymVal::Bool(bv.bits[0])
-        } else {
-            let bv = solver.bv_var(var_name, ty.width);
-            if ty.safe_int53 {
-                let max53: i128 = (1i128 << 53) - 1;
-                let hi = solver.bv_const(max53 as u128, MATH_WIDTH);
-                let lo = solver.bv_const((-max53) as u128, MATH_WIDTH);
-                let le_hi = solver.bv_sle(&bv, &hi);
-                let ge_lo = solver.bv_sle(&lo, &bv);
-                extra_preconds.push(solver.and(le_hi, ge_lo));
-            } else if ty.math_unbounded {
-                let max64 = solver.bv_const(i64::MAX as u128, MATH_WIDTH);
-                let min64 = solver.bv_const((i64::MIN as i128) as u128, MATH_WIDTH);
-                let le_hi = solver.bv_sle(&bv, &max64);
-                let ge_lo = solver.bv_sle(&min64, &bv);
-                extra_preconds.push(solver.and(le_hi, ge_lo));
-            }
-            SymVal::Int { bv, ty }
-        };
-        param_meta.push((String::from(var_name), ty));
-        sym_val
-    };
-
     for ((src_name, src_ty_opt), (spec_name, spec_ty_str)) in
         target_fn.params.iter().zip(ordered_contract_params.iter())
     {
-        let sym_val = match parse_composite_type(spec_ty_str) {
-            Some(CompositeType::MutScalar(inner)) => {
-                let ty = src_ty_opt
-                    .or_else(|| SymType::parse(&inner, lang))
-                    .ok_or_else(|| format!("unsupported parameter type '{spec_ty_str}'"))?;
-                alloc_scalar_param(
-                    &mut solver,
-                    spec_name,
-                    ty,
-                    &mut extra_preconds,
-                    &mut param_meta,
-                )
-            }
-            Some(CompositeType::FixedArray { elem, len, .. }) => {
-                let ety = SymType::parse(&elem, lang)
-                    .ok_or_else(|| format!("unsupported array element type '{elem}'"))?;
-                let mut elems = Vec::with_capacity(len);
-                for k in 0..len {
-                    let ename = format!("{spec_name}[{k}]");
-                    elems.push(alloc_scalar_param(
-                        &mut solver,
-                        &ename,
-                        ety,
-                        &mut extra_preconds,
-                        &mut param_meta,
-                    ));
-                }
-                SymVal::Array(elems)
-            }
-            Some(CompositeType::Struct { fields, .. }) => {
-                let mut map = BTreeMap::new();
-                for (fname, fty_str) in fields {
-                    let fty = SymType::parse(&fty_str, lang)
-                        .ok_or_else(|| format!("unsupported struct field type '{fty_str}'"))?;
-                    let vname = format!("{spec_name}.{fname}");
-                    map.insert(
-                        fname,
-                        alloc_scalar_param(
-                            &mut solver,
-                            &vname,
-                            fty,
-                            &mut extra_preconds,
-                            &mut param_meta,
-                        ),
-                    );
-                }
-                SymVal::Struct(map)
-            }
-            Some(CompositeType::Tuple(elems)) => {
-                let mut map = BTreeMap::new();
-                for (idx, ety_str) in elems.into_iter().enumerate() {
-                    let ety = SymType::parse(&ety_str, lang)
-                        .ok_or_else(|| format!("unsupported tuple element type '{ety_str}'"))?;
-                    let vname = format!("{spec_name}.{idx}");
-                    map.insert(
-                        idx.to_string(),
-                        alloc_scalar_param(
-                            &mut solver,
-                            &vname,
-                            ety,
-                            &mut extra_preconds,
-                            &mut param_meta,
-                        ),
-                    );
-                }
-                SymVal::Struct(map)
-            }
-            None => {
-                let ty = src_ty_opt
-                    .or_else(|| SymType::parse(spec_ty_str, lang))
-                    .ok_or_else(|| format!("unsupported parameter type '{spec_ty_str}'"))?;
-                alloc_scalar_param(
-                    &mut solver,
-                    spec_name,
-                    ty,
-                    &mut extra_preconds,
-                    &mut param_meta,
-                )
-            }
-        };
+        let sym_val = alloc_param_symval(
+            &mut solver,
+            spec_name,
+            *src_ty_opt,
+            spec_ty_str,
+            lang,
+            &mut extra_preconds,
+            &mut param_meta,
+        )?;
         init_vars.insert(src_name.clone(), sym_val.clone());
         flatten_symval_to_contract(&solver, spec_name, &sym_val, &mut pre_contract_vars)?;
         flatten_symval_to_contract(
@@ -1620,12 +1956,13 @@ pub fn verify_source_function_qfbv(
         )
     };
 
-    let ret_val = env.ret_val.ok_or_else(|| {
+    let raw_ret_val = env.ret_val.ok_or_else(|| {
         format!(
             "function '{}' has no symbolic return value",
             ctx.function_name
         )
     })?;
+    let ret_val = finalize_return_symval(&solver, raw_ret_val, &ctx.return_type, lang)?;
 
     // Build post-state contract environment: keep `old::*` from pre-entry, update live params from post-exit!
     let mut post_contract_vars = pre_contract_vars.clone();

@@ -46,7 +46,7 @@ impl<'a> SymExec<'a> {
     }
 
     fn cast_val(&mut self, val: &SymVal, target: SymType) -> Result<SymVal, String> {
-        if let SymVal::Struct(_) = val {
+        if matches!(val, SymVal::Struct(_) | SymVal::Uninit) {
             return Ok(val.clone());
         }
         if let SymVal::Array(elems) = val {
@@ -64,7 +64,7 @@ impl<'a> SymExec<'a> {
                     let eq = self.solver.bv_eq(bv, &zero);
                     Ok(SymVal::Bool(-eq))
                 }
-                SymVal::Array(_) | SymVal::Struct(_) => unreachable!(),
+                SymVal::Array(_) | SymVal::Struct(_) | SymVal::Uninit => unreachable!(),
             };
         }
         match val {
@@ -94,7 +94,7 @@ impl<'a> SymExec<'a> {
                     ty: target,
                 })
             }
-            SymVal::Array(_) | SymVal::Struct(_) => unreachable!(),
+            SymVal::Array(_) | SymVal::Struct(_) | SymVal::Uninit => unreachable!(),
         }
     }
 
@@ -175,6 +175,15 @@ impl<'a> SymExec<'a> {
 
     fn mux_val(&mut self, cond: i32, t: &SymVal, f: &SymVal) -> Result<SymVal, String> {
         match (t, f) {
+            (SymVal::Uninit, SymVal::Uninit) => Ok(SymVal::Uninit),
+            (SymVal::Uninit, other) => {
+                let z = zero_symval_like(self.solver, other);
+                self.mux_val(cond, &z, other)
+            }
+            (other, SymVal::Uninit) => {
+                let z = zero_symval_like(self.solver, other);
+                self.mux_val(cond, other, &z)
+            }
             (SymVal::Bool(a), SymVal::Bool(b)) => Ok(SymVal::Bool(self.solver.mux(cond, *a, *b))),
             (SymVal::Int { .. }, SymVal::Int { .. }) => {
                 let (a, b, ty) = self.unify_int_pair(t, f, None)?;
@@ -199,6 +208,19 @@ impl<'a> SymExec<'a> {
                     out.insert(k.clone(), self.mux_val(cond, tv, fv)?);
                 }
                 Ok(SymVal::Struct(out))
+            }
+            // Zig implicit `T -> ?T` coercion when one branch returns `null` and the other returns `T`
+            (a, b)
+                if self.lang == SourceLang::Zig && is_option_struct(a) && !is_option_struct(b) =>
+            {
+                let wrapped = make_option_some(b.clone());
+                self.mux_val(cond, a, &wrapped)
+            }
+            (a, b)
+                if self.lang == SourceLang::Zig && !is_option_struct(a) && is_option_struct(b) =>
+            {
+                let wrapped = make_option_some(a.clone());
+                self.mux_val(cond, &wrapped, b)
             }
             _ => Err(String::from(
                 "type mismatch across symbolic if/else branches",
@@ -234,6 +256,90 @@ impl<'a> SymExec<'a> {
         })
     }
 
+    fn match_single_pat(
+        &mut self,
+        scr_val: &SymVal,
+        pat: &MatchPat,
+        bind_out: &mut Option<(String, SymVal)>,
+    ) -> Result<i32, String> {
+        match (scr_val, pat) {
+            (SymVal::Bool(b), MatchPat::Bool(pb)) => Ok(if *pb { *b } else { -*b }),
+            (SymVal::Int { bv, ty }, MatchPat::Int(v)) => {
+                let mask = if ty.width >= 128 {
+                    u128::MAX
+                } else {
+                    (1u128 << ty.width) - 1
+                };
+                let c = self.solver.bv_const((*v as u128) & mask, ty.width);
+                Ok(self.solver.bv_eq(bv, &c))
+            }
+            (SymVal::Int { bv, ty }, MatchPat::Range(lo, hi)) => {
+                let mask = if ty.width >= 128 {
+                    u128::MAX
+                } else {
+                    (1u128 << ty.width) - 1
+                };
+                let lo_c = self.solver.bv_const((*lo as u128) & mask, ty.width);
+                let hi_c = self.solver.bv_const((*hi as u128) & mask, ty.width);
+                let ge = if ty.signed {
+                    self.solver.bv_sle(&lo_c, bv)
+                } else {
+                    self.solver.bv_ule(&lo_c, bv)
+                };
+                let le = if ty.signed {
+                    self.solver.bv_sle(bv, &hi_c)
+                } else {
+                    self.solver.bv_ule(bv, &hi_c)
+                };
+                Ok(self.solver.and(ge, le))
+            }
+            (SymVal::Struct(fields), MatchPat::Adt { kind, bind, subpat }) => {
+                let (tag_lit, payload_key) = match *kind {
+                    "Some" => {
+                        let Some(SymVal::Bool(t)) = fields.get("is_some") else {
+                            return Err(String::from("Some pattern requires Option scrutinee"));
+                        };
+                        (*t, Some("value"))
+                    }
+                    "None" => {
+                        let Some(SymVal::Bool(t)) = fields.get("is_some") else {
+                            return Err(String::from("None pattern requires Option scrutinee"));
+                        };
+                        (-*t, None)
+                    }
+                    "Ok" => {
+                        let Some(SymVal::Bool(t)) = fields.get("is_ok") else {
+                            return Err(String::from("Ok pattern requires Result scrutinee"));
+                        };
+                        (*t, Some("value"))
+                    }
+                    "Err" => {
+                        let Some(SymVal::Bool(t)) = fields.get("is_ok") else {
+                            return Err(String::from("Err pattern requires Result scrutinee"));
+                        };
+                        (-*t, Some("err"))
+                    }
+                    _ => return Err(format!("unsupported ADT pattern '{kind}'")),
+                };
+                let mut cond = tag_lit;
+                if let Some(pkey) = payload_key {
+                    let payload = fields
+                        .get(pkey)
+                        .ok_or_else(|| format!("missing ADT payload field '{pkey}'"))?;
+                    if let Some(bname) = bind {
+                        *bind_out = Some((bname.clone(), payload.clone()));
+                    }
+                    if let Some(sp) = subpat {
+                        let sub_lit = self.match_single_pat(payload, sp, bind_out)?;
+                        cond = self.solver.and(cond, sub_lit);
+                    }
+                }
+                Ok(cond)
+            }
+            _ => Err(String::from("match pattern type mismatch")),
+        }
+    }
+
     fn eval_expr(
         &mut self,
         expr: &SExpr,
@@ -242,8 +348,89 @@ impl<'a> SymExec<'a> {
         hint: Option<SymType>,
         call_depth: usize,
     ) -> Result<SymVal, String> {
+        let path = self.solver.and(path, -env.has_returned);
         match expr {
             SExpr::Bool(b) => Ok(SymVal::Bool(if *b { LIT_TRUE } else { LIT_FALSE })),
+            SExpr::NullLit => Ok(make_option_none()),
+            SExpr::Try(inner) => {
+                let v = self.eval_expr(inner, env, path, None, call_depth)?;
+                let live = self.solver.and(path, -env.has_returned);
+                if is_option_struct(&v) {
+                    let SymVal::Struct(fields) = v else {
+                        unreachable!()
+                    };
+                    let Some(&SymVal::Bool(is_some)) = fields.get("is_some") else {
+                        unreachable!()
+                    };
+                    let payload = fields.get("value").cloned().unwrap_or(SymVal::Uninit);
+                    let ret_cond = self.solver.and(live, -is_some);
+                    if ret_cond != LIT_FALSE {
+                        let none_v = make_option_none();
+                        env.ret_val = match &env.ret_val {
+                            Some(prev_r) => Some(self.mux_val(ret_cond, &none_v, prev_r)?),
+                            None => Some(none_v),
+                        };
+                        env.has_returned = self.solver.or(env.has_returned, ret_cond);
+                    }
+                    Ok(payload)
+                } else if is_result_struct(&v) {
+                    let SymVal::Struct(fields) = v else {
+                        unreachable!()
+                    };
+                    let Some(&SymVal::Bool(is_ok)) = fields.get("is_ok") else {
+                        unreachable!()
+                    };
+                    let ok_val = fields.get("value").cloned().unwrap_or(SymVal::Uninit);
+                    let err_val = fields.get("err").cloned().unwrap_or(SymVal::Uninit);
+                    let ret_cond = self.solver.and(live, -is_ok);
+                    if ret_cond != LIT_FALSE {
+                        let early_err = make_result_err(err_val);
+                        env.ret_val = match &env.ret_val {
+                            Some(prev_r) => Some(self.mux_val(ret_cond, &early_err, prev_r)?),
+                            None => Some(early_err),
+                        };
+                        env.has_returned = self.solver.or(env.has_returned, ret_cond);
+                    }
+                    Ok(ok_val)
+                } else {
+                    Err(String::from("`?` operator requires Option or Result value"))
+                }
+            }
+            SExpr::Orelse(lhs, rhs) => {
+                let lv = self.eval_expr(lhs, env, path, None, call_depth)?;
+                let live = self.solver.and(path, -env.has_returned);
+                if !is_option_struct(&lv) {
+                    return Err(String::from("`orelse` requires an optional `?T` value"));
+                }
+                let SymVal::Struct(fields) = lv else {
+                    unreachable!()
+                };
+                let Some(&SymVal::Bool(is_some)) = fields.get("is_some") else {
+                    unreachable!()
+                };
+                let some_val = fields.get("value").cloned().unwrap_or(SymVal::Uninit);
+                let p_none = self.solver.and(live, -is_some);
+                let mut else_env = env.clone();
+                let rv = self.eval_expr(rhs, &mut else_env, p_none, hint, call_depth)?;
+                *env = self.merge_envs(is_some, env, &else_env)?;
+                if matches!(rv, SymVal::Uninit) {
+                    Ok(some_val)
+                } else {
+                    self.mux_val(is_some, &some_val, &rv)
+                }
+            }
+            SExpr::EarlyReturn(inner) => {
+                let v = self.eval_expr(inner, env, path, None, call_depth)?;
+                let live = self.solver.and(path, -env.has_returned);
+                if live != LIT_FALSE {
+                    env.ret_val = match &env.ret_val {
+                        Some(prev_r) => Some(self.mux_val(live, &v, prev_r)?),
+                        None => Some(v),
+                    };
+                    env.has_returned = self.solver.or(env.has_returned, live);
+                }
+                Ok(SymVal::Uninit)
+            }
             SExpr::Int(v, lit_ty) => {
                 let ty = lit_ty
                     .or_else(|| hint.filter(|t| !t.is_bool))
@@ -363,17 +550,38 @@ impl<'a> SymExec<'a> {
 
                 // Infer operand type hint cleanly (e.g. `x + 1` inherits `x`'s type!)
                 let lv = self.eval_expr(l, env, path, hint, call_depth)?;
+                let live_after_l = self.solver.and(path, -env.has_returned);
                 let r_hint = match &lv {
                     SymVal::Int { ty, .. } => Some(*ty),
                     SymVal::Bool(_) => Some(SymType::BOOL),
-                    SymVal::Array(_) | SymVal::Struct(_) => None,
+                    SymVal::Array(_) | SymVal::Struct(_) | SymVal::Uninit => None,
                 };
-                let rv = self.eval_expr(r, env, path, r_hint, call_depth)?;
+                let rv = self.eval_expr(r, env, live_after_l, r_hint, call_depth)?;
+                let path = self.solver.and(live_after_l, -env.has_returned);
 
                 if matches!(*op, "==" | "!=") {
                     if let (SymVal::Bool(a), SymVal::Bool(b)) = (&lv, &rv) {
                         let eq = self.solver.iff(*a, *b);
                         return Ok(SymVal::Bool(if *op == "==" { eq } else { -eq }));
+                    }
+                    // Zig `opt == null` / `opt != null` (or `null == opt`)
+                    if is_option_struct(&lv) && is_none_sentinel(&rv) {
+                        let SymVal::Struct(m) = &lv else {
+                            unreachable!()
+                        };
+                        let SymVal::Bool(is_some) = m["is_some"] else {
+                            unreachable!()
+                        };
+                        return Ok(SymVal::Bool(if *op == "==" { -is_some } else { is_some }));
+                    }
+                    if is_none_sentinel(&lv) && is_option_struct(&rv) {
+                        let SymVal::Struct(m) = &rv else {
+                            unreachable!()
+                        };
+                        let SymVal::Bool(is_some) = m["is_some"] else {
+                            unreachable!()
+                        };
+                        return Ok(SymVal::Bool(if *op == "==" { -is_some } else { is_some }));
                     }
                 }
                 let (a, b, ty) = self.unify_int_pair(&lv, &rv, hint)?;
@@ -581,56 +789,33 @@ impl<'a> SymExec<'a> {
                 default_arm,
             } => {
                 let scr_val = self.eval_expr(scrutinee, env, path, None, call_depth)?;
+                let path = self.solver.and(path, -env.has_returned);
                 let mut matched_so_far = LIT_FALSE;
                 let mut arm_results: Vec<(i32, SymVal, ExecEnv)> = Vec::new();
                 for (pats, arm_expr) in arms {
                     let mut arm_match = LIT_FALSE;
+                    let mut arm_bind: Option<(String, SymVal)> = None;
                     for pat in pats {
-                        let p_lit = match (&scr_val, pat) {
-                            (SymVal::Bool(b), MatchPat::Bool(pb)) => {
-                                if *pb {
-                                    *b
-                                } else {
-                                    -*b
-                                }
-                            }
-                            (SymVal::Int { bv, ty }, MatchPat::Int(v)) => {
-                                let mask = if ty.width >= 128 {
-                                    u128::MAX
-                                } else {
-                                    (1u128 << ty.width) - 1
-                                };
-                                let c = self.solver.bv_const((*v as u128) & mask, ty.width);
-                                self.solver.bv_eq(bv, &c)
-                            }
-                            (SymVal::Int { bv, ty }, MatchPat::Range(lo, hi)) => {
-                                let mask = if ty.width >= 128 {
-                                    u128::MAX
-                                } else {
-                                    (1u128 << ty.width) - 1
-                                };
-                                let lo_c = self.solver.bv_const((*lo as u128) & mask, ty.width);
-                                let hi_c = self.solver.bv_const((*hi as u128) & mask, ty.width);
-                                let ge = if ty.signed {
-                                    self.solver.bv_sle(&lo_c, bv)
-                                } else {
-                                    self.solver.bv_ule(&lo_c, bv)
-                                };
-                                let le = if ty.signed {
-                                    self.solver.bv_sle(bv, &hi_c)
-                                } else {
-                                    self.solver.bv_ule(bv, &hi_c)
-                                };
-                                self.solver.and(ge, le)
-                            }
-                            _ => return Err(String::from("match pattern type mismatch")),
-                        };
+                        let p_lit = self.match_single_pat(&scr_val, pat, &mut arm_bind)?;
                         arm_match = self.solver.or(arm_match, p_lit);
                     }
                     let arm_cond = self.solver.and(-matched_so_far, arm_match);
                     let arm_path = self.solver.and(path, arm_cond);
                     let mut a_env = env.clone();
+                    let saved_bind = if let Some((ref bname, ref bval)) = arm_bind {
+                        let prev = a_env.vars.insert(bname.clone(), bval.clone());
+                        Some((bname.clone(), prev))
+                    } else {
+                        None
+                    };
                     let val = self.eval_expr(arm_expr, &mut a_env, arm_path, hint, call_depth)?;
+                    if let Some((bname, prev)) = saved_bind {
+                        if let Some(old) = prev {
+                            a_env.vars.insert(bname, old);
+                        } else {
+                            a_env.vars.remove(&bname);
+                        }
+                    }
                     arm_results.push((arm_cond, val, a_env));
                     matched_so_far = self.solver.or(matched_so_far, arm_match);
                 }
@@ -700,6 +885,38 @@ impl<'a> SymExec<'a> {
                     }
                 }
                 let rv = self.eval_expr(recv, env, path, hint, call_depth)?;
+                let live = self.solver.and(path, -env.has_returned);
+                if is_option_struct(&rv) || is_result_struct(&rv) {
+                    let is_opt = is_option_struct(&rv);
+                    let SymVal::Struct(fields) = rv else {
+                        unreachable!()
+                    };
+                    let tag = match fields.get(if is_opt { "is_some" } else { "is_ok" }) {
+                        Some(SymVal::Bool(b)) => *b,
+                        _ => unreachable!(),
+                    };
+                    let payload = fields.get("value").cloned().unwrap_or(SymVal::Uninit);
+                    return match (method.as_str(), args.len()) {
+                        ("is_some", 0) if is_opt => Ok(SymVal::Bool(tag)),
+                        ("is_none", 0) if is_opt => Ok(SymVal::Bool(-tag)),
+                        ("is_ok", 0) if !is_opt => Ok(SymVal::Bool(tag)),
+                        ("is_err", 0) if !is_opt => Ok(SymVal::Bool(-tag)),
+                        ("unwrap", 0) => {
+                            let bad = self.solver.and(live, -tag);
+                            self.record_safety(bad, "unwrap() called on None/Err");
+                            Ok(payload)
+                        }
+                        ("unwrap_or", 1) => {
+                            let p_def = self.solver.and(live, -tag);
+                            let def_v = self.eval_expr(&args[0], env, p_def, hint, call_depth)?;
+                            self.mux_val(tag, &payload, &def_v)
+                        }
+                        _ => Err(format!(
+                            "unsupported Option/Result method '.{method}' with {} arg(s)",
+                            args.len()
+                        )),
+                    };
+                }
                 if let SymVal::Array(elems) = &rv {
                     if method == "len" && args.is_empty() {
                         let len_ty = match self.lang {
@@ -817,6 +1034,18 @@ impl<'a> SymExec<'a> {
             }
             SExpr::Call { name, args } => {
                 match (name.as_str(), args.len()) {
+                    ("Some" | "Option::Some", 1) => {
+                        let inner = self.eval_expr(&args[0], env, path, None, call_depth)?;
+                        return Ok(make_option_some(inner));
+                    }
+                    ("Ok" | "Result::Ok", 1) => {
+                        let inner = self.eval_expr(&args[0], env, path, None, call_depth)?;
+                        return Ok(make_result_ok(inner));
+                    }
+                    ("Err" | "Result::Err", 1) => {
+                        let inner = self.eval_expr(&args[0], env, path, None, call_depth)?;
+                        return Ok(make_result_err(inner));
+                    }
                     ("min", 2) => {
                         let a = self.eval_expr(&args[0], env, path, hint, call_depth)?;
                         let b = self.eval_expr(&args[1], env, path, Some(a.ty()), call_depth)?;
@@ -951,6 +1180,50 @@ impl<'a> SymExec<'a> {
             }
             match stmt {
                 Stmt::Noop => {}
+                Stmt::Expr(e) => {
+                    let _ = self.eval_expr(e, env, active, None, call_depth)?;
+                }
+                Stmt::IfLet {
+                    kind,
+                    bind,
+                    scrutinee,
+                    then_body,
+                    else_body,
+                } => {
+                    let scr_val = self.eval_expr(scrutinee, env, active, None, call_depth)?;
+                    let live = self.solver.and(active, -env.has_returned);
+                    let mut bound = None;
+                    let pat = MatchPat::Adt {
+                        kind,
+                        bind: bind.clone(),
+                        subpat: None,
+                    };
+                    let c = self.match_single_pat(&scr_val, &pat, &mut bound)?;
+                    let p_then = self.solver.and(live, c);
+                    let p_else = self.solver.and(live, -c);
+                    let mut t_env = env.clone();
+                    let mut e_env = env.clone();
+                    let saved_bind = if let Some((ref bname, ref bval)) = bound {
+                        let prev = t_env.vars.insert(bname.clone(), bval.clone());
+                        Some((bname.clone(), prev))
+                    } else {
+                        None
+                    };
+                    if p_then != LIT_FALSE {
+                        self.exec_stmts(then_body, &mut t_env, p_then, ret_hint, call_depth)?;
+                    }
+                    if let Some((bname, prev)) = saved_bind {
+                        if let Some(old) = prev {
+                            t_env.vars.insert(bname, old);
+                        } else {
+                            t_env.vars.remove(&bname);
+                        }
+                    }
+                    if p_else != LIT_FALSE {
+                        self.exec_stmts(else_body, &mut e_env, p_else, ret_hint, call_depth)?;
+                    }
+                    *env = self.merge_envs(c, &t_env, &e_env)?;
+                }
                 Stmt::Assert(cond_e) => {
                     let SymVal::Bool(c) =
                         self.eval_expr(cond_e, env, active, Some(SymType::BOOL), call_depth)?
@@ -1103,16 +1376,19 @@ impl<'a> SymExec<'a> {
                 }
                 Stmt::Return(e) | Stmt::TailExpr(e) => {
                     let v = self.eval_expr(e, env, active, ret_hint, call_depth)?;
-                    let casted = if let Some(rt) = ret_hint {
-                        self.cast_val(&v, rt)?
-                    } else {
-                        v
-                    };
-                    env.ret_val = match &env.ret_val {
-                        Some(prev_r) => Some(self.mux_val(active, &casted, prev_r)?),
-                        None => Some(casted),
-                    };
-                    env.has_returned = self.solver.or(env.has_returned, active);
+                    let active_after = self.solver.and(active, -env.has_returned);
+                    if active_after != LIT_FALSE {
+                        let casted = if let Some(rt) = ret_hint {
+                            self.cast_val(&v, rt)?
+                        } else {
+                            v
+                        };
+                        env.ret_val = match &env.ret_val {
+                            Some(prev_r) => Some(self.mux_val(active_after, &casted, prev_r)?),
+                            None => Some(casted),
+                        };
+                        env.has_returned = self.solver.or(env.has_returned, active_after);
+                    }
                 }
                 Stmt::If {
                     cond,

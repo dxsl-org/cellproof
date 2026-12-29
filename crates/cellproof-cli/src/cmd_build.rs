@@ -55,6 +55,7 @@ pub struct BuildCliOpts {
     pub runner: String,
     pub daemon_addr: String,
     pub watch_dir: Option<PathBuf>,
+    pub worker_key: Option<String>,
     pub out_dir: PathBuf,
     pub receipt_out: Option<PathBuf>,
     pub strict_spec: bool,
@@ -105,6 +106,7 @@ pub(crate) fn build_daemon_bundle(
     entry: &Path,
     spec: Option<&Path>,
     function_override: Option<&str>,
+    strict_spec: bool,
 ) -> Result<(Vec<u8>, [u8; 32], String), String> {
     let entry_canon = std::fs::canonicalize(entry)
         .map_err(|e| format!("cannot resolve {}: {e}", entry.display()))?;
@@ -208,6 +210,7 @@ pub(crate) fn build_daemon_bundle(
     let mut bundle_obj = serde_json::json!({
         "entry_file": entry_rel,
         "function": fn_name,
+        "strict_spec": strict_spec,
         "files": files,
     });
     if let Some(sr) = spec_rel_opt {
@@ -225,14 +228,27 @@ fn run_build_via_daemon(
     zero_llvm: bool,
     signing_key: Option<&SigningKey>,
 ) -> Result<serde_json::Value, String> {
+    let resolved_key = opts
+        .worker_key
+        .clone()
+        .or_else(|| std::env::var("CELLPROOF_WORKER_KEY").ok())
+        .filter(|k| !k.trim().is_empty())
+        .map(String::into_bytes);
     let client = if let Some(dir) = &opts.watch_dir {
         Cpw1Client::watch_dir(dir.clone())
     } else {
         Cpw1Client::tcp(opts.daemon_addr.clone())
-    };
+    }
+    .with_optional_worker_key(resolved_key);
     let wire_lang = lang_to_wire(lang)?;
-    let (bundle_bytes, spec_sha, fn_name) =
-        build_daemon_bundle(&opts.entry, opts.spec.as_deref(), opts.function.as_deref())?;
+    let (bundle_bytes, spec_sha, fn_name) = build_daemon_bundle(
+        &opts.entry,
+        opts.spec.as_deref(),
+        opts.function.as_deref(),
+        opts.strict_spec,
+    )?;
+    let bundle_sha: [u8; 32] =
+        hex_decode_exact(&cellproof_core::receipt::sha256_hex(&bundle_bytes)).unwrap_or([0u8; 32]);
     let mut results = Vec::new();
     let mut all_ok = true;
 
@@ -247,7 +263,7 @@ fn run_build_via_daemon(
             zero_llvm,
             timeout_ms: 90_000,
             spec_sha256: spec_sha,
-            source_bundle_sha256: [0u8; 32],
+            source_bundle_sha256: bundle_sha,
             target_triple: String::from(target.canonical_slug()),
             function: fn_name.clone(),
             bundle: bundle_bytes.clone(),

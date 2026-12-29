@@ -10,8 +10,10 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use cellproof_core::receipt::{hex_encode, sha256_hex};
 use cellproof_core::wire::{
-    BuildJobReply, BuildJobRequest, VerifyJobReply, VerifyJobRequest, MAX_ARTIFACT_WIRE_BYTES,
+    BuildJobReply, BuildJobRequest, VerifyJobReply, VerifyJobRequest, VerifyVerdict,
+    MAX_ARTIFACT_WIRE_BYTES,
 };
 
 const MAX_REPLY_BYTES: usize = MAX_ARTIFACT_WIRE_BYTES + 65_536;
@@ -26,6 +28,7 @@ pub enum DaemonTransport {
 pub struct Cpw1Client {
     pub transport: DaemonTransport,
     pub timeout_ms: u32,
+    pub worker_key: Option<Vec<u8>>,
 }
 
 impl Cpw1Client {
@@ -33,6 +36,7 @@ impl Cpw1Client {
         Self {
             transport: DaemonTransport::Tcp(addr.into()),
             timeout_ms: 60_000,
+            worker_key: None,
         }
     }
 
@@ -40,11 +44,24 @@ impl Cpw1Client {
         Self {
             transport: DaemonTransport::WatchDir(dir),
             timeout_ms: 60_000,
+            worker_key: None,
         }
     }
 
     pub fn with_timeout_ms(mut self, timeout_ms: u32) -> Self {
         self.timeout_ms = timeout_ms;
+        self
+    }
+
+    /// Require constant-time full-payload HMAC-SHA256 verification on every reply from the daemon.
+    pub fn with_worker_key(mut self, key: impl Into<Vec<u8>>) -> Self {
+        self.worker_key = Some(key.into());
+        self
+    }
+
+    /// Optionally configure the HMAC-SHA256 worker key for authenticating daemon replies.
+    pub fn with_optional_worker_key(mut self, key: Option<Vec<u8>>) -> Self {
+        self.worker_key = key;
         self
     }
 
@@ -89,7 +106,22 @@ impl Cpw1Client {
             .encode()
             .map_err(|e| format!("encode VerifyJobRequest: {e:?}"))?;
         let raw = self.exchange_raw(req.job_id, &frame)?;
-        VerifyJobReply::decode(&raw).map_err(|e| format!("decode VerifyJobReply: {e:?}"))
+        let rep =
+            VerifyJobReply::decode(&raw).map_err(|e| format!("decode VerifyJobReply: {e:?}"))?;
+        if rep.job_id != 0 && rep.job_id != req.job_id {
+            return Err(format!(
+                "SecurityRefused: CPW1 reply job_id mismatch (expected {}, got {})",
+                req.job_id, rep.job_id
+            ));
+        }
+        if let Some(key) = &self.worker_key {
+            if !rep.verify_worker_hmac(key) {
+                return Err(String::from(
+                    "SecurityRefused: InvalidWorkerSignature: CPW1 VerifyJobReply HMAC tag rejected",
+                ));
+            }
+        }
+        Ok(rep)
     }
 
     pub fn submit_build(&self, req: &BuildJobRequest) -> Result<BuildJobReply, String> {
@@ -97,7 +129,33 @@ impl Cpw1Client {
             .encode()
             .map_err(|e| format!("encode BuildJobRequest: {e:?}"))?;
         let raw = self.exchange_raw(req.job_id, &frame)?;
-        BuildJobReply::decode(&raw).map_err(|e| format!("decode BuildJobReply: {e:?}"))
+        let rep =
+            BuildJobReply::decode(&raw).map_err(|e| format!("decode BuildJobReply: {e:?}"))?;
+        if rep.job_id != 0 && rep.job_id != req.job_id {
+            return Err(format!(
+                "SecurityRefused: CPW1 reply job_id mismatch (expected {}, got {})",
+                req.job_id, rep.job_id
+            ));
+        }
+        if let Some(key) = &self.worker_key {
+            if !rep.verify_worker_hmac(key) {
+                return Err(String::from(
+                    "SecurityRefused: InvalidWorkerSignature: CPW1 BuildJobReply HMAC tag rejected",
+                ));
+            }
+        }
+        if !rep.artifact_bytes.is_empty()
+            && (rep.verdict == VerifyVerdict::Proved || rep.artifact_sha256 != [0u8; 32])
+        {
+            let live_sha = sha256_hex(&rep.artifact_bytes);
+            let expected_sha = hex_encode(&rep.artifact_sha256);
+            if live_sha != expected_sha {
+                return Err(String::from(
+                    "SecurityRefused: ArtifactDigestMismatch: CPW1 BuildJobReply artifact_bytes SHA-256 mismatch",
+                ));
+            }
+        }
+        Ok(rep)
     }
 }
 

@@ -69,7 +69,7 @@ cellproof agent install --target all
 
 - **CellOS:** Embeds `cellproof-core` (`default-features = false`, 0 external deps) and talks `CPW1` (`SubmitJob` + `SubmitBuildJob`) to `cellproof daemon` over VirtIO `--watch-dir` or TCP.
 - **Haily / Omy / Claude Code / OpenCode / Codex / Cursor / Antigravity:** Single-binary Rust gates (`cellproof gate pre-tool`, `cellproof gate stop`, `cellproof gate pre-commit`) enforce human-signed `spec.lock` (passphrase-encrypted Ed25519 or OpenSSH/FIDO2) identically across Windows, macOS, Linux, and CellOS.
-- **Optional Host-Pinned MCP (`--features mcp`):** Exposes strictly 4 host-pinned read/verify tools (`proof_scan`, `proof_verify`, `proof_check_receipt`, `proof_explain_spec`); never exposes `lock-spec` or `keygen`.
+- **Optional Host-Pinned MCP (`--features mcp`):** Exposes strictly 8 host-pinned, workspace-confined read/verify/diagnose tools (`proof_scan`, `proof_verify`, `proof_check_receipt`, `proof_explain_spec`, `proof_check`, `proof_cegis_diagnose`, `proof_infer_spec`, `proof_inspect_bin`); blocks path traversal/symlink escapes and never exposes `lock-spec`, `keygen`, or `sign-bin`.
 
 ---
 
@@ -151,6 +151,36 @@ cellproof agent install --target all
 - **CellOS Reference Verification Suite & Continuous Watch Mode (`v0.10.0`):**
   - Added self-contained 4-language [examples/cellos-reference/](examples/cellos-reference/README.md) (`cspace.rs`, `charge_journal.c`, `frame_guard.zig`, `policy_monty.py` + Ed25519-signed `spec.lock`).
   - Added zero-dependency incremental `cellproof check --watch [--poll-ms 500] [--max-cycles N]`.
+
+---
+
+## v0.11.0 Phase-9 — Protocol Crypto Closure, MCP Confinement & Parity, Receipt Lock-Binding & CI/Release Hardening
+
+- **Full-Payload `CPW1` HMAC-SHA256 Authentication & `Cpw1Client` Verification (`wire.rs`, `daemon.rs`, `daemon_client.rs`):**
+  - Added Tier-1 `#![no_std]` `VerifyJobReply::{compute,sign,verify}_worker_hmac` (`CPW1-VERIFY-REPLY-V2\0`) and `BuildJobReply::{compute,sign,verify}_worker_hmac` (`CPW1-BUILD-REPLY-V2\0`) authenticating every field (including `assurance`, `proof_note`, `obligations`, `artifact_sha256`, and `artifact_bytes`) without altering frozen wire struct layouts.
+  - `Cpw1Client` enforces reply `job_id` matching, constant-time HMAC verification (`--worker-key` / `CELLPROOF_WORKER_KEY`), and `sha256(artifact_bytes) == artifact_sha256`; `daemon` verifies `source_bundle_sha256` and propagates `"strict_spec"` from `CPW1` bundles.
+- **Receipt & PCE `--lock` Spec-Binding (`cmd_receipt.rs`):**
+  - `cellproof receipt <target> --lock spec.lock` now enforces that JSON `ProofReceipt` (`spec_path` + `spec_sha256`) and binary `CPRF` v1/v2 PCE (`spec_sha256_prefix`) attestations match an active entry pinned inside `spec.lock` (`UnpinnedSpec` on unpinned or rotated specs).
+- **MCP Workspace Path Confinement & 8-Tool Parity (`mcp.rs`):**
+  - Enforces two-layer lexical + canonical symlink confinement (`resolve_confined_path`) blocking `..`, absolute paths, Windows drives, and symlink escapes outside `--project-root`, expands forbidden override keys, and adds host-pinned `proof_check`, `proof_cegis_diagnose`, `proof_infer_spec`, and `proof_inspect_bin`.
+- **Threat Model & CI/Release Hardening (`docs/THREAT_MODEL.md`, `ci.yml`, `release.yml`):**
+  - Added [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md), migrated `macos-x86_64` release cross-builds off retired `macos-13` onto `macos-14` with native host `inspect-bin`, added `examples/cellos-reference` dogfood checks and a `lean-v4` (`lake build` across `CellProofX86`, `CellProofArm64`, `CellProofRiscv64`) job to CI.
+
+---
+
+## v0.12.0 Phase-10 — Incremental CDCL, `Option`/`Result`/Enum Verification, Lean V4 & `--v4-auto` Parity, and Tri-Arch Differential Fuzzing
+
+- **Incremental Assumption-Based CDCL & Multi-Query Solver Reuse (`qfbv_solver.rs`, `vacuity_smt.rs`):**
+  - Added `CdclSolver::solve_with_assumptions` and `BvSolver::solve_with_assumptions` with level-0 `add_clause` reset so learnt conflict clauses and Tseitin circuits are reused across sequential queries.
+  - Upgraded `check_weak_spec_qfbv` (including composite `Option`/`Result` candidates) and added offline `explain_spec_witnesses_qfbv` blocking-clause witness enumeration (`cellproof explain-spec` without requiring `z3`).
+- **`Option<T>`, `Result<T, E>`, Zig `?T`, and Integer `enum` Verification (`vacuity_ast.rs`, `source_qfbv/*`):**
+  - Extended Spec Language v2 with `Option<T>`, `?T`, `Result<T, E>`, `.is_some()`/`.is_none()`/`.is_ok()`/`.is_err()`/`.unwrap()`/`.ok`, and `Some(v)`/`None`/`null`/`Ok(v)`/`Err(e)` desugaring.
+  - Added full offline `V2` symbolic execution for Rust `Option`/`Result` (`match`, `if let`, `?`, `.unwrap()`, `.unwrap_or()`), Zig `?T` (`null`, implicit `T -> ?T`, `orelse`, `orelse return`, `if (opt) |v|`, `.?`, `.variant`), and Rust/Zig/C/C++ integer `enum`s with panic-safety counterexamples on unsafe `.unwrap()`/`.?`. Binary `B2`/`V4` layers fail closed on `Option`/`Result` (unspecified `#[repr(Rust)]` ABI).
+- **Lean 4 V4 Package & `--v4-auto` Parity (`lean/cellproof-{x86,arm64,riscv64}`, `x86_elf_v4.rs`):**
+  - Added `stepProgPair` and full ABI arities (`runSysV0..6` / `runSysVPair0..6`, `runWin64_0..4` / `runWin64Pair0..4`, `runAapcs0..8` / `runAapcsPair0..8`, `runLp64_0..8` / `runLp64Pair0..8`), expanded `CellProofArm64` ISA (`movn`, `movk`, `mvn`, `bic`, `orn`, `eon`, `ands`, `tst`, `mul`, `udiv`, `sdiv`, `lsl`/`lsr`/`asr`, `csinc`/`csinv`/`csneg`, `cbz`/`cbnz`, 32-bit `subFlags`), and added `auipc` to `CellProofRiscv64`.
+  - Upgraded `--v4-auto` to flatten 1–2 register immutable struct/tuple params & returns, handle `bool` ABI invariants, and lift the expanded AArch64/RISC-V instruction sets (and fixed an AArch64 `LSRV`/`ASRV` decode mask bug in `binary_verify/decoders.rs`).
+- **Deterministic Tri-Arch & Solver Differential Fuzzing (`diff_fuzz.rs`):**
+  - Added 3 seeded differential equivalence harnesses verifying 256 `QF_BV` bit-blaster cases across `8/16/32/64`-bit widths, 480 incremental vs standalone `CdclSolver` queries, and 72 compiled `x86_64`/`aarch64`/`riscv64` (`RV64IM`+`RVC`) binaries across concrete simulation, offline `B2` `V3` proofs, mutation refutation, and Lean `V4` lifting.
 
 ---
 

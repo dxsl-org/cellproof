@@ -31,8 +31,6 @@ use cellproof_engine::compiler::{
 };
 use cellproof_engine::runner::local::LocalSandboxedRunner;
 use cellproof_engine::runner::{CancelToken, CommandRunner, RunnerLimits};
-use hmac::{Hmac, KeyInit, Mac};
-use sha2::Sha256;
 
 use crate::cmd_verify::load_spec_toml;
 
@@ -106,16 +104,6 @@ pub struct DaemonOpts {
     pub once: bool,
 }
 
-fn compute_worker_sig(key: &[u8], job_id: u64, verdict: VerifyVerdict, summary: &str) -> [u8; 32] {
-    let mut mac =
-        <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("HMAC accepts keys of any length");
-    mac.update(b"CPW1-REPLY-V1");
-    mac.update(&job_id.to_le_bytes());
-    mac.update(&[verdict as u8]);
-    mac.update(summary.as_bytes());
-    mac.finalize().into_bytes().into()
-}
-
 fn signed_error_reply(
     worker_key: &[u8],
     job_id: u64,
@@ -124,8 +112,7 @@ fn signed_error_reply(
     elapsed_ms: u32,
 ) -> VerifyJobReply {
     let summary_s = summary.into();
-    let sig = compute_worker_sig(worker_key, job_id, verdict, &summary_s);
-    VerifyJobReply {
+    let mut rep = VerifyJobReply {
         job_id,
         verdict,
         assurance: AssuranceLevelWire::V0,
@@ -134,11 +121,13 @@ fn signed_error_reply(
         residual_count: 0,
         elapsed_ms,
         proof_note: [0u8; PROOF_NOTE_LEN],
-        worker_sig_tag: sig,
+        worker_sig_tag: [0u8; 32],
         summary: summary_s,
         counterexample: String::new(),
         obligations: Vec::new(),
-    }
+    };
+    rep.sign_worker_hmac(worker_key);
+    rep
 }
 
 fn signed_build_error_reply(
@@ -149,8 +138,7 @@ fn signed_build_error_reply(
     elapsed_ms: u32,
 ) -> BuildJobReply {
     let summary_s: String = summary.into().chars().take(480).collect();
-    let sig = compute_worker_sig(worker_key, job_id, verdict, &summary_s);
-    BuildJobReply {
+    let mut rep = BuildJobReply {
         job_id,
         verdict,
         assurance: AssuranceLevelWire::V0,
@@ -160,10 +148,12 @@ fn signed_build_error_reply(
         artifact_name: String::new(),
         artifact_sha256: [0u8; 32],
         proof_note: [0u8; PROOF_NOTE_LEN],
-        worker_sig_tag: sig,
+        worker_sig_tag: [0u8; 32],
         summary: summary_s,
         artifact_bytes: Vec::new(),
-    }
+    };
+    rep.sign_worker_hmac(worker_key);
+    rep
 }
 
 fn handle_cpw1_build_frame(
@@ -201,6 +191,21 @@ fn handle_cpw1_build_frame(
             .unwrap_or_default();
         }
     };
+    if req.source_bundle_sha256 != [0u8; 32] {
+        let live_bundle_hex = sha256_hex(&req.bundle);
+        let pinned_bundle_hex = cellproof_core::receipt::hex_encode(&req.source_bundle_sha256);
+        if live_bundle_hex != pinned_bundle_hex {
+            return signed_build_error_reply(
+                worker_key,
+                req.job_id,
+                VerifyVerdict::SecurityRefused,
+                "source bundle digest mismatch against CPW1 pinned source_bundle_sha256",
+                start.elapsed().as_millis() as u32,
+            )
+            .encode()
+            .unwrap_or_default();
+        }
+    }
     let bundle_val: serde_json::Value = match serde_json::from_slice(&req.bundle) {
         Ok(v) => v,
         Err(e) => {
@@ -335,6 +340,10 @@ fn handle_cpw1_build_frame(
         .get("entry_file")
         .and_then(|v| v.as_str())
         .unwrap_or("");
+    let strict_spec = bundle_val
+        .get("strict_spec")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let lang_str = req.language.as_str();
     let out_dir = tmp.path().join("dist");
     let cancel_token = registry.register(req.job_id);
@@ -374,7 +383,7 @@ fn handle_cpw1_build_frame(
             return_type,
             extra_contracts,
             spec_path: spec_path_opt,
-            strict_spec: false,
+            strict_spec,
             verify_source: req.verify_source,
             source_optional: true,
             verify_binary: req.verify_binary,
@@ -439,8 +448,7 @@ fn handle_cpw1_build_frame(
         art.inspection.arch,
         art.cprf_embedded
     );
-    let sig = compute_worker_sig(worker_key, req.job_id, VerifyVerdict::Proved, &summary);
-    let reply = BuildJobReply {
+    let mut reply = BuildJobReply {
         job_id: req.job_id,
         verdict: VerifyVerdict::Proved,
         assurance,
@@ -450,10 +458,11 @@ fn handle_cpw1_build_frame(
         artifact_name: art_name,
         artifact_sha256: art_sha,
         proof_note: note,
-        worker_sig_tag: sig,
+        worker_sig_tag: [0u8; 32],
         summary,
         artifact_bytes: art_bytes,
     };
+    reply.sign_worker_hmac(worker_key);
     reply.encode().unwrap_or_else(|_| {
         signed_build_error_reply(
             worker_key,
@@ -528,6 +537,21 @@ pub fn handle_cpw1_frame_with_registry(
             return rep.encode().unwrap_or_default();
         }
     };
+
+    if req.source_bundle_sha256 != [0u8; 32] {
+        let live_bundle_hex = sha256_hex(&req.bundle);
+        let pinned_bundle_hex = cellproof_core::receipt::hex_encode(&req.source_bundle_sha256);
+        if live_bundle_hex != pinned_bundle_hex {
+            let rep = signed_error_reply(
+                worker_key,
+                req.job_id,
+                VerifyVerdict::SecurityRefused,
+                "source bundle digest mismatch against CPW1 pinned source_bundle_sha256",
+                start.elapsed().as_millis() as u32,
+            );
+            return rep.encode().unwrap_or_default();
+        }
+    }
 
     // Parse JSON source bundle: `{"entry_file": "...", "function": "...", "files": {"path": "content", ...}}`
     let bundle_val: serde_json::Value = match serde_json::from_slice(&req.bundle) {
@@ -629,6 +653,10 @@ pub fn handle_cpw1_frame_with_registry(
         .get("entry_file")
         .and_then(|v| v.as_str())
         .unwrap_or("");
+    let strict_spec = bundle_val
+        .get("strict_spec")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let fn_name = if !req.function.is_empty() {
         req.function.clone()
     } else {
@@ -700,7 +728,7 @@ pub fn handle_cpw1_frame_with_registry(
             contract,
             param_order,
             return_type,
-            strict_spec: false,
+            strict_spec,
             unwind,
             lean_model_path: None,
             theorem_name: None,
@@ -828,9 +856,7 @@ pub fn handle_cpw1_frame_with_registry(
         .first()
         .map(|c| c.property_violated.clone())
         .unwrap_or_default();
-    let sig = compute_worker_sig(worker_key, req.job_id, verdict, &summary);
-
-    let reply = VerifyJobReply {
+    let mut reply = VerifyJobReply {
         job_id: req.job_id,
         verdict,
         assurance,
@@ -839,11 +865,12 @@ pub fn handle_cpw1_frame_with_registry(
         residual_count,
         elapsed_ms,
         proof_note: [0u8; PROOF_NOTE_LEN],
-        worker_sig_tag: sig,
+        worker_sig_tag: [0u8; 32],
         summary,
         counterexample: cex,
         obligations: wire_obs,
     };
+    reply.sign_worker_hmac(worker_key);
     reply.encode().unwrap_or_else(|_| {
         signed_error_reply(
             worker_key,

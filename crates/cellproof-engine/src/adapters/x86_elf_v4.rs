@@ -14,7 +14,10 @@ use cellproof_core::anticheat::{
 };
 use cellproof_core::binary::{extract_binary_function, BinaryArch, CallingAbi};
 use cellproof_core::receipt::{sha256_hex, ObligationRecord};
-use cellproof_core::vacuity_ast::{parse_predicate, BinaryOp, Expr, UnaryOp};
+use cellproof_core::vacuity_ast::{
+    is_mutable_param_type, parse_composite_type, parse_predicate, BinaryOp, CompositeType, Expr,
+    UnaryOp,
+};
 
 use crate::adapters::{AdapterStatus, AdapterVerifyResult, VerifierAdapter, VerifyRequestContext};
 use crate::lean_replay::replay_module;
@@ -743,7 +746,8 @@ pub fn lift_aarch64_bytes_to_lean(code: &[u8]) -> Vec<String> {
     for idx in 0..count {
         let off = idx * 4;
         let insn = read_u32(code, off).unwrap_or(0);
-        let w_str = if (insn >> 31) != 0 { ".w64" } else { ".w32" };
+        let sf = (insn >> 31) != 0;
+        let w_str = if sf { ".w64" } else { ".w32" };
         let rd = (insn & 0x1f) as usize;
         let rn = ((insn >> 5) & 0x1f) as usize;
         let rm = ((insn >> 16) & 0x1f) as usize;
@@ -784,29 +788,75 @@ pub fn lift_aarch64_bytes_to_lean(code: &[u8]) -> Vec<String> {
                     ARM64_REG_NAMES[rd], ARM64_REG_NAMES[rn], ARM64_REG_NAMES[rm]
                 ));
             }
-        } else if (insn & 0x1f80_0000) == 0x1280_0000 && ((insn >> 29) & 3) == 2 {
+        } else if (insn & 0x1f80_0000) == 0x1280_0000 {
+            // MOVN / MOVZ / MOVK wide immediate
+            let opc = (insn >> 29) & 3;
             let hw = (insn >> 21) & 3;
-            let imm = u64::from((insn >> 5) & 0xffff) << (hw * 16);
-            out.push(format!(".movz {w_str} {} {imm}#64", ARM64_REG_NAMES[rd]));
-        } else if (insn & 0x1f00_0000) == 0x0a00_0000
-            && ((insn >> 10) & 0x3f) == 0
-            && ((insn >> 21) & 1) == 0
-        {
-            match (insn >> 29) & 3 {
+            let imm16 = u64::from((insn >> 5) & 0xffff);
+            let shift = hw * 16;
+            match opc {
+                2 => out.push(format!(
+                    ".movz {w_str} {} {}#64",
+                    ARM64_REG_NAMES[rd],
+                    imm16 << shift
+                )),
                 0 => out.push(format!(
+                    ".movn {w_str} {} {}#64",
+                    ARM64_REG_NAMES[rd],
+                    imm16 << shift
+                )),
+                3 => out.push(format!(
+                    ".movk {w_str} {} {imm16}#64 {shift}",
+                    ARM64_REG_NAMES[rd]
+                )),
+                _ => {
+                    out.push(format!(".unsupported {off}"));
+                    break;
+                }
+            }
+        } else if (insn & 0x1f00_0000) == 0x0a00_0000 && ((insn >> 10) & 0x3f) == 0 {
+            // Logical shifted register (shift == 0): AND/BIC, ORR/MOV/ORN/MVN, EOR/EON, ANDS/TST
+            let opc = (insn >> 29) & 3;
+            let n_bit = (insn >> 21) & 1;
+            match (opc, n_bit) {
+                (0, 0) => out.push(format!(
                     ".andReg {w_str} {} {} {}",
                     ARM64_REG_NAMES[rd], ARM64_REG_NAMES[rn], ARM64_REG_NAMES[rm]
                 )),
-                1 if rn == 31 => out.push(format!(
+                (0, 1) => out.push(format!(
+                    ".bicReg {w_str} {} {} {}",
+                    ARM64_REG_NAMES[rd], ARM64_REG_NAMES[rn], ARM64_REG_NAMES[rm]
+                )),
+                (1, 0) if rn == 31 => out.push(format!(
                     ".mov {w_str} {} {}",
                     ARM64_REG_NAMES[rd], ARM64_REG_NAMES[rm]
                 )),
-                1 => out.push(format!(
+                (1, 0) => out.push(format!(
                     ".orrReg {w_str} {} {} {}",
                     ARM64_REG_NAMES[rd], ARM64_REG_NAMES[rn], ARM64_REG_NAMES[rm]
                 )),
-                2 => out.push(format!(
+                (1, 1) if rn == 31 => out.push(format!(
+                    ".mvn {w_str} {} {}",
+                    ARM64_REG_NAMES[rd], ARM64_REG_NAMES[rm]
+                )),
+                (1, 1) => out.push(format!(
+                    ".ornReg {w_str} {} {} {}",
+                    ARM64_REG_NAMES[rd], ARM64_REG_NAMES[rn], ARM64_REG_NAMES[rm]
+                )),
+                (2, 0) => out.push(format!(
                     ".eorReg {w_str} {} {} {}",
+                    ARM64_REG_NAMES[rd], ARM64_REG_NAMES[rn], ARM64_REG_NAMES[rm]
+                )),
+                (2, 1) => out.push(format!(
+                    ".eonReg {w_str} {} {} {}",
+                    ARM64_REG_NAMES[rd], ARM64_REG_NAMES[rn], ARM64_REG_NAMES[rm]
+                )),
+                (3, 0) if rd == 31 => out.push(format!(
+                    ".tstReg {w_str} {} {}",
+                    ARM64_REG_NAMES[rn], ARM64_REG_NAMES[rm]
+                )),
+                (3, 0) => out.push(format!(
+                    ".andsReg {w_str} {} {} {}",
                     ARM64_REG_NAMES[rd], ARM64_REG_NAMES[rn], ARM64_REG_NAMES[rm]
                 )),
                 _ => {
@@ -814,13 +864,79 @@ pub fn lift_aarch64_bytes_to_lean(code: &[u8]) -> Vec<String> {
                     break;
                 }
             }
-        } else if (insn & 0x3fe0_0000) == 0x1a80_0000
-            && ((insn >> 30) & 1) == 0
-            && ((insn >> 10) & 1) == 0
+        } else if (insn & 0x7fe0_0000) == 0x1b00_0000
+            && ((insn >> 10) & 0x1f) == 31
+            && ((insn >> 15) & 1) == 0
         {
+            // MUL (MADD with ra == 31, o0 == 0)
+            out.push(format!(
+                ".mulReg {w_str} {} {} {}",
+                ARM64_REG_NAMES[rd], ARM64_REG_NAMES[rn], ARM64_REG_NAMES[rm]
+            ));
+        } else if (insn & 0x7fe0_f800) == 0x1ac0_0800 {
+            // UDIV / SDIV
+            let op = if ((insn >> 10) & 1) != 0 {
+                ".sdivReg"
+            } else {
+                ".udivReg"
+            };
+            out.push(format!(
+                "{op} {w_str} {} {} {}",
+                ARM64_REG_NAMES[rd], ARM64_REG_NAMES[rn], ARM64_REG_NAMES[rm]
+            ));
+        } else if (insn & 0x7fe0_f000) == 0x1ac0_2000 {
+            // LSLV / LSRV / ASRV
+            let op = match (insn >> 10) & 3 {
+                0 => Some(".lslReg"),
+                1 => Some(".lsrReg"),
+                2 => Some(".asrReg"),
+                _ => None,
+            };
+            if let Some(op) = op {
+                out.push(format!(
+                    "{op} {w_str} {} {} {}",
+                    ARM64_REG_NAMES[rd], ARM64_REG_NAMES[rn], ARM64_REG_NAMES[rm]
+                ));
+            } else {
+                out.push(format!(".unsupported {off}"));
+                break;
+            }
+        } else if (insn & 0x7f80_0000) == 0x5300_0000 || (insn & 0x7f80_0000) == 0x1300_0000 {
+            // UBFM / SBFM immediate shift aliases (LSL, LSR, ASR)
+            let is_signed = (insn & 0x4000_0000) == 0;
+            let immr = u64::from((insn >> 16) & 0x3f);
+            let imms = u64::from((insn >> 10) & 0x3f);
+            let max_bit = if sf { 63u64 } else { 31u64 };
+            if imms == max_bit {
+                let op = if is_signed { ".asrImm" } else { ".lsrImm" };
+                out.push(format!(
+                    "{op} {w_str} {} {} {immr}#64",
+                    ARM64_REG_NAMES[rd], ARM64_REG_NAMES[rn]
+                ));
+            } else if !is_signed && imms + 1 == immr {
+                out.push(format!(
+                    ".lslImm {w_str} {} {} {}#64",
+                    ARM64_REG_NAMES[rd],
+                    ARM64_REG_NAMES[rn],
+                    max_bit - imms
+                ));
+            } else {
+                out.push(format!(".unsupported {off}"));
+                break;
+            }
+        } else if (insn & 0x3fe0_0000) == 0x1a80_0000 {
+            // CSEL / CSINC / CSINV / CSNEG
+            let op_bit = (insn >> 30) & 1;
+            let o2 = (insn >> 10) & 1;
+            let ctor = match (op_bit, o2) {
+                (0, 0) => ".csel",
+                (0, 1) => ".csinc",
+                (1, 0) => ".csinv",
+                _ => ".csneg",
+            };
             if let Some(cc) = arm64_cond_lean(((insn >> 12) & 0xf) as u8) {
                 out.push(format!(
-                    ".csel {cc} {w_str} {} {} {}",
+                    "{ctor} {cc} {w_str} {} {} {}",
                     ARM64_REG_NAMES[rd], ARM64_REG_NAMES[rn], ARM64_REG_NAMES[rm]
                 ));
             } else {
@@ -858,6 +974,21 @@ pub fn lift_aarch64_bytes_to_lean(code: &[u8]) -> Vec<String> {
                 out.push(format!(".unsupported {off}"));
                 break;
             }
+        } else if (insn & 0x7e00_0000) == 0x3400_0000 {
+            // CBZ / CBNZ imm19
+            let non_zero = (insn & 0x0100_0000) != 0;
+            let imm19 = (((insn >> 5) & 0x7ffff) as i32) << 13 >> 13;
+            let tgt_pc = (idx as i64) + i64::from(imm19);
+            if tgt_pc >= 0 && (tgt_pc as usize) < count {
+                let op = if non_zero { ".cbnz" } else { ".cbz" };
+                out.push(format!(
+                    "{op} {w_str} {} {}",
+                    ARM64_REG_NAMES[rd], tgt_pc as usize
+                ));
+            } else {
+                out.push(format!(".unsupported {off}"));
+                break;
+            }
         } else {
             out.push(format!(".unsupported {off}"));
             break;
@@ -889,6 +1020,11 @@ enum RvDecodedOp {
 /// Fails closed via `.unsupported <offset>` on any unmodeled opcode (`ecall`, memory, etc.)
 /// or out-of-symbol / mid-instruction branch target.
 pub fn lift_riscv64_bytes_to_lean(code: &[u8]) -> Vec<String> {
+    lift_riscv64_bytes_to_lean_at(code, 0)
+}
+
+/// Like [`lift_riscv64_bytes_to_lean`], resolving `AUIPC` PC-relative values against `base_vaddr`.
+pub fn lift_riscv64_bytes_to_lean_at(code: &[u8], base_vaddr: u64) -> Vec<String> {
     if code.is_empty() || code.len() % 2 != 0 {
         return vec![String::from(".unsupported 0")];
     }
@@ -1125,6 +1261,15 @@ pub fn lift_riscv64_bytes_to_lean(code: &[u8]) -> Vec<String> {
                     RvDecodedOp::Lean(format!(".li {} {imm}#64", RV64_REG_NAMES[rd])),
                 ));
             }
+            0x17 => {
+                // AUIPC
+                let imm = rv_sext(insn & 0xffff_f000, 32) as u64;
+                let val = base_vaddr.wrapping_add(start as u64).wrapping_add(imm);
+                decoded.push((
+                    start,
+                    RvDecodedOp::Lean(format!(".auipc {} {val}#64", RV64_REG_NAMES[rd])),
+                ));
+            }
             0x13 | 0x1b => {
                 // OP-IMM / OP-IMM-32
                 let w = if opcode == 0x1b { ".w32" } else { ".w64" };
@@ -1339,12 +1484,14 @@ fn is_signed_lean_ty(ty: &str) -> bool {
     )
 }
 
-/// Translate a `.spec.toml` contract `Expr` into a Lean 4 `BitVec 64` / `Bool` expression
-/// compatible with `Std.Tactic.BVDecide` (`bv_decide`) for Zero-Manual-Proof `V4` theorems.
-pub fn expr_to_lean_bv64(
+fn is_bool_lean_ty(ty: &str) -> bool {
+    matches!(ty.trim().to_ascii_lowercase().as_str(), "bool" | "boolean")
+}
+
+fn expr_to_lean_bv64_mapped(
     expr: &Expr,
     param_types: &BTreeMap<String, String>,
-    result_ident: &str,
+    var_map: &BTreeMap<String, String>,
     signed_default: bool,
 ) -> Result<String, String> {
     match expr {
@@ -1358,29 +1505,34 @@ pub fn expr_to_lean_bv64(
         Expr::Bool(b) => Ok(String::from(if *b { "true" } else { "false" })),
         Expr::Str(_) => Err(String::from("string literals unsupported in V4 bv_decide")),
         Expr::Var(name) => {
-            if name == "result" {
-                Ok(String::from(result_ident))
+            let ident = if let Some(mapped) = var_map.get(name) {
+                mapped.clone()
             } else if param_types.contains_key(name) {
-                Ok(name.clone())
+                name.clone()
             } else {
-                Err(format!("unknown variable '{name}' in V4 contract"))
+                return Err(format!("unknown variable '{name}' in V4 contract"));
+            };
+            if param_types.get(name).is_some_and(|t| is_bool_lean_ty(t)) {
+                Ok(format!("(({ident}) != 0#64)"))
+            } else {
+                Ok(ident)
             }
         }
         Expr::Unary(UnaryOp::Not, inner) => Ok(format!(
             "(!({}))",
-            expr_to_lean_bv64(inner, param_types, result_ident, signed_default)?
+            expr_to_lean_bv64_mapped(inner, param_types, var_map, signed_default)?
         )),
         Expr::Unary(UnaryOp::Neg, inner) => Ok(format!(
             "(-({}))",
-            expr_to_lean_bv64(inner, param_types, result_ident, signed_default)?
+            expr_to_lean_bv64_mapped(inner, param_types, var_map, signed_default)?
         )),
         Expr::Unary(UnaryOp::BitNot, inner) => Ok(format!(
             "(~~~({}))",
-            expr_to_lean_bv64(inner, param_types, result_ident, signed_default)?
+            expr_to_lean_bv64_mapped(inner, param_types, var_map, signed_default)?
         )),
         Expr::Binary(op, l, r) => {
-            let ls = expr_to_lean_bv64(l, param_types, result_ident, signed_default)?;
-            let rs = expr_to_lean_bv64(r, param_types, result_ident, signed_default)?;
+            let ls = expr_to_lean_bv64_mapped(l, param_types, var_map, signed_default)?;
+            let rs = expr_to_lean_bv64_mapped(r, param_types, var_map, signed_default)?;
             let signed = match (l.as_ref(), r.as_ref()) {
                 (Expr::Var(n), _) => param_types.get(n).is_some_and(|t| is_signed_lean_ty(t)),
                 (_, Expr::Var(n)) => param_types.get(n).is_some_and(|t| is_signed_lean_ty(t)),
@@ -1441,23 +1593,23 @@ pub fn expr_to_lean_bv64(
         }
         Expr::Call(name, args) => match name.as_str() {
             "min" if args.len() == 2 => {
-                let a = expr_to_lean_bv64(&args[0], param_types, result_ident, signed_default)?;
-                let b = expr_to_lean_bv64(&args[1], param_types, result_ident, signed_default)?;
+                let a = expr_to_lean_bv64_mapped(&args[0], param_types, var_map, signed_default)?;
+                let b = expr_to_lean_bv64_mapped(&args[1], param_types, var_map, signed_default)?;
                 let cmp = if signed_default { "sle" } else { "ule" };
                 Ok(format!(
                     "(if BitVec.{cmp} ({a}) ({b}) then ({a}) else ({b}))"
                 ))
             }
             "max" if args.len() == 2 => {
-                let a = expr_to_lean_bv64(&args[0], param_types, result_ident, signed_default)?;
-                let b = expr_to_lean_bv64(&args[1], param_types, result_ident, signed_default)?;
+                let a = expr_to_lean_bv64_mapped(&args[0], param_types, var_map, signed_default)?;
+                let b = expr_to_lean_bv64_mapped(&args[1], param_types, var_map, signed_default)?;
                 let cmp = if signed_default { "sle" } else { "ule" };
                 Ok(format!(
                     "(if BitVec.{cmp} ({b}) ({a}) then ({a}) else ({b}))"
                 ))
             }
             "abs" if args.len() == 1 => {
-                let a = expr_to_lean_bv64(&args[0], param_types, result_ident, signed_default)?;
+                let a = expr_to_lean_bv64_mapped(&args[0], param_types, var_map, signed_default)?;
                 Ok(format!(
                     "(if BitVec.slt ({a}) 0#64 then (-({a})) else ({a}))"
                 ))
@@ -1467,23 +1619,41 @@ pub fn expr_to_lean_bv64(
     }
 }
 
+/// Translate a `.spec.toml` contract `Expr` into a Lean 4 `BitVec 64` / `Bool` expression
+/// compatible with `Std.Tactic.BVDecide` (`bv_decide`) for Zero-Manual-Proof `V4` theorems.
+pub fn expr_to_lean_bv64(
+    expr: &Expr,
+    param_types: &BTreeMap<String, String>,
+    result_ident: &str,
+    signed_default: bool,
+) -> Result<String, String> {
+    let mut var_map = BTreeMap::new();
+    var_map.insert(String::from("result"), String::from(result_ident));
+    expr_to_lean_bv64_mapped(expr, param_types, &var_map, signed_default)
+}
+
 /// Automatically synthesize a complete, kernel-checkable Lean 4 `V4` driver (`bv_decide`)
 /// directly from a compiled binary (`ELF64` / `PE32+` / `Mach-O 64` across `x86_64`, `aarch64`,
 /// or `riscv64`) and a `.spec.toml` `ContractSpec` — zero manual `.lean` files required!
+///
+/// Supports full ABI register arities (`0..=6` SysV, `0..=4` Win64, `0..=8` AAPCS64/LP64),
+/// `bool` parameters/returns, and 2-register immutable struct/tuple parameters & returns.
+/// Fails closed on `&mut`, arrays, and `Option`/`Result` (`#[repr(Rust)]` ABI unspecified).
 ///
 /// Returns `(driver_lean_source, theorem_name, arch_label, instruction_count)`.
 pub fn synthesize_auto_v4_lean_driver(
     binary_bytes: &[u8],
     ctx: &VerifyRequestContext,
 ) -> Result<(String, String, String, usize), String> {
-    let (raw_name, arch, abi, code_bytes): (String, BinaryArch, CallingAbi, &[u8]) =
+    let (raw_name, arch, abi, fn_vaddr, code_bytes): (String, BinaryArch, CallingAbi, u64, &[u8]) =
         match extract_binary_function(binary_bytes, &ctx.function_name) {
-            Ok(f) => (f.raw_name, f.arch, f.abi, f.bytes),
+            Ok(f) => (f.raw_name, f.arch, f.abi, f.addr, f.bytes),
             Err(orig_err) => match extract_elf64_x86_symbol(binary_bytes, &ctx.function_name) {
                 Ok(s) => (
                     s.raw_name,
                     BinaryArch::X86_64,
                     CallingAbi::SysVAmd64,
+                    s.vaddr,
                     s.bytes,
                 ),
                 Err(_) => return Err(format!("V4 auto extract failed: {orig_err}")),
@@ -1509,7 +1679,7 @@ pub fn synthesize_auto_v4_lean_driver(
             "CellProofRiscv64.RvState",
             "CellProofRiscv64.Instr",
             "riscv64",
-            lift_riscv64_bytes_to_lean(code_bytes),
+            lift_riscv64_bytes_to_lean_at(code_bytes, fn_vaddr),
         ),
         other => {
             return Err(format!(
@@ -1532,78 +1702,216 @@ pub fn synthesize_auto_v4_lean_driver(
     } else {
         ctx.contract.params.keys().cloned().collect()
     };
-    let arity = ordered_params.len();
-    let fuel = lifted.len().saturating_mul(4).saturating_add(8);
-    let args_spaced = ordered_params.join(" ");
 
-    let run_call = match (abi, arity) {
-        (CallingAbi::SysVAmd64, 0) => {
-            format!("CellProofX86.runFrom extractedProg {fuel} (CellProofX86.entryState s0)")
-        }
-        (CallingAbi::SysVAmd64, 1) => {
-            format!("CellProofX86.runSysV1 extractedProg {fuel} s0 {args_spaced}")
-        }
-        (CallingAbi::SysVAmd64, 2) => {
-            format!("CellProofX86.runSysV2 extractedProg {fuel} s0 {args_spaced}")
-        }
-        (CallingAbi::SysVAmd64, 3) => {
-            format!("CellProofX86.runSysV3 extractedProg {fuel} s0 {args_spaced}")
-        }
-        (CallingAbi::SysVAmd64, 6) => {
-            format!("CellProofX86.runSysV6 extractedProg {fuel} s0 {args_spaced}")
-        }
-        (CallingAbi::Win64, 1) => {
-            format!("CellProofX86.runWin64_1 extractedProg {fuel} s0 {args_spaced}")
-        }
-        (CallingAbi::Win64, 2) => {
-            format!("CellProofX86.runWin64_2 extractedProg {fuel} s0 {args_spaced}")
-        }
-        (CallingAbi::Win64, 3) => {
-            format!("CellProofX86.runWin64_3 extractedProg {fuel} s0 {args_spaced}")
-        }
-        (CallingAbi::Win64, 4) => {
-            format!("CellProofX86.runWin64_4 extractedProg {fuel} s0 {args_spaced}")
-        }
-        (CallingAbi::Aapcs64, 1) => {
-            format!("CellProofArm64.runAapcs1 extractedProg {fuel} s0 {args_spaced}")
-        }
-        (CallingAbi::Aapcs64, 2) => {
-            format!("CellProofArm64.runAapcs2 extractedProg {fuel} s0 {args_spaced}")
-        }
-        (CallingAbi::Aapcs64, 3) => {
-            format!("CellProofArm64.runAapcs3 extractedProg {fuel} s0 {args_spaced}")
-        }
-        (CallingAbi::Aapcs64, 4) => {
-            format!("CellProofArm64.runAapcs4 extractedProg {fuel} s0 {args_spaced}")
-        }
-        (CallingAbi::Riscv64Lp64, 1) => {
-            format!("CellProofRiscv64.runLp64_1 extractedProg {fuel} s0 {args_spaced}")
-        }
-        (CallingAbi::Riscv64Lp64, 2) => {
-            format!("CellProofRiscv64.runLp64_2 extractedProg {fuel} s0 {args_spaced}")
-        }
-        (CallingAbi::Riscv64Lp64, 3) => {
-            format!("CellProofRiscv64.runLp64_3 extractedProg {fuel} s0 {args_spaced}")
-        }
-        (CallingAbi::Riscv64Lp64, 4) => {
-            format!("CellProofRiscv64.runLp64_4 extractedProg {fuel} s0 {args_spaced}")
-        }
-        (abi, n) => {
+    // Flatten scalar and 1-2 field immutable struct/tuple parameters into ABI register binders.
+    let mut reg_binders: Vec<String> = Vec::new();
+    let mut bool_binders: Vec<String> = Vec::new();
+    let mut all_types: BTreeMap<String, String> = BTreeMap::new();
+    let mut var_map: BTreeMap<String, String> = BTreeMap::new();
+
+    for pname in &ordered_params {
+        let Some(ty_str) = ctx.contract.params.get(pname) else {
+            return Err(format!("V4 auto missing type for parameter '{pname}'"));
+        };
+        if is_mutable_param_type(ty_str) {
             return Err(format!(
-                "V4 auto ABI runner for {} with {n} register param(s) is not yet modeled",
+                "V4 auto does not support mutable reference/pointer parameter '{pname}: {ty_str}'; use offline B2 or split V4 spec"
+            ));
+        }
+        match parse_composite_type(ty_str) {
+            None => {
+                reg_binders.push(pname.clone());
+                if is_bool_lean_ty(ty_str) {
+                    bool_binders.push(pname.clone());
+                }
+                var_map.insert(pname.clone(), pname.clone());
+                all_types.insert(pname.clone(), ty_str.clone());
+            }
+            Some(CompositeType::Struct { fields, mutable }) => {
+                if mutable {
+                    return Err(format!(
+                        "V4 auto does not support mutable struct parameter '{pname}: {ty_str}'"
+                    ));
+                }
+                if fields.is_empty() || fields.len() > 2 {
+                    return Err(format!(
+                        "V4 auto supports 1-2 register struct parameters, got {} field(s) for '{pname}'",
+                        fields.len()
+                    ));
+                }
+                for (fname, fty) in fields {
+                    if is_mutable_param_type(&fty) || parse_composite_type(&fty).is_some() {
+                        return Err(format!(
+                            "V4 auto requires scalar fields in struct parameter '{pname}.{fname}: {fty}'"
+                        ));
+                    }
+                    let binder = format!("{pname}__{fname}");
+                    let key = format!("{pname}.{fname}");
+                    reg_binders.push(binder.clone());
+                    if is_bool_lean_ty(&fty) {
+                        bool_binders.push(binder.clone());
+                    }
+                    var_map.insert(key.clone(), binder);
+                    all_types.insert(key, fty);
+                }
+            }
+            Some(CompositeType::Tuple(elems)) => {
+                if elems.len() > 2 {
+                    return Err(format!(
+                        "V4 auto supports up to 2-register tuple parameters, got {} elements for '{pname}'",
+                        elems.len()
+                    ));
+                }
+                for (idx, ety) in elems.into_iter().enumerate() {
+                    if is_mutable_param_type(&ety) || parse_composite_type(&ety).is_some() {
+                        return Err(format!(
+                            "V4 auto requires scalar elements in tuple parameter '{pname}.{idx}: {ety}'"
+                        ));
+                    }
+                    let binder = format!("{pname}__{idx}");
+                    let key = format!("{pname}.{idx}");
+                    reg_binders.push(binder.clone());
+                    if is_bool_lean_ty(&ety) {
+                        bool_binders.push(binder.clone());
+                    }
+                    var_map.insert(key.clone(), binder);
+                    all_types.insert(key, ety);
+                }
+            }
+            Some(CompositeType::Option(_)) | Some(CompositeType::Result { .. }) => {
+                return Err(format!(
+                    "V4 auto refuses Option/Result parameter '{pname}: {ty_str}' (unspecified #[repr(Rust)] ABI layout); use a #[repr(C)] 2-field struct {{ ... }}"
+                ));
+            }
+            Some(CompositeType::FixedArray { .. }) | Some(CompositeType::MutScalar(_)) => {
+                return Err(format!(
+                    "V4 auto does not support memory/array/&mut parameter '{pname}: {ty_str}'"
+                ));
+            }
+        }
+    }
+
+    // Bind scalar or 2-register struct/tuple return values.
+    let is_pair_return: bool;
+    let signed_ret: bool;
+    match parse_composite_type(&ctx.return_type) {
+        None => {
+            is_pair_return = false;
+            signed_ret = is_signed_lean_ty(&ctx.return_type);
+            var_map.insert(String::from("result"), String::from("__out.2"));
+            all_types.insert(String::from("result"), ctx.return_type.clone());
+        }
+        Some(CompositeType::Struct {
+            fields,
+            mutable: false,
+        }) if fields.len() == 1 => {
+            let (f0, t0) = &fields[0];
+            if is_mutable_param_type(t0) || parse_composite_type(t0).is_some() {
+                return Err(format!(
+                    "V4 auto requires scalar fields in return struct '{f0}: {t0}'"
+                ));
+            }
+            is_pair_return = false;
+            signed_ret = is_signed_lean_ty(t0);
+            var_map.insert(format!("result.{f0}"), String::from("__out.2"));
+            all_types.insert(format!("result.{f0}"), t0.clone());
+        }
+        Some(CompositeType::Struct {
+            fields,
+            mutable: false,
+        }) if fields.len() == 2 => {
+            for (fname, fty) in &fields {
+                if is_mutable_param_type(fty) || parse_composite_type(fty).is_some() {
+                    return Err(format!(
+                        "V4 auto requires scalar fields in return struct '{fname}: {fty}'"
+                    ));
+                }
+            }
+            is_pair_return = true;
+            signed_ret = is_signed_lean_ty(&fields[0].1) && is_signed_lean_ty(&fields[1].1);
+            var_map.insert(format!("result.{}", fields[0].0), String::from("__out.2.1"));
+            var_map.insert(format!("result.{}", fields[1].0), String::from("__out.2.2"));
+            all_types.insert(format!("result.{}", fields[0].0), fields[0].1.clone());
+            all_types.insert(format!("result.{}", fields[1].0), fields[1].1.clone());
+        }
+        Some(CompositeType::Tuple(elems)) if elems.len() == 2 => {
+            for (idx, ety) in elems.iter().enumerate() {
+                if is_mutable_param_type(ety) || parse_composite_type(ety).is_some() {
+                    return Err(format!(
+                        "V4 auto requires scalar elements in return tuple 'result.{idx}: {ety}'"
+                    ));
+                }
+            }
+            is_pair_return = true;
+            signed_ret = is_signed_lean_ty(&elems[0]) && is_signed_lean_ty(&elems[1]);
+            var_map.insert(String::from("result.0"), String::from("__out.2.1"));
+            var_map.insert(String::from("result.1"), String::from("__out.2.2"));
+            all_types.insert(String::from("result.0"), elems[0].clone());
+            all_types.insert(String::from("result.1"), elems[1].clone());
+        }
+        Some(CompositeType::Option(_)) | Some(CompositeType::Result { .. }) => {
+            return Err(format!(
+                "V4 auto refuses Option/Result return type '{}' (unspecified #[repr(Rust)] ABI layout); use a #[repr(C)] 2-field struct {{ ... }}",
+                ctx.return_type
+            ));
+        }
+        _ => {
+            return Err(format!(
+                "V4 auto unsupported return type '{}' (supports scalar or 2-register struct/tuple)",
+                ctx.return_type
+            ));
+        }
+    }
+
+    let arity = reg_binders.len();
+    let fuel = lifted.len().saturating_mul(4).saturating_add(8);
+    let args_spaced = reg_binders.join(" ");
+    let args_suffix = if args_spaced.is_empty() {
+        String::new()
+    } else {
+        format!(" {args_spaced}")
+    };
+
+    let run_call = match (abi, is_pair_return, arity) {
+        (CallingAbi::SysVAmd64, false, 0..=6) => {
+            format!("CellProofX86.runSysV{arity} extractedProg {fuel} s0{args_suffix}")
+        }
+        (CallingAbi::SysVAmd64, true, 0..=6) => {
+            format!("CellProofX86.runSysVPair{arity} extractedProg {fuel} s0{args_suffix}")
+        }
+        (CallingAbi::Win64, false, 0..=4) => {
+            format!("CellProofX86.runWin64_{arity} extractedProg {fuel} s0{args_suffix}")
+        }
+        (CallingAbi::Win64, true, 0..=4) => {
+            format!("CellProofX86.runWin64Pair{arity} extractedProg {fuel} s0{args_suffix}")
+        }
+        (CallingAbi::Aapcs64, false, 0..=8) => {
+            format!("CellProofArm64.runAapcs{arity} extractedProg {fuel} s0{args_suffix}")
+        }
+        (CallingAbi::Aapcs64, true, 0..=8) => {
+            format!("CellProofArm64.runAapcsPair{arity} extractedProg {fuel} s0{args_suffix}")
+        }
+        (CallingAbi::Riscv64Lp64, false, 0..=8) => {
+            format!("CellProofRiscv64.runLp64_{arity} extractedProg {fuel} s0{args_suffix}")
+        }
+        (CallingAbi::Riscv64Lp64, true, 0..=8) => {
+            format!("CellProofRiscv64.runLp64Pair{arity} extractedProg {fuel} s0{args_suffix}")
+        }
+        (abi, _, n) => {
+            return Err(format!(
+                "V4 auto ABI runner for {} with {n} register param(s) exceeds modeled register arity",
                 abi.as_str()
             ));
         }
     };
 
-    let mut all_types = ctx.contract.params.clone();
-    all_types.insert(String::from("result"), ctx.return_type.clone());
-    let signed_ret = is_signed_lean_ty(&ctx.return_type);
-
     let req_ast = parse_predicate(&ctx.contract.requires_expr)?;
     let ens_ast = parse_predicate(&ctx.contract.ensures_expr)?;
-    let req_lean = expr_to_lean_bv64(&req_ast, &all_types, "__out.2", signed_ret)?;
-    let ens_lean = expr_to_lean_bv64(&ens_ast, &all_types, "__out.2", signed_ret)?;
+    let mut req_lean = expr_to_lean_bv64_mapped(&req_ast, &all_types, &var_map, signed_ret)?;
+    for bb in &bool_binders {
+        req_lean = format!("(({req_lean}) && (({bb} == 0#64) || ({bb} == 1#64)))");
+    }
+    let ens_lean = expr_to_lean_bv64_mapped(&ens_ast, &all_types, &var_map, signed_ret)?;
 
     let sanitized_fn: String = ctx
         .function_name
@@ -1621,7 +1929,7 @@ pub fn synthesize_auto_v4_lean_driver(
         .clone()
         .unwrap_or_else(|| format!("{sanitized_fn}_v4_auto"));
 
-    let param_binders = if ordered_params.is_empty() {
+    let param_binders = if reg_binders.is_empty() {
         String::new()
     } else {
         format!(" ({args_spaced} : BitVec 64)")
@@ -1922,9 +2230,9 @@ impl VerifierAdapter for X86ElfLeanV4Adapter {
             }
         };
 
-        let (sym_raw_name, sym_arch, sym_bytes): (String, BinaryArch, &[u8]) =
+        let (sym_raw_name, sym_arch, sym_vaddr, sym_bytes): (String, BinaryArch, u64, &[u8]) =
             match extract_elf64_x86_symbol(&elf_bytes, &ctx.function_name) {
-                Ok(s) => (s.raw_name, BinaryArch::X86_64, s.bytes),
+                Ok(s) => (s.raw_name, BinaryArch::X86_64, s.vaddr, s.bytes),
                 Err(_) => match extract_binary_function(&elf_bytes, &ctx.function_name) {
                     Ok(f)
                         if matches!(
@@ -1932,7 +2240,7 @@ impl VerifierAdapter for X86ElfLeanV4Adapter {
                             BinaryArch::X86_64 | BinaryArch::Aarch64 | BinaryArch::Riscv64
                         ) =>
                     {
-                        (f.raw_name, f.arch, f.bytes)
+                        (f.raw_name, f.arch, f.addr, f.bytes)
                     }
                     Ok(f) => {
                         return AdapterVerifyResult::blocked(
@@ -1971,7 +2279,7 @@ impl VerifierAdapter for X86ElfLeanV4Adapter {
                 "CellProofRiscv64",
                 "CellProofRiscv64.Instr",
                 "riscv64",
-                lift_riscv64_bytes_to_lean(sym_bytes),
+                lift_riscv64_bytes_to_lean_at(sym_bytes, sym_vaddr),
             ),
             _ => unreachable!(),
         };
@@ -2345,5 +2653,176 @@ mod tests {
         assert_eq!(res.status, AdapterStatus::Proved, "raw={}", res.raw_output);
         assert_eq!(res.assurance_level, "V4");
         assert_eq!(res.verifier_tool, "cellproof-x86-64-lean4-auto");
+    }
+
+    fn build_minimal_elf64_arch(e_machine: u16, sym_name: &str, machine_code: &[u8]) -> Vec<u8> {
+        let mut buf = build_minimal_elf64_with_sym(sym_name, machine_code);
+        buf[18..20].copy_from_slice(&e_machine.to_le_bytes());
+        // Mark .text section header (index 1) with SHF_ALLOC | SHF_EXECINSTR (0x6)
+        let shoff = read_u64(&buf, 40).unwrap() as usize;
+        let text_sh = shoff + 64;
+        buf[text_sh + 8..text_sh + 16].copy_from_slice(&6u64.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn v4_auto_lifts_extended_arm64_riscv64_and_synthesizes_pair_struct_and_high_arity() {
+        use crate::runner::RunnerLimits;
+        use cellproof_core::vacuity_ast::ContractSpec;
+
+        // 1. Extended AArch64 ISA lifting: MOVN, MOVK, MVN, BIC, ANDS, TST, MUL, UDIV, SDIV,
+        //    LSLV, LSRV, ASRV, LSL imm, LSR imm, ASR imm, CSINC, CSINV, CSNEG, CBZ, CBNZ, RET
+        let arm_insns: [u32; 17] = [
+            0x9280_0020, // movn x0, #1
+            0xf2a0_0040, // movk x0, #2, lsl #16
+            0xaa21_03e2, // mvn x2, x1
+            0x8a21_0000, // bic x0, x0, x1
+            0xea01_0003, // ands x3, x0, x1
+            0xea01_001f, // tst x0, x1
+            0x9b01_7c00, // mul x0, x0, x1
+            0x9ac1_0800, // udiv x0, x0, x1
+            0x9ac1_0c00, // sdiv x0, x0, x1
+            0x9ac1_2000, // lsl x0, x0, x1
+            0x9ac1_2400, // lsr x0, x0, x1
+            0x9ac1_2800, // asr x0, x0, x1
+            0xd37d_f000, // lsl x0, x0, #3 (UBFM sf=1, immr=61, imms=60)
+            0xd342_fc00, // lsr x0, x0, #2 (UBFM sf=1, immr=2, imms=63)
+            0x9342_fc00, // asr x0, x0, #2 (SBFM sf=1, immr=2, imms=63)
+            0x9a81_0400, // csinc x0, x0, x1, eq
+            0xb400_0020, // cbz x0, +1 -> pc 17 (out of bounds unless followed by ret)
+        ];
+        let mut arm_bytes = Vec::new();
+        for w in arm_insns {
+            arm_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        arm_bytes.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret at pc 17
+        let arm_lifted = lift_aarch64_bytes_to_lean(&arm_bytes);
+        assert!(
+            !arm_lifted.iter().any(|s| s.contains(".unsupported")),
+            "unexpected unsupported in arm_lifted={arm_lifted:?}"
+        );
+        assert_eq!(arm_lifted[0], ".movn .w64 .x0 1#64");
+        assert_eq!(arm_lifted[1], ".movk .w64 .x0 2#64 16");
+        assert_eq!(arm_lifted[2], ".mvn .w64 .x2 .x1");
+        assert_eq!(arm_lifted[3], ".bicReg .w64 .x0 .x0 .x1");
+        assert_eq!(arm_lifted[4], ".andsReg .w64 .x3 .x0 .x1");
+        assert_eq!(arm_lifted[5], ".tstReg .w64 .x0 .x1");
+        assert_eq!(arm_lifted[6], ".mulReg .w64 .x0 .x0 .x1");
+        assert_eq!(arm_lifted[7], ".udivReg .w64 .x0 .x0 .x1");
+        assert_eq!(arm_lifted[8], ".sdivReg .w64 .x0 .x0 .x1");
+        assert_eq!(arm_lifted[12], ".lslImm .w64 .x0 .x0 3#64");
+        assert_eq!(arm_lifted[13], ".lsrImm .w64 .x0 .x0 2#64");
+        assert_eq!(arm_lifted[14], ".asrImm .w64 .x0 .x0 2#64");
+        assert_eq!(arm_lifted[15], ".csinc .eq .w64 .x0 .x0 .x1");
+        assert_eq!(arm_lifted[16], ".cbz .w64 .x0 17");
+
+        // 2. RISC-V AUIPC lifting with base_vaddr
+        let mut rv_auipc = Vec::new();
+        rv_auipc.extend_from_slice(&0x0000_1517u32.to_le_bytes()); // auipc x10, 0x1000
+        rv_auipc.extend_from_slice(&0x0000_8067u32.to_le_bytes()); // ret
+        let rv_lifted = lift_riscv64_bytes_to_lean_at(&rv_auipc, 0x4000);
+        assert_eq!(rv_lifted, vec![".auipc .x10 20480#64", ".ret"]);
+
+        // 3. 2-register struct parameter + 2-register struct return across SysV, AAPCS64, LP64
+        let cap_contract = ContractSpec {
+            function: String::from("attenuate_cap"),
+            params: BTreeMap::from([
+                (
+                    String::from("cap"),
+                    String::from("{ rights: u64, badge: u64 }"),
+                ),
+                (String::from("mask"), String::from("u64")),
+            ]),
+            requires_expr: String::from("cap.rights <= 255 && mask <= 255"),
+            ensures_expr: String::from(
+                "result.rights == (cap.rights & mask) && result.badge == cap.badge",
+            ),
+        };
+        let mk_ctx = |lang: &str| VerifyRequestContext {
+            language: String::from(lang),
+            entry_file: std::path::PathBuf::from("dummy.elf"),
+            function_name: String::from("attenuate_cap"),
+            contract: cap_contract.clone(),
+            param_order: vec![String::from("cap"), String::from("mask")],
+            return_type: String::from("{ rights: u64, badge: u64 }"),
+            strict_spec: true,
+            unwind: 16,
+            lean_model_path: None,
+            theorem_name: None,
+            v4_spec_path: None,
+            v4_spec_sha256: None,
+            v4_proof_path: None,
+            v4_auto: true,
+            x86_lean_pkg_dir: None,
+            binary_artifact: None,
+            limits: RunnerLimits::default(),
+        };
+
+        // x86_64: mov rax, rdi; and rax, rdx; mov rdx, rsi; ret
+        let x86_cap = [0x48, 0x89, 0xf8, 0x48, 0x21, 0xd0, 0x48, 0x89, 0xf2, 0xc3];
+        let elf_x86 = build_minimal_elf64_arch(62, "attenuate_cap", &x86_cap);
+        let (drv_x86, _, _, _) =
+            synthesize_auto_v4_lean_driver(&elf_x86, &mk_ctx("x86-elf-v4")).unwrap();
+        assert!(drv_x86.contains("CellProofX86.runSysVPair3 extractedProg"));
+        assert!(drv_x86.contains("(cap__rights cap__badge mask : BitVec 64)"));
+        assert!(drv_x86.contains("__out.2.1"));
+        assert!(drv_x86.contains("__out.2.2"));
+
+        // aarch64: and x0, x0, x2; ret (badge already in x1!)
+        let mut arm_cap = Vec::new();
+        arm_cap.extend_from_slice(&0x8a02_0000u32.to_le_bytes()); // and x0, x0, x2
+        arm_cap.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
+        let elf_arm = build_minimal_elf64_arch(183, "attenuate_cap", &arm_cap);
+        let (drv_arm, _, _, _) =
+            synthesize_auto_v4_lean_driver(&elf_arm, &mk_ctx("arm64-v4")).unwrap();
+        assert!(drv_arm.contains("CellProofArm64.runAapcsPair3 extractedProg"));
+
+        // riscv64: and a0, a0, a2; ret (badge already in a1!)
+        let mut rv_cap = Vec::new();
+        rv_cap.extend_from_slice(&0x00c5_7533u32.to_le_bytes()); // and x10, x10, x12
+        rv_cap.extend_from_slice(&0x0000_8067u32.to_le_bytes()); // ret
+        let elf_rv = build_minimal_elf64_arch(243, "attenuate_cap", &rv_cap);
+        let (drv_rv, _, _, _) =
+            synthesize_auto_v4_lean_driver(&elf_rv, &mk_ctx("riscv64-elf-v4")).unwrap();
+        assert!(drv_rv.contains("CellProofRiscv64.runLp64Pair3 extractedProg"));
+
+        // 4. High arity (5-arg SysV + 6-arg AAPCS6 + bool param) and fail-closed Option<u64>
+        let mut ctx5 = mk_ctx("x86-elf-v4");
+        ctx5.return_type = String::from("u64");
+        ctx5.param_order = vec![
+            String::from("a"),
+            String::from("b"),
+            String::from("c"),
+            String::from("d"),
+            String::from("flag"),
+        ];
+        ctx5.contract.params = BTreeMap::from([
+            (String::from("a"), String::from("u64")),
+            (String::from("b"), String::from("u64")),
+            (String::from("c"), String::from("u64")),
+            (String::from("d"), String::from("u64")),
+            (String::from("flag"), String::from("bool")),
+        ]);
+        ctx5.contract.requires_expr = String::from("a < 100");
+        ctx5.contract.ensures_expr = String::from("flag ==> result == a");
+        let (drv5, _, _, _) = synthesize_auto_v4_lean_driver(&elf_x86, &ctx5).unwrap();
+        assert!(drv5.contains("CellProofX86.runSysV5 extractedProg"));
+        assert!(drv5.contains("((flag == 0#64) || (flag == 1#64))"));
+        assert!(drv5.contains("((flag) != 0#64)"));
+
+        let mut ctx6 = ctx5.clone();
+        ctx6.language = String::from("arm64-v4");
+        ctx6.param_order.push(String::from("e"));
+        ctx6.contract
+            .params
+            .insert(String::from("e"), String::from("u64"));
+        let (drv6, _, _, _) = synthesize_auto_v4_lean_driver(&elf_arm, &ctx6).unwrap();
+        assert!(drv6.contains("CellProofArm64.runAapcs6 extractedProg"));
+
+        // Option<u64> must fail closed in V4 auto
+        let mut ctx_opt = ctx5;
+        ctx_opt.return_type = String::from("Option<u64>");
+        let opt_err = synthesize_auto_v4_lean_driver(&elf_x86, &ctx_opt).unwrap_err();
+        assert!(opt_err.contains("Option/Result"));
     }
 }

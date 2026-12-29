@@ -12,9 +12,29 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features
+      - name: Dogfood CellOS reference verification suite & gates
+        run: |
+          cp -r examples/cellos-reference /tmp/cellos-ref-ci
+          cargo run --all-features -- check --root /tmp/cellos-ref-ci -j 4 --json
+          cargo run --all-features -- gate stop --root /tmp/cellos-ref-ci --require V2
+          cargo run --all-features -- gate pre-commit --root /tmp/cellos-ref-ci --require V2
       - run: cargo check -p cellproof-core --no-default-features --target riscv64gc-unknown-none-elf
       - run: cargo check -p cellproof-core --no-default-features --features signing --target riscv64gc-unknown-none-elf
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
+
+  lean-v4:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install elan
+        run: |
+          curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Build CellProofX86, CellProofArm64 & CellProofRiscv64
+        run: |
+          (cd lean/cellproof-x86 && lake build)
+          (cd lean/cellproof-arm64 && lake build)
+          (cd lean/cellproof-riscv64 && lake build)
 
   cross-host:
     strategy:

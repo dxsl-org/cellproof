@@ -14,6 +14,7 @@ pub mod binary_verify;
 pub mod bundle_guard;
 pub mod cegis;
 pub mod compiler;
+pub mod diff_fuzz;
 pub mod freshness;
 pub mod lean_replay;
 pub mod manual_fallback;

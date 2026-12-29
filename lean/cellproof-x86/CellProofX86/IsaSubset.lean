@@ -5,7 +5,7 @@
   Any unmodeled opcode, out-of-bounds memory access, or stack underflow/overflow fails closed
   to `(false, 0#64)`.
 
-  Soundness rules (Tier-0 hardening, see `docs/cellproof/THREAT_MODEL.md`):
+  Soundness rules (Tier-0 hardening, see `docs/THREAT_MODEL.md`):
   * The entry state is universally quantified by `SysVAbi.runSysV*` — no register or flag is
     assumed to be zero.
   * `shl`/`shr` update RFLAGS as the Intel SDM defines; flags the SDM leaves undefined come
@@ -357,5 +357,104 @@ inductive Instr where
         bif s.stack.isEmpty && calleeSavedPreserved entry s then (true, s.rax) else (false, 0#64)
       | .unsupported _ =>
         (false, 0#64)
+
+/-- Execute up to `fuel` steps starting at `pc`, returning `(ok, rax, rdx)` for 2-register
+    System V AMD64 aggregate (`<= 16` byte struct / tuple) returns. Fails closed on trap/unsupported. -/
+@[simp] def stepProgPair (prog : List Instr) (entry : MachineState) :
+    Nat → Nat → MachineState → Bool × BitVec 64 × BitVec 64
+  | 0, _, _ => (false, 0#64, 0#64)
+  | fuel + 1, pc, s =>
+    match fetchInstr prog pc with
+    | none => (false, 0#64, 0#64)
+    | some ins =>
+      bif writesRsp ins then (false, 0#64, 0#64) else
+      match ins with
+      | .nop => stepProgPair prog entry fuel (pc + 1) s
+      | .mov w dst src =>
+        stepProgPair prog entry fuel (pc + 1) (s.setReg w dst (evalOp s w src))
+      | .movzx dstW srcW dst src =>
+        stepProgPair prog entry fuel (pc + 1) (s.setReg dstW dst (maskByWidth srcW (s.getReg src)))
+      | .lea w dst base idxOpt scale disp =>
+        let idxVal := match idxOpt with | none => 0#64 | some ir => (s.getReg ir) * scale
+        let addr := (s.getReg base) + idxVal + disp
+        stepProgPair prog entry fuel (pc + 1) (s.setReg w dst addr)
+      | .push src =>
+        if s.stack.length < 8 then
+          stepProgPair prog entry fuel (pc + 1)
+            { s with rsp := s.rsp - 8#64, stack := (s.getReg src) :: s.stack }
+        else
+          (false, 0#64, 0#64)
+      | .pop dst =>
+        match s.stack with
+        | [] => (false, 0#64, 0#64)
+        | top :: rest =>
+          let s1 := { s with rsp := s.rsp + 8#64, stack := rest }
+          stepProgPair prog entry fuel (pc + 1) (s1.setReg .w64 dst top)
+      | .loadByteChecked dst idx =>
+        match fetchByte s.memSlice idx with
+        | none => (false, 0#64, 0#64)
+        | some b => stepProgPair prog entry fuel (pc + 1) (s.setReg .w64 dst (b.zeroExtend 64))
+      | .not_ w dst =>
+        stepProgPair prog entry fuel (pc + 1) (s.setReg w dst (~~~(maskByWidth w (s.getReg dst))))
+      | .add w dst src =>
+        let p := addFlags w (evalOp s w (.reg dst)) (evalOp s w src)
+        stepProgPair prog entry fuel (pc + 1) (s.setRegFlags w dst p.1 p.2)
+      | .sub w dst src =>
+        let p := subFlags w (evalOp s w (.reg dst)) (evalOp s w src)
+        stepProgPair prog entry fuel (pc + 1) (s.setRegFlags w dst p.1 p.2)
+      | .and_ w dst src =>
+        let res := (evalOp s w (.reg dst)) &&& (evalOp s w src)
+        stepProgPair prog entry fuel (pc + 1) (s.setRegFlags w dst res (logicFlags w res))
+      | .or_ w dst src =>
+        let res := (evalOp s w (.reg dst)) ||| (evalOp s w src)
+        stepProgPair prog entry fuel (pc + 1) (s.setRegFlags w dst res (logicFlags w res))
+      | .xor_ w dst src =>
+        let res := (evalOp s w (.reg dst)) ^^^ (evalOp s w src)
+        stepProgPair prog entry fuel (pc + 1) (s.setRegFlags w dst res (logicFlags w res))
+      | .shl w dst amt =>
+        match w with
+        | .w8 => (false, 0#64, 0#64)
+        | _ =>
+          let v := evalOp s w (.reg dst)
+          let shift := amt &&& (if w == .w64 then 63#64 else 31#64)
+          let res := maskByWidth w (v <<< shift)
+          bif shift == 0#64 then stepProgPair prog entry fuel (pc + 1) (s.setReg w dst res)
+          else stepProgPair prog entry fuel (pc + 1) (s.setRegFlags w dst res (shlFlags w v shift res))
+      | .shr w dst amt =>
+        match w with
+        | .w8 => (false, 0#64, 0#64)
+        | _ =>
+          let v := evalOp s w (.reg dst)
+          let shift := amt &&& (if w == .w64 then 63#64 else 31#64)
+          let res := v >>> shift
+          bif shift == 0#64 then stepProgPair prog entry fuel (pc + 1) (s.setReg w dst res)
+          else stepProgPair prog entry fuel (pc + 1) (s.setRegFlags w dst res (shrFlags w v shift res))
+      | .cmp w lhs rhs =>
+        let p := subFlags w (evalOp s w (.reg lhs)) (evalOp s w rhs)
+        stepProgPair prog entry fuel (pc + 1) { s with flags := p.2 }
+      | .test w lhs rhs =>
+        let res := (evalOp s w (.reg lhs)) &&& (evalOp s w rhs)
+        stepProgPair prog entry fuel (pc + 1) { s with flags := logicFlags w res }
+      | .cmov cc w dst src =>
+        let chosen := bvMux64 (evalCond s.flags cc) (s.getReg src) (s.getReg dst)
+        stepProgPair prog entry fuel (pc + 1) (s.setReg w dst chosen)
+      | .setcc cc dst =>
+        let low := (BitVec.ofBool (evalCond s.flags cc)).zeroExtend 64
+        let kept := ((s.getReg dst) >>> 8#64) <<< 8#64
+        stepProgPair prog entry fuel (pc + 1) (s.setReg .w64 dst (kept ||| low))
+      | .jcc cc targetPc =>
+        bif evalCond s.flags cc then
+          stepProgPair prog entry fuel targetPc s
+        else
+          stepProgPair prog entry fuel (pc + 1) s
+      | .jmp targetPc =>
+        stepProgPair prog entry fuel targetPc s
+      | .ret =>
+        bif s.stack.isEmpty && calleeSavedPreserved entry s then
+          (true, s.rax, s.rdx)
+        else
+          (false, 0#64, 0#64)
+      | .unsupported _ =>
+        (false, 0#64, 0#64)
 
 end CellProofX86

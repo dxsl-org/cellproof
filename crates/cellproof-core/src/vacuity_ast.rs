@@ -376,11 +376,12 @@ impl Parser {
         } {
             self.next();
             let rhs = self.parse_bitor()?;
-            conjuncts.push(Expr::Binary(
-                op,
-                Box::new(cur.clone()),
-                Box::new(rhs.clone()),
-            ));
+            let cmp = if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
+                desugar_adt_cmp(op, cur.clone(), rhs.clone())?
+            } else {
+                Expr::Binary(op, Box::new(cur.clone()), Box::new(rhs.clone()))
+            };
+            conjuncts.push(cmp);
             cur = rhs;
         }
         if conjuncts.is_empty() {
@@ -501,17 +502,28 @@ impl Parser {
                             ));
                         }
                     };
-                    if field == "len" {
-                        if matches!(self.peek(), Some(Tok::LParen)) {
-                            self.next();
-                            if !matches!(self.next(), Some(Tok::RParen)) {
-                                return Err(String::from("expected ')' after '.len('"));
-                            }
+                    if matches!(
+                        field.as_str(),
+                        "len" | "is_some" | "is_none" | "is_ok" | "is_err" | "unwrap"
+                    ) && matches!(self.peek(), Some(Tok::LParen))
+                    {
+                        self.next();
+                        if !matches!(self.next(), Some(Tok::RParen)) {
+                            return Err(format!("expected ')' after '.{field}('"));
                         }
-                        expr = Expr::Call(String::from("len"), vec![expr]);
-                    } else {
-                        expr = project_field_expr(expr, &field)?;
                     }
+                    expr = match field.as_str() {
+                        "len" => Expr::Call(String::from("len"), vec![expr]),
+                        "is_none" => Expr::Unary(
+                            UnaryOp::Not,
+                            Box::new(project_field_expr(expr, "is_some")?),
+                        ),
+                        "is_err" => {
+                            Expr::Unary(UnaryOp::Not, Box::new(project_field_expr(expr, "is_ok")?))
+                        }
+                        "unwrap" | "ok" => project_field_expr(expr, "value")?,
+                        _ => project_field_expr(expr, &field)?,
+                    };
                 }
                 Some(Tok::LBracket) => {
                     self.next();
@@ -538,10 +550,23 @@ impl Parser {
                 if name == "false" || name == "False" {
                     return Ok(Expr::Bool(false));
                 }
+                if (name == "None" || name == "null") && !matches!(self.peek(), Some(Tok::LParen)) {
+                    return Ok(Expr::Call(String::from("None"), Vec::new()));
+                }
                 if matches!(self.peek(), Some(Tok::LParen)) {
                     if !matches!(
                         name.as_str(),
-                        "len" | "abs" | "min" | "max" | "old" | "index" | "forall" | "exists"
+                        "len"
+                            | "abs"
+                            | "min"
+                            | "max"
+                            | "old"
+                            | "index"
+                            | "forall"
+                            | "exists"
+                            | "Some"
+                            | "Ok"
+                            | "Err"
                     ) {
                         return Err(format!("disallowed call in contract predicate: {name}"));
                     }
@@ -569,8 +594,8 @@ impl Parser {
                         let idx = it.next().unwrap();
                         return Ok(make_index_expr(base, idx));
                     }
-                    if name == "old" && args.len() != 1 {
-                        return Err(String::from("old() requires exactly 1 argument"));
+                    if matches!(name.as_str(), "old" | "Some" | "Ok" | "Err") && args.len() != 1 {
+                        return Err(format!("{name}() requires exactly 1 argument"));
                     }
                     Ok(Expr::Call(name, args))
                 } else {
@@ -597,6 +622,93 @@ fn eval_const_int(expr: &Expr) -> Option<i128> {
         Expr::Binary(BinaryOp::Sub, l, r) => eval_const_int(l)?.checked_sub(eval_const_int(r)?),
         Expr::Binary(BinaryOp::Mul, l, r) => eval_const_int(l)?.checked_mul(eval_const_int(r)?),
         _ => None,
+    }
+}
+
+fn desugar_adt_cmp(op: BinaryOp, lhs: Expr, rhs: Expr) -> Result<Expr, String> {
+    let is_ctor = |e: &Expr| {
+        matches!(
+            e,
+            Expr::Call(name, _) if matches!(name.as_str(), "None" | "Some" | "Ok" | "Err")
+        )
+    };
+    let (base, ctor, args) = if is_ctor(&rhs) {
+        let Expr::Call(c, a) = rhs else {
+            unreachable!()
+        };
+        (lhs, c, a)
+    } else if is_ctor(&lhs) {
+        let Expr::Call(c, a) = lhs else {
+            unreachable!()
+        };
+        (rhs, c, a)
+    } else {
+        return Ok(Expr::Binary(op, Box::new(lhs), Box::new(rhs)));
+    };
+
+    let eq_expr = match ctor.as_str() {
+        "None" => {
+            let is_some = project_field_expr(base, "is_some")?;
+            Expr::Unary(UnaryOp::Not, Box::new(is_some))
+        }
+        "Some" => {
+            let val_arg = args
+                .into_iter()
+                .next()
+                .ok_or_else(|| String::from("Some() requires 1 argument"))?;
+            let is_some = project_field_expr(base.clone(), "is_some")?;
+            let val_field = project_field_expr(base, "value")?;
+            Expr::Binary(
+                BinaryOp::And,
+                Box::new(is_some),
+                Box::new(Expr::Binary(
+                    BinaryOp::Eq,
+                    Box::new(val_field),
+                    Box::new(val_arg),
+                )),
+            )
+        }
+        "Ok" => {
+            let val_arg = args
+                .into_iter()
+                .next()
+                .ok_or_else(|| String::from("Ok() requires 1 argument"))?;
+            let is_ok = project_field_expr(base.clone(), "is_ok")?;
+            let val_field = project_field_expr(base, "value")?;
+            Expr::Binary(
+                BinaryOp::And,
+                Box::new(is_ok),
+                Box::new(Expr::Binary(
+                    BinaryOp::Eq,
+                    Box::new(val_field),
+                    Box::new(val_arg),
+                )),
+            )
+        }
+        "Err" => {
+            let err_arg = args
+                .into_iter()
+                .next()
+                .ok_or_else(|| String::from("Err() requires 1 argument"))?;
+            let is_ok = project_field_expr(base.clone(), "is_ok")?;
+            let is_err = Expr::Unary(UnaryOp::Not, Box::new(is_ok));
+            let err_field = project_field_expr(base, "err")?;
+            Expr::Binary(
+                BinaryOp::And,
+                Box::new(is_err),
+                Box::new(Expr::Binary(
+                    BinaryOp::Eq,
+                    Box::new(err_field),
+                    Box::new(err_arg),
+                )),
+            )
+        }
+        _ => unreachable!(),
+    };
+    if op == BinaryOp::Ne {
+        Ok(Expr::Unary(UnaryOp::Not, Box::new(eq_expr)))
+    } else {
+        Ok(eq_expr)
     }
 }
 
@@ -910,6 +1022,31 @@ pub enum CompositeType {
         mutable: bool,
     },
     Tuple(Vec<String>),
+    Option(String),
+    Result {
+        ok: String,
+        err: String,
+    },
+}
+
+fn split_top_level_type_pair(body: &str) -> Option<(&str, &str)> {
+    let mut depth = 0usize;
+    for (idx, ch) in body.char_indices() {
+        match ch {
+            '<' | '(' | '[' | '{' => depth += 1,
+            '>' | ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                let left = body[..idx].trim();
+                let right = body[idx + 1..].trim();
+                if !left.is_empty() && !right.is_empty() {
+                    return Some((left, right));
+                }
+                return None;
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Returns `true` if a `.spec.toml` type annotation designates a mutable reference or pointer
@@ -943,6 +1080,32 @@ fn strip_ptr_or_ref_prefix(raw: &str) -> (&str, bool) {
 pub fn parse_composite_type(type_name: &str) -> Option<CompositeType> {
     let raw = type_name.trim();
     let (inner, mutable) = strip_ptr_or_ref_prefix(raw);
+
+    if !mutable {
+        if let Some(opt_inner) = inner.strip_prefix('?') {
+            let t = opt_inner.trim();
+            if !t.is_empty() {
+                return Some(CompositeType::Option(String::from(t)));
+            }
+            return None;
+        }
+        let lower = inner.to_ascii_lowercase();
+        if lower.starts_with("option<") && inner.ends_with('>') {
+            let t = inner[7..inner.len() - 1].trim();
+            if !t.is_empty() {
+                return Some(CompositeType::Option(String::from(t)));
+            }
+            return None;
+        }
+        if lower.starts_with("result<") && inner.ends_with('>') {
+            let body = &inner[7..inner.len() - 1];
+            let (ok, err) = split_top_level_type_pair(body)?;
+            return Some(CompositeType::Result {
+                ok: String::from(ok),
+                err: String::from(err),
+            });
+        }
+    }
 
     if inner.starts_with('[') && inner.ends_with(']') {
         let body = &inner[1..inner.len() - 1];
@@ -1031,6 +1194,15 @@ pub fn expand_named_type(prefix: &str, type_name: &str, out: &mut BTreeMap<Strin
             for (idx, ety) in elems.into_iter().enumerate() {
                 expand_named_type(&format!("{prefix}.{idx}"), &ety, out);
             }
+        }
+        Some(CompositeType::Option(inner_ty)) => {
+            out.insert(format!("{prefix}.is_some"), String::from("bool"));
+            expand_named_type(&format!("{prefix}.value"), &inner_ty, out);
+        }
+        Some(CompositeType::Result { ok, err }) => {
+            out.insert(format!("{prefix}.is_ok"), String::from("bool"));
+            expand_named_type(&format!("{prefix}.value"), &ok, out);
+            expand_named_type(&format!("{prefix}.err"), &err, out);
         }
         None => {
             out.insert(String::from(prefix), String::from(type_name.trim()));
@@ -1580,5 +1752,48 @@ mod tests {
         env.insert(String::from("old::bal"), Val::Int(10));
         env.insert(String::from("bal"), Val::Int(99));
         assert_eq!(eval_expr(&ast, &env).unwrap(), Val::Bool(true));
+
+        // Option<T> / Zig ?T / Result<T, E> ADT expansion and predicate desugaring
+        assert_eq!(
+            parse_composite_type("Option<u64>"),
+            Some(CompositeType::Option(String::from("u64")))
+        );
+        assert_eq!(
+            parse_composite_type("?u64"),
+            Some(CompositeType::Option(String::from("u64")))
+        );
+        assert_eq!(
+            parse_composite_type("Result<u64, u32>"),
+            Some(CompositeType::Result {
+                ok: String::from("u64"),
+                err: String::from("u32"),
+            })
+        );
+        let mut adt_exp = BTreeMap::new();
+        expand_named_type("opt", "Option<u64>", &mut adt_exp);
+        expand_named_type("res", "Result<u64, u32>", &mut adt_exp);
+        assert_eq!(adt_exp.get("opt.is_some").map(String::as_str), Some("bool"));
+        assert_eq!(adt_exp.get("opt.value").map(String::as_str), Some("u64"));
+        assert_eq!(adt_exp.get("res.is_ok").map(String::as_str), Some("bool"));
+        assert_eq!(adt_exp.get("res.value").map(String::as_str), Some("u64"));
+        assert_eq!(adt_exp.get("res.err").map(String::as_str), Some("u32"));
+
+        let opt_ast = parse_predicate(
+            "opt == Some(42) && opt.is_some() && !opt.is_none() && opt.unwrap() == 42",
+        )
+        .unwrap();
+        let mut opt_env = BTreeMap::new();
+        opt_env.insert(String::from("opt.is_some"), Val::Bool(true));
+        opt_env.insert(String::from("opt.value"), Val::Int(42));
+        assert_eq!(eval_expr(&opt_ast, &opt_env).unwrap(), Val::Bool(true));
+
+        let res_ast =
+            parse_predicate("res == Err(7) && res.is_err() && res != Ok(7) && res.err == 7")
+                .unwrap();
+        let mut res_env = BTreeMap::new();
+        res_env.insert(String::from("res.is_ok"), Val::Bool(false));
+        res_env.insert(String::from("res.value"), Val::Int(0));
+        res_env.insert(String::from("res.err"), Val::Int(7));
+        assert_eq!(eval_expr(&res_ast, &res_env).unwrap(), Val::Bool(true));
     }
 }

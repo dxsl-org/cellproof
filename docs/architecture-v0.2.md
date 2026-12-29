@@ -226,3 +226,33 @@ Phase 1 closes six soundness and production-readiness gaps identified during the
    - Refactored `binary_verify/` (`mod`, `decoders`, `sim`, `tests`) and `source_qfbv/` (`mod`, `parser`, `exec`, `tests`) into cohesive submodules.
 5. **CellOS Reference Verification Suite & Incremental `--watch` (`v0.10.0`):**
    - Added `examples/cellos-reference/` (4-language verified workspace with Ed25519-signed `spec.lock`) and zero-dependency Merkle-fingerprint polling in `cellproof check --watch [--poll-ms 500] [--max-cycles N]`.
+
+---
+
+## 13. v0.11.0 Phase-9 — Protocol Crypto Closure, MCP Confinement & Parity, Receipt Lock-Binding & CI Hardening
+
+1. **Full-Payload `CPW1` HMAC-SHA256 Authentication (`crates/cellproof-core/src/wire.rs`, `daemon.rs`, `daemon_client.rs`, `cmd_build.rs`):**
+   - Added `#![no_std]` full-payload `sign_worker_hmac` / `verify_worker_hmac` on `VerifyJobReply` (`CPW1-VERIFY-REPLY-V2\0`) and `BuildJobReply` (`CPW1-BUILD-REPLY-V2\0`) while preserving frozen wire layouts.
+   - `Cpw1Client` enforces reply `job_id`, constant-time HMAC verification (`--worker-key` / `CELLPROOF_WORKER_KEY`), and `artifact_bytes` SHA-256 integrity; `daemon` validates `source_bundle_sha256` and propagates `"strict_spec"` from `CPW1` JSON bundles.
+2. **`cellproof receipt --lock` Spec-Binding (`crates/cellproof-cli/src/cmd_receipt.rs`):**
+   - Rejects unpinned JSON `ProofReceipt`s and stale/rotated `CPRF` v1/v2 PCE binaries with `UnpinnedSpec` whenever their spec digest/path is absent from the active signed `spec.lock`.
+3. **Host-Pinned MCP Workspace Confinement & 8-Tool Parity (`crates/cellproof-cli/src/mcp.rs`):**
+   - Added `resolve_confined_path` (lexical traversal/absolute refusal + canonical symlink escape check), expanded forbidden override blocking, and exposed 8 host-pinned read/verify/diagnose tools (`proof_scan`, `proof_verify`, `proof_check_receipt`, `proof_explain_spec`, `proof_check`, `proof_cegis_diagnose`, `proof_infer_spec`, `proof_inspect_bin`).
+4. **Security Threat Model & CI/Release Hardening (`docs/THREAT_MODEL.md`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`):**
+   - Authored `docs/THREAT_MODEL.md`, replaced retired `macos-13` with `macos-14` cross-build + host `inspect-bin` audit in `release.yml`, and added `examples/cellos-reference` dogfood checks plus a `lean-v4` `lake build` CI job for `CellProofX86`, `CellProofArm64`, and `CellProofRiscv64`.
+
+---
+
+## 14. v0.12.0 Phase-10 — Incremental CDCL, `Option`/`Result`/Enum Verification, Lean V4 & `--v4-auto` Parity, and Tri-Arch Differential Fuzzing
+
+1. **Incremental Assumption-Based CDCL & Multi-Query Reuse (`crates/cellproof-engine/src/qfbv_solver.rs`, `vacuity_smt.rs`):**
+   - Implemented `CdclSolver::solve_with_assumptions` and `BvSolver::solve_with_assumptions` with level-0 `cancel_until(0)` guard in `add_clause`, retaining learnt clauses across sequential queries.
+   - Rewrote `check_weak_spec_qfbv` to reuse one `BvSolver` across all candidate constants (including `Option`/`Result` shapes) and added offline `explain_spec_witnesses_qfbv` blocking-clause witness enumeration.
+2. **Algebraic Types & Enums (`crates/cellproof-core/src/vacuity_ast.rs`, `crates/cellproof-engine/src/source_qfbv/*`, `binary_verify/mod.rs`):**
+   - Added `CompositeType::Option` and `CompositeType::Result` (`Option<T>`, `?T`, `Result<T, E>`), predicate desugaring (`Some`/`None`/`null`/`Ok`/`Err`, `.is_some()`/`.is_ok()`/`.unwrap()`/`.ok`), and offline `V2` symbolic execution for Rust `Option`/`Result`/`match`/`if let`/`?`/`.unwrap()`/`.unwrap_or()`, Zig `?T`/`null`/`orelse`/`if (opt) |v|`/.?/`.variant`, and Rust/Zig/C/C++ integer `enum`s.
+   - Binary layers (`binary_verify/mod.rs`, `x86_elf_v4.rs`) fail closed on `Option`/`Result` due to unspecified `#[repr(Rust)]` ABI layouts.
+3. **Lean 4 V4 Package & `--v4-auto` Parity (`lean/cellproof-{x86,arm64,riscv64}`, `crates/cellproof-engine/src/adapters/x86_elf_v4.rs`):**
+   - Added `stepProgPair` and full ABI register arities across `CellProofX86` (`0..=6` SysV, `0..=4` Win64), `CellProofArm64` (`0..=8` AAPCS64 + expanded ISA: `movn`/`movk`/`mvn`/`bic`/`orn`/`eon`/`ands`/`tst`/`mul`/`udiv`/`sdiv`/`lsl`/`lsr`/`asr`/`csinc`/`csinv`/`csneg`/`cbz`/`cbnz`, width-aware `subFlags`), and `CellProofRiscv64` (`0..=8` LP64 + `auipc`).
+   - Upgraded `synthesize_auto_v4_lean_driver` for 2-register immutable structs/tuples, `bool` ABI constraints, and full register arities, and fixed an AArch64 `LSRV`/`ASRV` decode mask bug (`0x7fe0_fc00` -> `0x7fe0_f000`) in `binary_verify/decoders.rs`.
+4. **Deterministic Differential Fuzzing (`crates/cellproof-engine/src/diff_fuzz.rs`):**
+   - Added `run_qfbv_bitblaster_differential_fuzz` (256 cases across `8/16/32/64` bits), `run_incremental_cdcl_differential_fuzz` (480 incremental vs standalone queries), and `run_tri_arch_lifter_differential_fuzz` (72 compiled `x86_64`/`aarch64`/`riscv64` binaries across `simulate_raw_machine_code`, offline `B2` `V3` proofs, mutation refutation, and Lean `V4` lifting).
