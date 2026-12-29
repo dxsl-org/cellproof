@@ -12,23 +12,56 @@ use std::time::{Duration, Instant};
 use super::{CommandRunner, CommandSpec, RunOutcome, RunStatus, RunnerLimits};
 
 /// Sensitive env vars are NEVER inherited; only this minimal allowlist is forwarded.
+/// Matched case-insensitively to preserve Windows OS & MSVC/SDK discovery variables.
 const ENV_ALLOWLIST: &[&str] = &[
     "HOME",
     "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
     "TMPDIR",
     "TEMP",
     "TMP",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "SYSTEMDRIVE",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+    "COMMONPROGRAMFILES",
+    "COMMONPROGRAMFILES(X86)",
+    "COMMONPROGRAMW6432",
+    "PROCESSOR_ARCHITECTURE",
+    "PROCESSOR_IDENTIFIER",
+    "NUMBER_OF_PROCESSORS",
+    "VSINSTALLDIR",
+    "VCINSTALLDIR",
+    "VCTOOLSINSTALLDIR",
+    "VCTOOLSVERSION",
+    "VSCMD_ARG_TGT_ARCH",
+    "VSCMD_ARG_HOST_ARCH",
+    "WINDOWSSDKDIR",
+    "WINDOWSSDKVERSION",
+    "WINDOWSSDKLIBVERSION",
+    "UNIVERSALCRTSDKDIR",
+    "UCRTVERSION",
+    "LIB",
+    "LIBPATH",
+    "INCLUDE",
+    "EXTERNAL_INCLUDE",
     "RUSTUP_HOME",
     "CARGO_HOME",
     "RUSTUP_TOOLCHAIN",
     "ELAN_HOME",
     "LEAN_PATH",
-    "SYSTEMROOT",
-    "WINDIR",
-    "COMSPEC",
     "CELLPROOF_TOOLCHAIN_DIR",
     "ZIG_GLOBAL_CACHE_DIR",
     "ZIG_LOCAL_CACHE_DIR",
+    "SDKROOT",
 ];
 
 #[derive(Clone, Debug, Default)]
@@ -81,19 +114,30 @@ impl LocalSandboxedRunner {
         extra: &BTreeMap<String, String>,
     ) -> BTreeMap<String, String> {
         let mut env = BTreeMap::new();
-        for &key in ENV_ALLOWLIST {
-            if let Ok(val) = std::env::var(key) {
-                env.insert(String::from(key), val);
+        for (k, v) in std::env::vars() {
+            if ENV_ALLOWLIST
+                .iter()
+                .any(|allowed| k.eq_ignore_ascii_case(allowed))
+            {
+                env.insert(k, v);
             }
         }
         let mut path_entries: Vec<PathBuf> = self.extra_path_dirs.clone();
+        let mut deferred_git_usr_bin: Vec<PathBuf> = Vec::new();
         if let Some(existing) = std::env::var_os("PATH") {
             for p in std::env::split_paths(&existing) {
-                if !path_entries.contains(&p) {
+                if path_entries.contains(&p) || deferred_git_usr_bin.contains(&p) {
+                    continue;
+                }
+                let norm = p.to_string_lossy().to_ascii_lowercase().replace('\\', "/");
+                if norm.trim_end_matches('/').ends_with("/git/usr/bin") {
+                    deferred_git_usr_bin.push(p);
+                } else {
                     path_entries.push(p);
                 }
             }
         }
+        path_entries.extend(deferred_git_usr_bin);
         if let Ok(joined) = std::env::join_paths(&path_entries) {
             env.insert(String::from("PATH"), joined.to_string_lossy().into_owned());
         }

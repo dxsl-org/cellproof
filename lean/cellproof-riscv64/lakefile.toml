@@ -1,5 +1,5 @@
 name = "cellproof-riscv64"
-version = "0.12.0"
+version = "0.12.1"
 defaultTargets = ["CellProofRiscv64"]
 
 [[lean_lib]]

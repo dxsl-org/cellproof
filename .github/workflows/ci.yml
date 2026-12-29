@@ -40,9 +40,25 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --workspace --all-features
+
+  macos-cross:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: mlugg/setup-zig@v2
+      - uses: taiki-e/install-action@cargo-zigbuild
+      - name: Cross-compile & self-audit macOS arm64 + x86_64 Mach-O binaries
+        run: |
+          cargo zigbuild --all-features --target aarch64-apple-darwin
+          cargo zigbuild --all-features --target x86_64-apple-darwin
+          cargo run --all-features -- inspect-bin target/aarch64-apple-darwin/debug/cellproof --target aarch64-apple-darwin --json
+          cargo run --all-features -- inspect-bin target/x86_64-apple-darwin/debug/cellproof --target x86_64-apple-darwin --json

@@ -628,6 +628,26 @@ pub fn plan_compile_command(
                         ));
                     }
                 }
+                if is_host && backend == CompilerBackend::Auto && runner.tool_available("gcc") {
+                    let mut args = vec![String::from("-std=c11"), String::from("-O1")];
+                    if is_shared_lib {
+                        args.push(String::from("-shared"));
+                        if target.expected_format() == BinaryFormat::Elf64 {
+                            args.push(String::from("-fPIC"));
+                        }
+                        if target.os == TargetOs::Windows {
+                            args.push(String::from("-Wl,--export-all-symbols"));
+                        }
+                    }
+                    args.extend(sources.clone());
+                    args.push(String::from("-o"));
+                    args.push(out_s.clone());
+                    return Ok((
+                        CommandSpec::new("gcc", args),
+                        String::from("gcc(non-llvm)"),
+                        true,
+                    ));
+                }
                 if matches!(backend, CompilerBackend::Auto | CompilerBackend::ZigNative)
                     && runner.tool_available("zig")
                 {
@@ -658,23 +678,6 @@ pub fn plan_compile_command(
                         .with_env("ZIG_LOCAL_CACHE_DIR", cache_s.clone())
                         .with_env("ZIG_GLOBAL_CACHE_DIR", cache_s);
                     return Ok((spec, String::from("zig-aro(no-llvm)"), true));
-                }
-                if is_host && backend == CompilerBackend::Auto && runner.tool_available("gcc") {
-                    let mut args = vec![String::from("-std=c11"), String::from("-O1")];
-                    if is_shared_lib {
-                        args.push(String::from("-shared"));
-                        if target.expected_format() == BinaryFormat::Elf64 {
-                            args.push(String::from("-fPIC"));
-                        }
-                    }
-                    args.extend(sources.clone());
-                    args.push(String::from("-o"));
-                    args.push(out_s.clone());
-                    return Ok((
-                        CommandSpec::new("gcc", args),
-                        String::from("gcc(non-llvm)"),
-                        true,
-                    ));
                 }
                 if strict_zero_llvm || backend.is_zero_llvm() {
                     return Err(format!(
@@ -766,6 +769,9 @@ pub fn plan_compile_command(
                         args.push(String::from("-shared"));
                         if target.expected_format() == BinaryFormat::Elf64 {
                             args.push(String::from("-fPIC"));
+                        }
+                        if target.os == TargetOs::Windows {
+                            args.push(String::from("-Wl,--export-all-symbols"));
                         }
                     }
                     args.extend(sources);
@@ -1757,7 +1763,7 @@ mod tests {
             let c_src = tmp.path().join("add_one.c");
             std::fs::write(
                 &c_src,
-                "#include <stdint.h>\nuint64_t add_one(uint64_t x) { return x + 1; }\n",
+                "#include <stdint.h>\n#ifdef _WIN32\n__declspec(dllexport)\n#endif\nuint64_t add_one(uint64_t x) { return x + 1; }\n",
             )
             .unwrap();
             let (rep, receipt) = build_and_verify(

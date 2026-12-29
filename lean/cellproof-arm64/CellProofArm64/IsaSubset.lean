@@ -136,12 +136,12 @@ inductive Instr where
   | sdivReg (w : Width) (dst : Reg) (rn : Reg) (rm : Reg)
   | cmpReg (w : Width) (rn : Reg) (rm : Reg)
   | cmpImm (w : Width) (rn : Reg) (imm : BitVec 64)
-  | csel (cc : Cond) (w : Width) (dst : Reg) (rn : Reg) (rm : Reg)
-  | csinc (cc : Cond) (w : Width) (dst : Reg) (rn : Reg) (rm : Reg)
-  | csinv (cc : Cond) (w : Width) (dst : Reg) (rn : Reg) (rm : Reg)
-  | csneg (cc : Cond) (w : Width) (dst : Reg) (rn : Reg) (rm : Reg)
+  | csel (cnd : Cond) (w : Width) (dst : Reg) (rn : Reg) (rm : Reg)
+  | csinc (cnd : Cond) (w : Width) (dst : Reg) (rn : Reg) (rm : Reg)
+  | csinv (cnd : Cond) (w : Width) (dst : Reg) (rn : Reg) (rm : Reg)
+  | csneg (cnd : Cond) (w : Width) (dst : Reg) (rn : Reg) (rm : Reg)
   | b (targetPc : Nat)
-  | bcond (cc : Cond) (targetPc : Nat)
+  | bcond (cnd : Cond) (targetPc : Nat)
   | cbz (w : Width) (rt : Reg) (targetPc : Nat)
   | cbnz (w : Width) (rt : Reg) (targetPc : Nat)
   | ret
@@ -236,21 +236,21 @@ inductive Instr where
       | .cmpImm w rn imm =>
         let p := subFlags w (s.get rn) imm
         stepProg prog entry fuel (pc + 1) { s with flags := p.2 }
-      | .csel cc w dst rn rm =>
-        let v := if evalCond s.flags cc then s.get rn else s.get rm
+      | .csel cnd w dst rn rm =>
+        let v := if evalCond s.flags cnd then s.get rn else s.get rm
         stepProg prog entry fuel (pc + 1) (s.set w dst v)
-      | .csinc cc w dst rn rm =>
-        let v := if evalCond s.flags cc then s.get rn else s.get rm + 1#64
+      | .csinc cnd w dst rn rm =>
+        let v := if evalCond s.flags cnd then s.get rn else s.get rm + 1#64
         stepProg prog entry fuel (pc + 1) (s.set w dst v)
-      | .csinv cc w dst rn rm =>
-        let v := if evalCond s.flags cc then s.get rn else ~~~(s.get rm)
+      | .csinv cnd w dst rn rm =>
+        let v := if evalCond s.flags cnd then s.get rn else ~~~(s.get rm)
         stepProg prog entry fuel (pc + 1) (s.set w dst v)
-      | .csneg cc w dst rn rm =>
-        let v := if evalCond s.flags cc then s.get rn else -(s.get rm)
+      | .csneg cnd w dst rn rm =>
+        let v := if evalCond s.flags cnd then s.get rn else -(s.get rm)
         stepProg prog entry fuel (pc + 1) (s.set w dst v)
       | .b tgt => stepProg prog entry fuel tgt s
-      | .bcond cc tgt =>
-        if evalCond s.flags cc then stepProg prog entry fuel tgt s
+      | .bcond cnd tgt =>
+        if evalCond s.flags cnd then stepProg prog entry fuel tgt s
         else stepProg prog entry fuel (pc + 1) s
       | .cbz w rt tgt =>
         if maskW w (s.get rt) == 0#64 then stepProg prog entry fuel tgt s
@@ -339,21 +339,21 @@ inductive Instr where
       | .cmpImm w rn imm =>
         let p := subFlags w (s.get rn) imm
         stepProgPair prog entry fuel (pc + 1) { s with flags := p.2 }
-      | .csel cc w dst rn rm =>
-        let v := if evalCond s.flags cc then s.get rn else s.get rm
+      | .csel cnd w dst rn rm =>
+        let v := if evalCond s.flags cnd then s.get rn else s.get rm
         stepProgPair prog entry fuel (pc + 1) (s.set w dst v)
-      | .csinc cc w dst rn rm =>
-        let v := if evalCond s.flags cc then s.get rn else s.get rm + 1#64
+      | .csinc cnd w dst rn rm =>
+        let v := if evalCond s.flags cnd then s.get rn else s.get rm + 1#64
         stepProgPair prog entry fuel (pc + 1) (s.set w dst v)
-      | .csinv cc w dst rn rm =>
-        let v := if evalCond s.flags cc then s.get rn else ~~~(s.get rm)
+      | .csinv cnd w dst rn rm =>
+        let v := if evalCond s.flags cnd then s.get rn else ~~~(s.get rm)
         stepProgPair prog entry fuel (pc + 1) (s.set w dst v)
-      | .csneg cc w dst rn rm =>
-        let v := if evalCond s.flags cc then s.get rn else -(s.get rm)
+      | .csneg cnd w dst rn rm =>
+        let v := if evalCond s.flags cnd then s.get rn else -(s.get rm)
         stepProgPair prog entry fuel (pc + 1) (s.set w dst v)
       | .b tgt => stepProgPair prog entry fuel tgt s
-      | .bcond cc tgt =>
-        if evalCond s.flags cc then stepProgPair prog entry fuel tgt s
+      | .bcond cnd tgt =>
+        if evalCond s.flags cnd then stepProgPair prog entry fuel tgt s
         else stepProgPair prog entry fuel (pc + 1) s
       | .cbz w rt tgt =>
         if maskW w (s.get rt) == 0#64 then stepProgPair prog entry fuel tgt s

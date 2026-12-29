@@ -30,6 +30,11 @@ structure RvState where
   | .w64, v => v
   | .w32, v => (v.truncate 32).signExtend 64
 
+/-- Zero-extend 32-bit operand for unsigned 32-bit `SRLW` / `DIVUW` / `REMUW` operations. -/
+@[simp] def zextW : Width → BitVec 64 → BitVec 64
+  | .w64, v => v
+  | .w32, v => (v.truncate 32).zeroExtend 64
+
 @[simp] def RvState.get (s : RvState) : Reg → BitVec 64
   | .x0 => 0#64
   | r => s.regs r
@@ -157,11 +162,11 @@ inductive Instr where
         stepProg prog entry fuel (pc + 1) (s.set w rd (s.get rs1 <<< sh))
       | .srlReg w rd rs1 rs2 =>
         let sh := shiftAmt w (s.get rs2)
-        let base := match w with | .w64 => s.get rs1 | .w32 => ((s.get rs1).truncate 32).zeroExtend 64
+        let base : BitVec 64 := zextW w (s.get rs1)
         stepProg prog entry fuel (pc + 1) (s.set w rd (base >>> sh))
       | .srlImm w rd rs1 shamt =>
         let sh := shiftAmt w shamt
-        let base := match w with | .w64 => s.get rs1 | .w32 => ((s.get rs1).truncate 32).zeroExtend 64
+        let base : BitVec 64 := zextW w (s.get rs1)
         stepProg prog entry fuel (pc + 1) (s.set w rd (base >>> sh))
       | .sraReg w rd rs1 rs2 =>
         let sh := shiftAmt w (s.get rs2)
@@ -186,14 +191,14 @@ inductive Instr where
       | .divReg w rd rs1 rs2 =>
         stepProg prog entry fuel (pc + 1) (s.set w rd (rvDivS64 (maskW w (s.get rs1)) (maskW w (s.get rs2))))
       | .divuReg w rd rs1 rs2 =>
-        let a := match w with | .w64 => s.get rs1 | .w32 => ((s.get rs1).truncate 32).zeroExtend 64
-        let b := match w with | .w64 => s.get rs2 | .w32 => ((s.get rs2).truncate 32).zeroExtend 64
+        let a : BitVec 64 := zextW w (s.get rs1)
+        let b : BitVec 64 := zextW w (s.get rs2)
         stepProg prog entry fuel (pc + 1) (s.set w rd (rvDivU64 a b))
       | .remReg w rd rs1 rs2 =>
         stepProg prog entry fuel (pc + 1) (s.set w rd (rvRemS64 (maskW w (s.get rs1)) (maskW w (s.get rs2))))
       | .remuReg w rd rs1 rs2 =>
-        let a := match w with | .w64 => s.get rs1 | .w32 => ((s.get rs1).truncate 32).zeroExtend 64
-        let b := match w with | .w64 => s.get rs2 | .w32 => ((s.get rs2).truncate 32).zeroExtend 64
+        let a : BitVec 64 := zextW w (s.get rs1)
+        let b : BitVec 64 := zextW w (s.get rs2)
         stepProg prog entry fuel (pc + 1) (s.set w rd (rvRemU64 a b))
       | .j tgt => stepProg prog entry fuel tgt s
       | .branch cc rs1 rs2 tgt =>
@@ -243,11 +248,11 @@ inductive Instr where
         stepProgPair prog entry fuel (pc + 1) (s.set w rd (s.get rs1 <<< sh))
       | .srlReg w rd rs1 rs2 =>
         let sh := shiftAmt w (s.get rs2)
-        let base := match w with | .w64 => s.get rs1 | .w32 => ((s.get rs1).truncate 32).zeroExtend 64
+        let base : BitVec 64 := zextW w (s.get rs1)
         stepProgPair prog entry fuel (pc + 1) (s.set w rd (base >>> sh))
       | .srlImm w rd rs1 shamt =>
         let sh := shiftAmt w shamt
-        let base := match w with | .w64 => s.get rs1 | .w32 => ((s.get rs1).truncate 32).zeroExtend 64
+        let base : BitVec 64 := zextW w (s.get rs1)
         stepProgPair prog entry fuel (pc + 1) (s.set w rd (base >>> sh))
       | .sraReg w rd rs1 rs2 =>
         let sh := shiftAmt w (s.get rs2)
@@ -272,14 +277,14 @@ inductive Instr where
       | .divReg w rd rs1 rs2 =>
         stepProgPair prog entry fuel (pc + 1) (s.set w rd (rvDivS64 (maskW w (s.get rs1)) (maskW w (s.get rs2))))
       | .divuReg w rd rs1 rs2 =>
-        let a := match w with | .w64 => s.get rs1 | .w32 => ((s.get rs1).truncate 32).zeroExtend 64
-        let b := match w with | .w64 => s.get rs2 | .w32 => ((s.get rs2).truncate 32).zeroExtend 64
+        let a : BitVec 64 := zextW w (s.get rs1)
+        let b : BitVec 64 := zextW w (s.get rs2)
         stepProgPair prog entry fuel (pc + 1) (s.set w rd (rvDivU64 a b))
       | .remReg w rd rs1 rs2 =>
         stepProgPair prog entry fuel (pc + 1) (s.set w rd (rvRemS64 (maskW w (s.get rs1)) (maskW w (s.get rs2))))
       | .remuReg w rd rs1 rs2 =>
-        let a := match w with | .w64 => s.get rs1 | .w32 => ((s.get rs1).truncate 32).zeroExtend 64
-        let b := match w with | .w64 => s.get rs2 | .w32 => ((s.get rs2).truncate 32).zeroExtend 64
+        let a : BitVec 64 := zextW w (s.get rs1)
+        let b : BitVec 64 := zextW w (s.get rs2)
         stepProgPair prog entry fuel (pc + 1) (s.set w rd (rvRemU64 a b))
       | .j tgt => stepProgPair prog entry fuel tgt s
       | .branch cc rs1 rs2 tgt =>
