@@ -1710,7 +1710,12 @@ mod tests {
         assert!(cpp_err.contains("CPW1"));
 
         // 7. Proprietary MSVC target fails fast with guidance to use `windows-x64` (`windows-gnu`)
-        let msvc = TargetTriple::parse("x86_64-pc-windows-msvc").unwrap();
+        let msvc_triple = if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+            "aarch64-pc-windows-msvc"
+        } else {
+            "x86_64-pc-windows-msvc"
+        };
+        let msvc = TargetTriple::parse(msvc_triple).unwrap();
         let msvc_err = plan_compile_command(
             &zig_mock,
             "c",
