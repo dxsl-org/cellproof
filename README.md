@@ -184,6 +184,21 @@ cellproof agent install --target all
 
 ---
 
+## v0.13.0 Phase-11 — Fat Mach-O All-Slice Hardening, 68-Bit Unified B2, `#![no_std]` RUP Proof Checker, Key Revocation & `M-of-N` Quorum
+
+- **P0 Fat/Universal Mach-O All-Slice Hardening & Hashing (`pce.rs`, `binary/macho64.rs`):**
+  - `compute_executable_image_digest` hashes **every** slice in `0xCAFEBABE` Fat Mach-O containers under `"CELLPROOF-FATMACHO64-IMG-V2\0"` (rejecting overlapping or non-Mach-O64 slices); `inspect_binary_for_arch` intersects security hardening and unites banned imports across all slices.
+- **Unified 68-Bit Signed Mathematical Contract Semantics & Modular Builtins (`vacuity_ast.rs`, `qfbv_solver.rs`, `source_qfbv`, `binary_verify/smt.rs`):**
+  - Layer `B2` (both Z3 SMT-LIB2 and built-in `BvSolver`) evaluates contracts in 68-bit signed two's-complement math — matching `vacuity_ast` and `source_qfbv` — refuting unguarded 64-bit hardware overflows (`result == a + b`), while adding explicit `wrap64(x)`, `wrapping_add`, `wrapping_sub`, and `wrapping_mul` builtins.
+- **Independent `#![no_std]` RUP UNSAT Proof Checker (`cellproof_core::rup`, `cellproof-qfbv-cdcl+rup`):**
+  - Removes the CDCL SAT solver from the TCB: every `Unsat` derivation from `CdclSolver`/`BvSolver` is independently verified by a 0-dep 2-watched-literal RUP checker before `V2` or `V3` is granted (also verified across all `diff_fuzz` queries).
+- **Key Revocation List (`.cellproof/revoked.pub`) & Multi-Maintainer `M-of-N` Quorum Co-Signing (`spec_guard.rs`, `pce.rs`, `cmd_lock.rs`, `cmd_binary.rs`):**
+  - Supports multi-key `.cellproof/maintainer.pub`, `lock-spec --cosign` (`# cosig_ed25519:`), `verify-lock --threshold <M> --revoked <file>`, `verify-bin --revoked <file>`, `cellproof revoke-key` (blocked in `gate pre-tool`), and `[workspace] threshold` / `revoked` in `cellproof.toml`.
+- **Modularization, `cellproof doctor`, MSRV `1.89` & `SPECIFICATION_V1`:**
+  - Split oversized modules (`cli_tests.rs`, `binary/{mod,elf64,pe64,macho64}.rs`, `adapters/lean_v4/{mod,lifters,auto_driver}.rs`, `binary_verify/{mod,sym_dag,smt}.rs`) with 100% public API compatibility, added `cellproof doctor`, pinned `rust-version = "1.89"`, and published [docs/SPECIFICATION_V1.md](docs/SPECIFICATION_V1.md) and [CHANGELOG.md](CHANGELOG.md).
+
+---
+
 ## Licensing
 
 Dual-licensed under **Apache-2.0 OR MIT** ([LICENSE-APACHE](LICENSE-APACHE), [LICENSE-MIT](LICENSE-MIT)).

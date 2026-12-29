@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use cellproof_core::binary::{
     extract_binary_proof_note, is_compiled_binary_language, TargetTriple,
 };
-use cellproof_core::pce::{sign_binary_pce_v2, verify_pce_at_exec};
+use cellproof_core::pce::{sign_binary_pce_v2, verify_pce_at_exec_with_revocation};
 use cellproof_core::receipt::{assurance_code, sha256_hex, unpack_elf_note};
 use cellproof_core::vacuity_ast::ContractSpec;
 use cellproof_engine::adapters::AdapterStatus;
@@ -28,7 +28,9 @@ use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 
 use crate::cmd_binary::resign_macho_adhoc_if_needed;
-use crate::cmd_lock::{read_trusted_pubkey, unlock_signing_key, verify_lock_file};
+use crate::cmd_lock::{
+    read_revoked_pubkeys, read_trusted_pubkeys, unlock_signing_key, verify_lock_file_with_policy,
+};
 use crate::cmd_scan::infer_language;
 use crate::cmd_verify::{execute_verify_with_runner_in_root, load_spec_toml, VerifyCliOpts};
 
@@ -38,6 +40,8 @@ pub struct WorkspaceSection {
     pub require: Option<String>,
     pub lock: Option<PathBuf>,
     pub pubkey: Option<PathBuf>,
+    pub revoked: Option<PathBuf>,
+    pub threshold: Option<usize>,
     pub receipts_dir: Option<PathBuf>,
     pub strict_spec: Option<bool>,
 }
@@ -216,7 +220,8 @@ fn check_cached_receipt(
     req_level: &str,
     allow_partial: bool,
     sign_required: bool,
-    trusted_pk: Option<&[u8; 32]>,
+    trusted_pks: &[[u8; 32]],
+    revoked_pks: &[[u8; 32]],
 ) -> Option<(String, Option<String>, bool)> {
     if !receipt_path.is_file() {
         return None;
@@ -228,8 +233,17 @@ fn check_cached_receipt(
         if let Some(art_rel) = &receipt.artifact_path {
             let art_full = resolve_under(root, Path::new(art_rel));
             let bytes = std::fs::read(&art_full).ok()?;
-            let pk = trusted_pk?;
-            verify_pce_at_exec(&bytes, &[*pk], Some(req_level), allow_partial).ok()?;
+            if trusted_pks.is_empty() {
+                return None;
+            }
+            verify_pce_at_exec_with_revocation(
+                &bytes,
+                trusted_pks,
+                revoked_pks,
+                Some(req_level),
+                allow_partial,
+            )
+            .ok()?;
             pce_ok = true;
         }
     }
@@ -300,8 +314,21 @@ pub fn execute_check_with_runner(
             let def = root.join(".cellproof/maintainer.pub");
             def.is_file().then_some(def)
         });
+    let revoked_path = manifest
+        .workspace
+        .revoked
+        .as_deref()
+        .map(|p| resolve_under(root, p));
+    let lock_threshold = manifest.workspace.threshold.unwrap_or(1).max(1);
     if let Some(lp) = &lock_path {
-        verify_lock_file(lp, pubkey_path.as_deref(), None, root)?;
+        verify_lock_file_with_policy(
+            lp,
+            pubkey_path.as_deref(),
+            None,
+            revoked_path.as_deref(),
+            lock_threshold,
+            root,
+        )?;
     }
 
     let owned_key = if opts.sign && preunlocked_key.is_none() {
@@ -314,14 +341,17 @@ pub fn execute_check_with_runner(
         None
     };
     let signing_key = preunlocked_key.or(owned_key.as_ref());
-    let trusted_pk: Option<[u8; 32]> =
-        signing_key
-            .map(|sk| sk.verifying_key().to_bytes())
-            .or_else(|| {
-                pubkey_path
-                    .as_deref()
-                    .and_then(|p| read_trusted_pubkey(p).ok())
-            });
+    let mut trusted_pks: Vec<[u8; 32]> = pubkey_path
+        .as_deref()
+        .and_then(|p| read_trusted_pubkeys(p).ok())
+        .unwrap_or_default();
+    if let Some(sk) = signing_key {
+        let pk = sk.verifying_key().to_bytes();
+        if !trusted_pks.contains(&pk) {
+            trusted_pks.push(pk);
+        }
+    }
+    let revoked_pks = read_revoked_pubkeys(revoked_path.as_deref(), pubkey_path.as_deref(), root)?;
 
     let total_targets = manifest.targets.len();
     let worker_count = opts
@@ -340,7 +370,8 @@ pub fn execute_check_with_runner(
         let targets_ref = &manifest.targets;
         let receipts_dir_ref = &receipts_dir;
         let default_req_ref = default_require.as_str();
-        let trusted_pk_ref = trusted_pk.as_ref();
+        let trusted_pks_ref = &trusted_pks;
+        let revoked_pks_ref = &revoked_pks;
         std::thread::scope(|scope| {
             for _ in 0..worker_count {
                 scope.spawn(|| loop {
@@ -357,7 +388,8 @@ pub fn execute_check_with_runner(
                         strict_spec,
                         opts,
                         signing_key,
-                        trusted_pk_ref,
+                        trusted_pks_ref,
+                        revoked_pks_ref,
                     );
                     slots.lock().unwrap()[idx] = Some(res);
                 });
@@ -378,7 +410,8 @@ pub fn execute_check_with_runner(
                     strict_spec,
                     opts,
                     signing_key,
-                    trusted_pk.as_ref(),
+                    &trusted_pks,
+                    &revoked_pks,
                 )
             })
             .collect()
@@ -410,7 +443,8 @@ fn check_single_target(
     strict_spec: bool,
     opts: &CheckCliOpts,
     signing_key: Option<&SigningKey>,
-    trusted_pk: Option<&[u8; 32]>,
+    trusted_pks: &[[u8; 32]],
+    revoked_pks: &[[u8; 32]],
 ) -> CheckTargetResult {
     let t_start = Instant::now();
     let entry_path = resolve_under(root, &target.entry);
@@ -459,7 +493,8 @@ fn check_single_target(
             &target_req,
             opts.allow_partial,
             opts.sign && (target.build || !target.targets.is_empty()),
-            trusted_pk,
+            trusted_pks,
+            revoked_pks,
         ) {
             return CheckTargetResult {
                 name: target.name.clone(),

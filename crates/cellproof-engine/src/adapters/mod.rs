@@ -4,6 +4,7 @@
 
 pub mod c_cn;
 pub mod c_cpp_esbmc;
+pub mod lean_v4;
 pub mod python_monty;
 pub mod rust_verus;
 pub mod ts_pure_smt;

@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
+use cellproof_core::rup::{verify_rup_unsat, RupCertificate, RupError, RupVerifySummary};
 use cellproof_core::vacuity_ast::{
     check_weak_spec_ast, eval_expr, expand_composite_params, expand_named_type, parse_predicate,
     type_bounds, BinaryOp, ContractSpec, Expr, UnaryOp, VacuityResult, Val,
@@ -71,6 +72,16 @@ impl Lit {
     #[inline]
     fn idx(self) -> usize {
         self.0 as usize
+    }
+
+    #[inline]
+    fn to_signed(self) -> i32 {
+        let v = (self.var() + 1) as i32;
+        if self.is_neg() {
+            -v
+        } else {
+            v
+        }
     }
 }
 
@@ -229,6 +240,10 @@ pub struct CdclSolver {
     seen: Vec<bool>,
     lbd_mark: Vec<u32>,
     lbd_stamp: u32,
+    orig_clauses: Vec<Vec<i32>>,
+    proof_log: Vec<Vec<i32>>,
+    last_assumptions: Vec<i32>,
+    last_was_unsat: bool,
 }
 
 impl CdclSolver {
@@ -251,6 +266,10 @@ impl CdclSolver {
             seen: Vec::new(),
             lbd_mark: Vec::new(),
             lbd_stamp: 0,
+            orig_clauses: Vec::new(),
+            proof_log: Vec::new(),
+            last_assumptions: Vec::new(),
+            last_was_unsat: false,
         };
         // Variable 1 is pinned true (`LIT_TRUE = 1`, `LIT_FALSE = -1`).
         let v1 = s.new_var();
@@ -305,13 +324,26 @@ impl CdclSolver {
         if self.unsat {
             return;
         }
-        let mut lits = Vec::with_capacity(raw_lits.len());
+        // Record canonical deduplicated non-tautology original clause BEFORE level-0 simplification
+        // so the independent RUP checker sees the exact raw CNF submitted by the caller.
+        let mut clean_raw: Vec<i32> = Vec::with_capacity(raw_lits.len());
         for &s in raw_lits {
             debug_assert!(s != 0);
             let var_idx = (s.unsigned_abs() - 1) as usize;
             while self.num_vars <= var_idx {
                 self.new_var();
             }
+            if clean_raw.contains(&-s) {
+                return; // Tautology.
+            }
+            if !clean_raw.contains(&s) {
+                clean_raw.push(s);
+            }
+        }
+        self.orig_clauses.push(clean_raw.clone());
+
+        let mut lits = Vec::with_capacity(clean_raw.len());
+        for s in clean_raw {
             let lit = Lit::from_signed(s);
             if let Some(v) = self.lit_val(lit) {
                 if v {
@@ -319,12 +351,7 @@ impl CdclSolver {
                 }
                 continue; // Falsified at decision level 0.
             }
-            if lits.contains(&lit.not()) {
-                return; // Tautology.
-            }
-            if !lits.contains(&lit) {
-                lits.push(lit);
-            }
+            lits.push(lit);
         }
         match lits.len() {
             0 => {
@@ -600,11 +627,15 @@ impl CdclSolver {
         cancel: Option<&CancelToken>,
     ) -> SatOutcome {
         self.cancel_until(0);
+        self.last_assumptions = assumptions.to_vec();
+        self.last_was_unsat = false;
         if self.unsat {
+            self.last_was_unsat = true;
             return SatOutcome::Unsat;
         }
         if self.propagate().is_some() {
             self.unsat = true;
+            self.last_was_unsat = true;
             return SatOutcome::Unsat;
         }
 
@@ -617,10 +648,14 @@ impl CdclSolver {
             }
             let lit = Lit::from_signed(s);
             match self.lit_val(lit) {
-                Some(false) => return SatOutcome::Unsat,
+                Some(false) => {
+                    self.last_was_unsat = true;
+                    return SatOutcome::Unsat;
+                }
                 Some(true) => continue,
                 None => {
                     if assumps.contains(&lit.not()) {
+                        self.last_was_unsat = true;
                         return SatOutcome::Unsat;
                     }
                     if !assumps.contains(&lit) {
@@ -643,6 +678,7 @@ impl CdclSolver {
                 conflicts += 1;
                 if self.decision_level() == 0 {
                     self.unsat = true;
+                    self.last_was_unsat = true;
                     return SatOutcome::Unsat;
                 }
                 if conflicts >= max_conflicts {
@@ -663,11 +699,14 @@ impl CdclSolver {
                 }
 
                 let (learnt, bt_level, lbd) = self.analyze_conflict(confl_cid);
+                self.proof_log
+                    .push(learnt.iter().map(|l| l.to_signed()).collect());
                 self.cancel_until(bt_level);
 
                 if learnt.len() == 1 {
                     if !self.enqueue(learnt[0], None) {
                         self.unsat = true;
+                        self.last_was_unsat = true;
                         return SatOutcome::Unsat;
                     }
                 } else {
@@ -709,6 +748,7 @@ impl CdclSolver {
                         }
                         Some(false) => {
                             self.cancel_until(0);
+                            self.last_was_unsat = true;
                             return SatOutcome::Unsat;
                         }
                         None => {
@@ -733,6 +773,41 @@ impl CdclSolver {
                 self.enqueue(branch, None);
             }
         }
+    }
+
+    /// Export a self-contained RUP UNSAT proof certificate for the most recent `SatOutcome::Unsat`
+    /// result (including any active assumptions as unit clauses and concluding with `[]`).
+    pub fn export_rup_certificate(&self) -> Option<RupCertificate> {
+        if !self.last_was_unsat {
+            return None;
+        }
+        let mut original_clauses =
+            Vec::with_capacity(self.orig_clauses.len() + self.last_assumptions.len());
+        original_clauses.extend(self.orig_clauses.iter().cloned());
+        for &a in &self.last_assumptions {
+            original_clauses.push(vec![a]);
+        }
+        let mut derived_clauses = Vec::with_capacity(self.proof_log.len() + 1);
+        derived_clauses.extend(self.proof_log.iter().cloned());
+        derived_clauses.push(Vec::new());
+        Some(RupCertificate {
+            num_vars: self.num_vars,
+            original_clauses,
+            derived_clauses,
+        })
+    }
+
+    /// Independently verify the most recent `SatOutcome::Unsat` derivation via
+    /// `cellproof_core::rup::verify_rup_unsat`.
+    pub fn verify_last_unsat_rup(&self) -> Result<RupVerifySummary, RupError> {
+        let cert = self.export_rup_certificate().ok_or_else(|| {
+            RupError::new(
+                "NoUnsatProofAvailable",
+                0,
+                "verify_last_unsat_rup called when last solver outcome was not Unsat",
+            )
+        })?;
+        verify_rup_unsat(&cert)
     }
 }
 
@@ -1420,6 +1495,16 @@ impl BvSolver {
             .solve_with_assumptions(assumptions, max_conflicts, timeout_ms, cancel)
     }
 
+    /// Export a self-contained RUP UNSAT proof certificate for the most recent `SatOutcome::Unsat`.
+    pub fn export_rup_certificate(&self) -> Option<RupCertificate> {
+        self.sat.export_rup_certificate()
+    }
+
+    /// Independently verify the most recent `SatOutcome::Unsat` via `cellproof_core::rup::verify_rup_unsat`.
+    pub fn verify_last_unsat_rup(&self) -> Result<RupVerifySummary, RupError> {
+        self.sat.verify_last_unsat_rup()
+    }
+
     pub fn model_u128(&self, model: &[bool], name: &str) -> Option<u128> {
         let bits = self.named_vars.get(name)?;
         let mut acc = 0u128;
@@ -1621,6 +1706,57 @@ fn lower_contract_expr_math(
                 let neg_cond = solver.bv_slt(&a, &zero);
                 let neg_a = solver.bv_neg(&a);
                 Some(MathTerm::Int(solver.bv_ite(neg_cond, &neg_a, &a)))
+            }
+            "wrap64" if args.len() == 1 => {
+                let MathTerm::Int(a) = lower_contract_expr_math(solver, &args[0], vars)? else {
+                    return None;
+                };
+                let lo64 = solver.bv_extract(&a, 63, 0);
+                Some(MathTerm::Int(
+                    solver.bv_zero_extend(&lo64, MATH_BV_WIDTH - 64),
+                ))
+            }
+            "wrapping_add" if args.len() == 2 => {
+                let MathTerm::Int(a) = lower_contract_expr_math(solver, &args[0], vars)? else {
+                    return None;
+                };
+                let MathTerm::Int(b) = lower_contract_expr_math(solver, &args[1], vars)? else {
+                    return None;
+                };
+                let a64 = solver.bv_extract(&a, 63, 0);
+                let b64 = solver.bv_extract(&b, 63, 0);
+                let sum64 = solver.bv_add(&a64, &b64);
+                Some(MathTerm::Int(
+                    solver.bv_zero_extend(&sum64, MATH_BV_WIDTH - 64),
+                ))
+            }
+            "wrapping_sub" if args.len() == 2 => {
+                let MathTerm::Int(a) = lower_contract_expr_math(solver, &args[0], vars)? else {
+                    return None;
+                };
+                let MathTerm::Int(b) = lower_contract_expr_math(solver, &args[1], vars)? else {
+                    return None;
+                };
+                let a64 = solver.bv_extract(&a, 63, 0);
+                let b64 = solver.bv_extract(&b, 63, 0);
+                let diff64 = solver.bv_sub(&a64, &b64);
+                Some(MathTerm::Int(
+                    solver.bv_zero_extend(&diff64, MATH_BV_WIDTH - 64),
+                ))
+            }
+            "wrapping_mul" if args.len() == 2 => {
+                let MathTerm::Int(a) = lower_contract_expr_math(solver, &args[0], vars)? else {
+                    return None;
+                };
+                let MathTerm::Int(b) = lower_contract_expr_math(solver, &args[1], vars)? else {
+                    return None;
+                };
+                let a64 = solver.bv_extract(&a, 63, 0);
+                let b64 = solver.bv_extract(&b, 63, 0);
+                let prod64 = solver.bv_mul(&a64, &b64);
+                Some(MathTerm::Int(
+                    solver.bv_zero_extend(&prod64, MATH_BV_WIDTH - 64),
+                ))
             }
             "old" if args.len() == 1 => {
                 let mut old_vars = vars.clone();

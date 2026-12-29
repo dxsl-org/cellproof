@@ -7,12 +7,12 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use cellproof_core::binary::{extract_binary_proof_note, inspect_binary, looks_like_binary};
-use cellproof_core::pce::{extract_binary_pce_v2, verify_pce_at_exec, PceNoteV2};
+use cellproof_core::pce::{extract_binary_pce_v2, verify_pce_at_exec_with_revocation, PceNoteV2};
 use cellproof_core::receipt::{assurance_code, hex_encode, unpack_elf_note};
 use cellproof_engine::freshness::{load_receipt, verify_receipt_freshness};
 
 use crate::cmd_gate::{normalize_rel_to_root, spec_paths_match};
-use crate::cmd_lock::{read_trusted_pubkey, verify_lock_file};
+use crate::cmd_lock::{read_revoked_pubkeys, read_trusted_pubkeys, verify_lock_file};
 
 fn ensure_prefix_in_lock(
     prefix: &[u8; 16],
@@ -52,9 +52,16 @@ pub fn check_receipt_target(
     // Check signed 192B `CPRF` v2 Proof-Carrying Executable attestation first
     if let Some(raw_v2) = extract_binary_pce_v2(&raw_bytes) {
         if let Some(pk_path) = pubkey {
-            let pk = read_trusted_pubkey(pk_path)?;
-            let note = verify_pce_at_exec(&raw_bytes, &[pk], require, allow_partial)
-                .map_err(|e| format!("{}: {}", e.code, e.detail))?;
+            let pks = read_trusted_pubkeys(pk_path)?;
+            let revoked = read_revoked_pubkeys(None, Some(pk_path), root)?;
+            let note = verify_pce_at_exec_with_revocation(
+                &raw_bytes,
+                &pks,
+                &revoked,
+                require,
+                allow_partial,
+            )
+            .map_err(|e| format!("{}: {}", e.code, e.detail))?;
             if let Some((lp, ref entries)) = locked_entries {
                 ensure_prefix_in_lock(&note.spec_sha256_prefix, entries, lp, "CPRF v2 PCE")?;
             }

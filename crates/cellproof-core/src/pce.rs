@@ -171,6 +171,7 @@ fn r_u16_le(d: &[u8], off: usize) -> Option<u16> {
 fn r_u32_le(d: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_le_bytes(d.get(off..off + 4)?.try_into().ok()?))
 }
+#[cfg(feature = "signing")]
 #[inline]
 fn r_u32_be(d: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_be_bytes(d.get(off..off + 4)?.try_into().ok()?))
@@ -183,32 +184,6 @@ fn r_u64_le(d: &[u8], off: usize) -> Option<u64> {
 fn fixed_name(slice: &[u8]) -> &[u8] {
     let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
     &slice[..end]
-}
-
-fn unwrap_macho_64_slice(data: &[u8]) -> Option<&[u8]> {
-    if data.len() < 32 {
-        return None;
-    }
-    if data[0..4] == [0xcf, 0xfa, 0xed, 0xfe] {
-        return Some(data);
-    }
-    if data[0..4] == [0xca, 0xfe, 0xba, 0xbe] {
-        let nfat = r_u32_be(data, 4)? as usize;
-        for i in 0..nfat.min(16) {
-            let entry = 8 + i * 20;
-            if entry + 20 > data.len() {
-                break;
-            }
-            let off = r_u32_be(data, entry + 8)? as usize;
-            let sz = r_u32_be(data, entry + 12)? as usize;
-            if let Some(slice) = data.get(off..off.checked_add(sz)?) {
-                if slice.len() >= 32 && slice[0..4] == [0xcf, 0xfa, 0xed, 0xfe] {
-                    return Some(slice);
-                }
-            }
-        }
-    }
-    None
 }
 
 /// Strip an appended 208-byte `CPRFSIG2` PCE v2 trailer if present and structurally valid.
@@ -428,7 +403,12 @@ fn try_overwrite_pe64_pce_v2_section(base: &[u8], note: &[u8; NOTE_V2_SIZE]) -> 
 }
 
 fn extract_macho64_pce_v2_section(data: &[u8]) -> Option<&[u8]> {
-    let slice = unwrap_macho_64_slice(data)?;
+    // Only thin Mach-O 64 supports in-place `__cellproof_v2` section embedding;
+    // Fat/Universal Mach-O (`0xCAFEBABE`) uses the whole-container `CPRFSIG2` trailer.
+    if data.len() < 32 || data[0..4] != [0xcf, 0xfa, 0xed, 0xfe] {
+        return None;
+    }
+    let slice = data;
     let ncmds = r_u32_le(slice, 16)? as usize;
     let mut off = 32usize;
     for _ in 0..ncmds.min(1024) {
@@ -726,57 +706,74 @@ mod signing_pce {
             return Ok(h.finalize().into());
         }
 
-        if let Some(slice) = unwrap_macho_64_slice(base) {
+        if base.len() >= 32 && base[0..4] == [0xcf, 0xfa, 0xed, 0xfe] {
             h.update(b"CELLPROOF-MACHO64-IMG-V2\0");
-            h.update(&slice[4..16]); // cputype, cpusubtype, filetype
-            h.update(&slice[24..28]); // flags (PIE, NX)
+            hash_single_macho64_slice(&mut h, base)?;
+            return Ok(h.finalize().into());
+        }
 
-            let ncmds = r_u32_le(slice, 16).unwrap_or(0) as usize;
-            let mut off = 32usize;
-            for _ in 0..ncmds.min(1024) {
-                if off + 8 > slice.len() {
-                    break;
+        if base.len() >= 8 && base[0..4] == [0xca, 0xfe, 0xba, 0xbe] {
+            let nfat = r_u32_be(base, 4)
+                .ok_or_else(|| BinaryError::new("MalformedMachO", "missing Fat Mach-O nfat_arch"))?
+                as usize;
+            if nfat == 0 || nfat > 16 {
+                return Err(BinaryError::new(
+                    "MalformedMachO",
+                    format!("invalid Fat Mach-O slice count {nfat} (expected 1..=16)"),
+                ));
+            }
+            let header_end = 8usize
+                .checked_add(nfat.saturating_mul(20))
+                .ok_or_else(|| BinaryError::new("MalformedMachO", "Fat Mach-O header overflow"))?;
+            if header_end > base.len() {
+                return Err(BinaryError::new(
+                    "MalformedMachO",
+                    "truncated Fat Mach-O arch table",
+                ));
+            }
+            let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(nfat);
+            h.update(b"CELLPROOF-FATMACHO64-IMG-V2\0");
+            h.update((nfat as u32).to_le_bytes());
+            for i in 0..nfat {
+                let entry = 8 + i * 20;
+                let cputype = r_u32_be(base, entry)
+                    .ok_or_else(|| BinaryError::new("MalformedMachO", "fat cputype"))?;
+                let cpusubtype = r_u32_be(base, entry + 4)
+                    .ok_or_else(|| BinaryError::new("MalformedMachO", "fat cpusubtype"))?;
+                let off = r_u32_be(base, entry + 8)
+                    .ok_or_else(|| BinaryError::new("MalformedMachO", "fat offset"))?
+                    as usize;
+                let sz = r_u32_be(base, entry + 12)
+                    .ok_or_else(|| BinaryError::new("MalformedMachO", "fat size"))?
+                    as usize;
+                let end = off.checked_add(sz).ok_or_else(|| {
+                    BinaryError::new("MalformedMachO", "Fat Mach-O slice offset overflow")
+                })?;
+                if off < header_end || sz < 32 || end > base.len() {
+                    return Err(BinaryError::new(
+                        "MalformedMachO",
+                        format!("Fat Mach-O slice {i} out of bounds"),
+                    ));
                 }
-                let cmd = r_u32_le(slice, off).unwrap_or(0);
-                let cmdsize = r_u32_le(slice, off + 4).unwrap_or(0) as usize;
-                if cmdsize < 8 || off + cmdsize > slice.len() {
-                    break;
+                if ranges.iter().any(|&(s, e)| off < e && s < end) {
+                    return Err(BinaryError::new(
+                        "MalformedMachO",
+                        "overlapping slices in Fat Mach-O container",
+                    ));
                 }
-                if cmd == 0x19 && cmdsize >= 72 {
-                    let nsects = r_u32_le(slice, off + 64).unwrap_or(0) as usize;
-                    let mut s_off = off + 72;
-                    for _ in 0..nsects.min(256) {
-                        if s_off + 80 > off + cmdsize {
-                            break;
-                        }
-                        let sectname = fixed_name(&slice[s_off..s_off + 16]);
-                        let segname = fixed_name(&slice[s_off + 16..s_off + 32]);
-                        if sectname == b"__cellproof" || sectname == b"__cellproof_v2" {
-                            s_off += 80;
-                            continue;
-                        }
-                        let addr = r_u64_le(slice, s_off + 32).unwrap_or(0);
-                        let size = r_u64_le(slice, s_off + 40).unwrap_or(0) as usize;
-                        let foff = r_u32_le(slice, s_off + 48).unwrap_or(0) as usize;
-                        let flags = r_u32_le(slice, s_off + 64).unwrap_or(0);
-                        let sec_bytes = if foff > 0 && foff < slice.len() {
-                            slice
-                                .get(foff..foff.saturating_add(size).min(slice.len()))
-                                .unwrap_or(&[])
-                        } else {
-                            &[]
-                        };
-                        h.update(b"MSEC");
-                        h.update(segname);
-                        h.update(sectname);
-                        h.update(addr.to_le_bytes());
-                        h.update(flags.to_le_bytes());
-                        h.update((sec_bytes.len() as u64).to_le_bytes());
-                        h.update(sec_bytes);
-                        s_off += 80;
-                    }
+                ranges.push((off, end));
+                let slice = &base[off..end];
+                if slice[0..4] != [0xcf, 0xfa, 0xed, 0xfe] {
+                    return Err(BinaryError::new(
+                        "MalformedMachO",
+                        format!("Fat Mach-O slice {i} is not 64-bit LE Mach-O"),
+                    ));
                 }
-                off += cmdsize;
+                h.update(b"FATSLICE");
+                h.update(cputype.to_le_bytes());
+                h.update(cpusubtype.to_le_bytes());
+                h.update((sz as u64).to_le_bytes());
+                hash_single_macho64_slice(&mut h, slice)?;
             }
             return Ok(h.finalize().into());
         }
@@ -785,6 +782,63 @@ mod signing_pce {
             "UnsupportedBinaryFormat",
             "cannot compute PCE executable image digest for unrecognized binary format",
         ))
+    }
+
+    fn hash_single_macho64_slice(h: &mut Sha256, slice: &[u8]) -> Result<(), BinaryError> {
+        if slice.len() < 32 || slice[0..4] != [0xcf, 0xfa, 0xed, 0xfe] {
+            return Err(BinaryError::new("MalformedMachO", "not a Mach-O 64 slice"));
+        }
+        h.update(&slice[4..16]); // cputype, cpusubtype, filetype
+        h.update(&slice[24..28]); // flags (PIE, NX)
+
+        let ncmds = r_u32_le(slice, 16).unwrap_or(0) as usize;
+        let mut off = 32usize;
+        for _ in 0..ncmds.min(1024) {
+            if off + 8 > slice.len() {
+                break;
+            }
+            let cmd = r_u32_le(slice, off).unwrap_or(0);
+            let cmdsize = r_u32_le(slice, off + 4).unwrap_or(0) as usize;
+            if cmdsize < 8 || off + cmdsize > slice.len() {
+                break;
+            }
+            if cmd == 0x19 && cmdsize >= 72 {
+                let nsects = r_u32_le(slice, off + 64).unwrap_or(0) as usize;
+                let mut s_off = off + 72;
+                for _ in 0..nsects.min(256) {
+                    if s_off + 80 > off + cmdsize {
+                        break;
+                    }
+                    let sectname = fixed_name(&slice[s_off..s_off + 16]);
+                    let segname = fixed_name(&slice[s_off + 16..s_off + 32]);
+                    if sectname == b"__cellproof" || sectname == b"__cellproof_v2" {
+                        s_off += 80;
+                        continue;
+                    }
+                    let addr = r_u64_le(slice, s_off + 32).unwrap_or(0);
+                    let size = r_u64_le(slice, s_off + 40).unwrap_or(0) as usize;
+                    let foff = r_u32_le(slice, s_off + 48).unwrap_or(0) as usize;
+                    let flags = r_u32_le(slice, s_off + 64).unwrap_or(0);
+                    let sec_bytes = if foff > 0 && foff < slice.len() {
+                        slice
+                            .get(foff..foff.saturating_add(size).min(slice.len()))
+                            .unwrap_or(&[])
+                    } else {
+                        &[]
+                    };
+                    h.update(b"MSEC");
+                    h.update(segname);
+                    h.update(sectname);
+                    h.update(addr.to_le_bytes());
+                    h.update(flags.to_le_bytes());
+                    h.update((sec_bytes.len() as u64).to_le_bytes());
+                    h.update(sec_bytes);
+                    s_off += 80;
+                }
+            }
+            off += cmdsize;
+        }
+        Ok(())
     }
 
     fn signing_payload(raw_note: &[u8; NOTE_V2_SIZE]) -> [u8; 17 + 128] {
@@ -829,16 +883,18 @@ mod signing_pce {
         embed_binary_pce_v2(binary, &raw).map_err(|e| BinaryError::new(e.code, e.detail))
     }
 
-    /// **CellOS ELF Loader Exec Gate (`#![no_std]`):**
+    /// **CellOS ELF Loader Exec Gate (`#![no_std]`) with Key Revocation List support:**
     /// Cryptographically verifies a Proof-Carrying Executable before mapping/executing it:
     /// 1. Extracts 192-byte `CPRF` v2 attestation (`MissingPceAttestation` if absent),
-    /// 2. Confirms `signer_pubkey` is in `trusted_pubkeys` (`UntrustedPceSigner`),
-    /// 3. Verifies Ed25519 signature over `CELLPROOF-PCE-V2\0 || payload[0..128]` (`InvalidPceSignature`),
-    /// 4. Recomputes live `code_image_sha256` and rejects any modified instruction/header (`CodeImageTampered`),
-    /// 5. Enforces `allow_partial` and `min_assurance` policy (`PartialNotAdmitted` / `InsufficientAssurance`).
-    pub fn verify_pce_at_exec(
+    /// 2. Rejects any `signer_pubkey` listed in `revoked_pubkeys` (`RevokedPceSigner`, overrides trust),
+    /// 3. Confirms `signer_pubkey` is in `trusted_pubkeys` (`UntrustedPceSigner`),
+    /// 4. Verifies Ed25519 signature over `CELLPROOF-PCE-V2\0 || payload[0..128]` (`InvalidPceSignature`),
+    /// 5. Recomputes live `code_image_sha256` and rejects any modified instruction/header (`CodeImageTampered`),
+    /// 6. Enforces `allow_partial` and `min_assurance` policy (`PartialNotAdmitted` / `InsufficientAssurance`).
+    pub fn verify_pce_at_exec_with_revocation(
         binary: &[u8],
         trusted_pubkeys: &[[u8; 32]],
+        revoked_pubkeys: &[[u8; 32]],
         min_assurance: Option<&str>,
         allow_partial: bool,
     ) -> Result<PceNoteV2, BinaryError> {
@@ -849,6 +905,13 @@ mod signing_pce {
             )
         })?;
         let note = PceNoteV2::unpack(&raw).map_err(|e| BinaryError::new(e.code, e.detail))?;
+
+        if revoked_pubkeys.iter().any(|k| k == &note.signer_pubkey) {
+            return Err(BinaryError::new(
+                "RevokedPceSigner",
+                "CPRF v2 signer public key has been revoked",
+            ));
+        }
 
         if !trusted_pubkeys.iter().any(|k| k == &note.signer_pubkey) {
             return Err(BinaryError::new(
@@ -896,10 +959,31 @@ mod signing_pce {
         }
         Ok(note)
     }
+
+    /// **CellOS ELF Loader Exec Gate (`#![no_std]`):**
+    /// Backward-compatible wrapper around `verify_pce_at_exec_with_revocation` with an empty
+    /// revocation list.
+    pub fn verify_pce_at_exec(
+        binary: &[u8],
+        trusted_pubkeys: &[[u8; 32]],
+        min_assurance: Option<&str>,
+        allow_partial: bool,
+    ) -> Result<PceNoteV2, BinaryError> {
+        verify_pce_at_exec_with_revocation(
+            binary,
+            trusted_pubkeys,
+            &[],
+            min_assurance,
+            allow_partial,
+        )
+    }
 }
 
 #[cfg(feature = "signing")]
-pub use signing_pce::{compute_executable_image_digest, sign_binary_pce_v2, verify_pce_at_exec};
+pub use signing_pce::{
+    compute_executable_image_digest, sign_binary_pce_v2, verify_pce_at_exec,
+    verify_pce_at_exec_with_revocation,
+};
 
 #[cfg(all(test, feature = "signing"))]
 mod tests {
@@ -1052,6 +1136,102 @@ mod tests {
                 .unwrap_err()
                 .code,
             "CodeImageTampered"
+        );
+    }
+
+    fn mk_thin_macho64(cputype: u32, code: &[u8]) -> (Vec<u8>, usize) {
+        let text_off = 32 + 72 + 80;
+        let mut buf = vec![0u8; text_off];
+        buf[0..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+        buf[4..8].copy_from_slice(&cputype.to_le_bytes());
+        buf[12..16].copy_from_slice(&2u32.to_le_bytes());
+        buf[16..20].copy_from_slice(&1u32.to_le_bytes());
+        buf[20..24].copy_from_slice(&152u32.to_le_bytes());
+        buf[24..28].copy_from_slice(&0x0020_0001u32.to_le_bytes());
+        let seg = 32usize;
+        buf[seg..seg + 4].copy_from_slice(&0x19u32.to_le_bytes());
+        buf[seg + 4..seg + 8].copy_from_slice(&152u32.to_le_bytes());
+        buf[seg + 8..seg + 14].copy_from_slice(b"__TEXT");
+        buf[seg + 64..seg + 68].copy_from_slice(&1u32.to_le_bytes());
+        let sec = seg + 72;
+        buf[sec..sec + 6].copy_from_slice(b"__text");
+        buf[sec + 16..sec + 22].copy_from_slice(b"__TEXT");
+        buf[sec + 32..sec + 40].copy_from_slice(&0x1000u64.to_le_bytes());
+        buf[sec + 40..sec + 48].copy_from_slice(&(code.len() as u64).to_le_bytes());
+        buf[sec + 48..sec + 52].copy_from_slice(&(text_off as u32).to_le_bytes());
+        buf[sec + 64..sec + 68].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+        buf.extend_from_slice(code);
+        (buf, text_off)
+    }
+
+    #[test]
+    fn pce_v2_fat_macho_hashes_all_slices_and_detects_secondary_slice_tamper() {
+        let sk = SigningKey::from_bytes(&[0x42u8; 32]);
+        let pk = sk.verifying_key().to_bytes();
+        let v1_raw =
+            pack_elf_note_raw("V3", true, true, false, 1, 1, &[0xaa; 32], &[0xbb; 16]).unwrap();
+        let summary = unpack_elf_note(&v1_raw).unwrap();
+
+        let (x86_slice, x86_text_rel) =
+            mk_thin_macho64(0x0100_0007, &[0x48, 0x89, 0xf8, 0x48, 0x01, 0xf0, 0xc3]);
+        let (arm_slice, arm_text_rel) = mk_thin_macho64(
+            0x0100_000c,
+            &[0x00, 0x00, 0x01, 0x8b, 0xc0, 0x03, 0x5f, 0xd6],
+        );
+
+        let s0_off = 8 + 2 * 20;
+        let s1_off = s0_off + x86_slice.len();
+        let mut fat = vec![0u8; s0_off];
+        fat[0..4].copy_from_slice(&[0xca, 0xfe, 0xba, 0xbe]);
+        fat[4..8].copy_from_slice(&2u32.to_be_bytes());
+        // Slice 0: x86_64
+        fat[8..12].copy_from_slice(&0x0100_0007u32.to_be_bytes());
+        fat[16..20].copy_from_slice(&(s0_off as u32).to_be_bytes());
+        fat[20..24].copy_from_slice(&(x86_slice.len() as u32).to_be_bytes());
+        // Slice 1: arm64
+        fat[28..32].copy_from_slice(&0x0100_000cu32.to_be_bytes());
+        fat[36..40].copy_from_slice(&(s1_off as u32).to_be_bytes());
+        fat[40..44].copy_from_slice(&(arm_slice.len() as u32).to_be_bytes());
+        fat.extend_from_slice(&x86_slice);
+        fat.extend_from_slice(&arm_slice);
+
+        let signed = sign_binary_pce_v2(&fat, &summary, &sk).unwrap();
+        assert!(verify_pce_at_exec(&signed, &[pk], Some("V3"), false).is_ok());
+
+        // Single-byte flip in slice 1 (arm64) MUST fail closed with CodeImageTampered!
+        let mut tampered_s1 = signed.clone();
+        tampered_s1[s1_off + arm_text_rel] ^= 0x01;
+        assert_eq!(
+            verify_pce_at_exec(&tampered_s1, &[pk], Some("V3"), false)
+                .unwrap_err()
+                .code,
+            "CodeImageTampered"
+        );
+
+        // Single-byte flip in slice 0 (x86_64) MUST also fail closed with CodeImageTampered!
+        let mut tampered_s0 = signed.clone();
+        tampered_s0[s0_off + x86_text_rel] ^= 0x01;
+        assert_eq!(
+            verify_pce_at_exec(&tampered_s0, &[pk], Some("V3"), false)
+                .unwrap_err()
+                .code,
+            "CodeImageTampered"
+        );
+
+        // Overlapping Fat Mach-O slices MUST fail closed with MalformedMachO!
+        let mut overlap = fat.clone();
+        overlap[36..40].copy_from_slice(&(s0_off as u32).to_be_bytes());
+        assert_eq!(
+            compute_executable_image_digest(&overlap).unwrap_err().code,
+            "MalformedMachO"
+        );
+
+        // Revoked PCE signer MUST fail closed even when still in trusted_pubkeys!
+        assert_eq!(
+            verify_pce_at_exec_with_revocation(&signed, &[pk], &[pk], Some("V3"), false)
+                .unwrap_err()
+                .code,
+            "RevokedPceSigner"
         );
     }
 }

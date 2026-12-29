@@ -11,7 +11,7 @@ use std::process::ExitCode;
 
 use cellproof_engine::freshness::load_receipt;
 
-use crate::cmd_lock::verify_lock_file;
+use crate::cmd_lock::verify_lock_file_with_policy;
 use crate::cmd_receipt::check_receipt_target;
 
 const PROTECTED_SEGMENTS: &[&str] = &[
@@ -273,6 +273,7 @@ fn contains_shell_mutation(cmd: &str) -> bool {
         || lower.contains("wget -o")
         || lower.contains("cellproof lock-spec")
         || lower.contains("cellproof keygen")
+        || lower.contains("cellproof revoke-key")
         || lower.contains("cellproof infer-spec")
         || lower.contains("set-content")
         || lower.contains("out-file")
@@ -466,6 +467,22 @@ fn verify_all_locked_specs_covered(
     Ok(covered.len())
 }
 
+fn read_workspace_lock_threshold(root: &Path) -> usize {
+    let manifest_path = root.join("cellproof.toml");
+    let Ok(text) = std::fs::read_to_string(&manifest_path) else {
+        return 1;
+    };
+    let Ok(val) = toml::from_str::<toml::Value>(&text) else {
+        return 1;
+    };
+    val.get("workspace")
+        .and_then(|w| w.get("threshold"))
+        .and_then(toml::Value::as_integer)
+        .and_then(|n| usize::try_from(n).ok())
+        .map(|n| n.max(1))
+        .unwrap_or(1)
+}
+
 pub fn evaluate_stop_gate(
     root: &Path,
     lock: Option<&Path>,
@@ -492,7 +509,9 @@ pub fn evaluate_stop_gate(
         ));
     }
 
-    let locked_entries = verify_lock_file(&lock_path, Some(&pubkey_path), None, root)?;
+    let threshold = read_workspace_lock_threshold(root);
+    let locked_entries =
+        verify_lock_file_with_policy(&lock_path, Some(&pubkey_path), None, None, threshold, root)?;
 
     let r_dir = receipts_dir
         .map(PathBuf::from)
@@ -555,8 +574,16 @@ pub fn evaluate_pre_commit_gate(root: &Path, require: &str) -> Result<String, St
                 pubkey_path.display()
             ));
         }
-        let locked_entries = verify_lock_file(&lock_path, Some(&pubkey_path), None, root)
-            .map_err(|e| format!("pre-commit REFUSED: {e}"))?;
+        let threshold = read_workspace_lock_threshold(root);
+        let locked_entries = verify_lock_file_with_policy(
+            &lock_path,
+            Some(&pubkey_path),
+            None,
+            None,
+            threshold,
+            root,
+        )
+        .map_err(|e| format!("pre-commit REFUSED: {e}"))?;
         let count = verify_all_locked_specs_covered(
             root,
             &lock_path,

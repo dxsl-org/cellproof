@@ -14,7 +14,10 @@ use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use argon2::Argon2;
 use cellproof_core::receipt::{hex_decode_exact, hex_encode, sha256_hex};
-use cellproof_core::spec_guard::{format_lock_entries, parse_lock_entries, SignedSpecLock};
+use cellproof_core::spec_guard::{
+    format_lock_entries, parse_lock_entries, parse_pubkey_list, KeyPolicy, SignedSpecLock,
+    SpecGateError,
+};
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
@@ -266,11 +269,83 @@ pub fn run_lock_spec(
     out: PathBuf,
     root: Option<PathBuf>,
     sign: bool,
+    cosign: bool,
     key_path: Option<PathBuf>,
     ssh_key: Option<PathBuf>,
     passphrase_env: Option<String>,
     passphrase_stdin: bool,
 ) -> ExitCode {
+    if cosign {
+        let existing_text = match std::fs::read_to_string(&out) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!(
+                    "cellproof lock-spec --cosign: cannot read existing {}: {e}",
+                    out.display()
+                );
+                return ExitCode::from(1);
+            }
+        };
+        let mut parsed = match SignedSpecLock::parse(&existing_text) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!(
+                    "cellproof lock-spec --cosign: malformed {}: {e:?}",
+                    out.display()
+                );
+                return ExitCode::from(1);
+            }
+        };
+        if !specs.is_empty() {
+            let mut live_entries = BTreeMap::new();
+            for sp in &specs {
+                let bytes = match std::fs::read(sp) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("cellproof lock-spec: cannot read {}: {e}", sp.display());
+                        return ExitCode::from(1);
+                    }
+                };
+                let display_path = root
+                    .as_deref()
+                    .and_then(|r| sp.strip_prefix(r).ok())
+                    .unwrap_or(sp.as_path());
+                let norm = display_path.to_string_lossy().replace('\\', "/");
+                live_entries.insert(norm, sha256_hex(&bytes));
+            }
+            if live_entries != parsed.entries {
+                eprintln!(
+                    "cellproof lock-spec --cosign: live spec digests do not match existing {} (re-sign with --sign instead)",
+                    out.display()
+                );
+                return ExitCode::from(1);
+            }
+        }
+        let sk = match unlock_signing_key(
+            key_path.as_deref(),
+            passphrase_env.as_deref(),
+            passphrase_stdin,
+        ) {
+            Ok(sk) => sk,
+            Err(e) => {
+                eprintln!("cellproof lock-spec --cosign: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        parsed.add_ed25519_cosig(&sk);
+        if let Err(e) = std::fs::write(&out, parsed.format()) {
+            eprintln!("cellproof lock-spec --cosign: write failed: {e}");
+            return ExitCode::from(1);
+        }
+        let total_sigs = usize::from(parsed.sig_ed25519.is_some()) + parsed.cosigs_ed25519.len();
+        println!(
+            "Co-signed {} -> {} total Ed25519 signature(s)",
+            out.display(),
+            total_sigs
+        );
+        return ExitCode::SUCCESS;
+    }
+
     let mut entries = BTreeMap::new();
     for sp in &specs {
         let bytes = match std::fs::read(sp) {
@@ -396,18 +471,75 @@ pub fn unlock_signing_key(
     Ok(sk)
 }
 
-/// Read a committed 32-byte hex-encoded Ed25519 public key (`.cellproof/maintainer.pub`).
-pub fn read_trusted_pubkey(pubkey_path: &Path) -> Result<[u8; 32], String> {
-    let pk_hex = std::fs::read_to_string(pubkey_path)
+/// Read one or more committed 32-byte hex-encoded Ed25519 public keys (`.cellproof/maintainer.pub`).
+pub fn read_trusted_pubkeys(pubkey_path: &Path) -> Result<Vec<[u8; 32]>, String> {
+    let raw = std::fs::read_to_string(pubkey_path)
         .map_err(|e| format!("MissingPubKey: cannot read {}: {e}", pubkey_path.display()))?;
-    hex_decode_exact::<32>(pk_hex.trim()).map_err(|e| format!("InvalidPubKey: {e}"))
+    let keys = parse_pubkey_list(&raw)
+        .map_err(|e| format!("InvalidPubKey ({}): {e:?}", pubkey_path.display()))?;
+    if keys.is_empty() {
+        return Err(format!(
+            "InvalidPubKey: {} contains zero Ed25519 public keys",
+            pubkey_path.display()
+        ));
+    }
+    Ok(keys)
 }
 
-/// Fail-closed verification of `spec.lock` signature (Ed25519 or OpenSSH) and live disk digests.
-pub fn verify_lock_file(
+/// Read the primary committed 32-byte hex-encoded Ed25519 public key (`.cellproof/maintainer.pub`).
+#[allow(dead_code)]
+pub fn read_trusted_pubkey(pubkey_path: &Path) -> Result<[u8; 32], String> {
+    let keys = read_trusted_pubkeys(pubkey_path)?;
+    Ok(keys[0])
+}
+
+/// Read a Key Revocation List (`.cellproof/revoked.pub`) either from an explicit path
+/// (fail-closed if missing) or auto-discovered beside `pubkey_path` / under `<root>/.cellproof/revoked.pub`.
+pub fn read_revoked_pubkeys(
+    explicit_revoked: Option<&Path>,
+    pubkey_path: Option<&Path>,
+    root: &Path,
+) -> Result<Vec<[u8; 32]>, String> {
+    if let Some(p) = explicit_revoked {
+        let raw = std::fs::read_to_string(p)
+            .map_err(|e| format!("MissingRevocationList: cannot read {}: {e}", p.display()))?;
+        return parse_pubkey_list(&raw)
+            .map_err(|e| format!("MalformedRevocationList ({}): {e:?}", p.display()));
+    }
+    let mut candidates = Vec::new();
+    if let Some(pk_parent) = pubkey_path.and_then(Path::parent) {
+        let sibling = pk_parent.join("revoked.pub");
+        if sibling.is_file() {
+            candidates.push(sibling);
+        }
+    }
+    let default_path = root.join(".cellproof/revoked.pub");
+    if default_path.is_file() && !candidates.contains(&default_path) {
+        candidates.push(default_path);
+    }
+    let mut revoked = Vec::new();
+    for path in candidates {
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|e| format!("MissingRevocationList: cannot read {}: {e}", path.display()))?;
+        let parsed = parse_pubkey_list(&raw)
+            .map_err(|e| format!("MalformedRevocationList ({}): {e:?}", path.display()))?;
+        for k in parsed {
+            if !revoked.contains(&k) {
+                revoked.push(k);
+            }
+        }
+    }
+    Ok(revoked)
+}
+
+/// Fail-closed verification of `spec.lock` signature(s) under an `M-of-N` quorum and revocation
+/// policy, plus live disk SHA-256 verification of every pinned spec.
+pub fn verify_lock_file_with_policy(
     lock_path: &Path,
     pubkey_path: Option<&Path>,
     ssh_allowed_signers: Option<&Path>,
+    revoked_path: Option<&Path>,
+    threshold: usize,
     root: &Path,
 ) -> Result<BTreeMap<String, String>, String> {
     let text = std::fs::read_to_string(lock_path)
@@ -443,12 +575,28 @@ pub fn verify_lock_file(
             ));
         }
     } else if let Some(pk_path) = pubkey_path {
-        let pk = read_trusted_pubkey(pk_path)?;
+        let trusted = read_trusted_pubkeys(pk_path)?;
+        let revoked = read_revoked_pubkeys(revoked_path, Some(pk_path), root)?;
         let parsed =
             SignedSpecLock::parse(&text).map_err(|e| format!("MalformedSpecLock: {e:?}"))?;
+        let policy = KeyPolicy {
+            trusted_pubkeys: &trusted,
+            revoked_pubkeys: &revoked,
+            threshold: threshold.max(1),
+        };
         parsed
-            .verify_ed25519(&pk)
-            .map_err(|_| String::from("SecurityRefused: InvalidSpecLockSignature"))?;
+            .verify_ed25519_policy(&policy)
+            .map_err(|err| match err {
+                SpecGateError::RevokedSigner => String::from(
+                    "SecurityRefused: RevokedSigner (spec.lock signed by a revoked maintainer key)",
+                ),
+                SpecGateError::InsufficientSignatures => format!(
+                "SecurityRefused: InsufficientSignatures (spec.lock did not meet {}-of-{} quorum)",
+                policy.threshold,
+                trusted.len()
+            ),
+                _ => String::from("SecurityRefused: InvalidSpecLockSignature"),
+            })?;
     }
 
     let entries = parse_lock_entries(&text).map_err(|e| format!("MalformedSpecLock: {e:?}"))?;
@@ -471,28 +619,50 @@ pub fn verify_lock_file(
     Ok(entries)
 }
 
-pub fn run_verify_lock(
+/// Fail-closed verification of `spec.lock` signature (Ed25519 or OpenSSH) and live disk digests,
+/// auto-enforcing `.cellproof/revoked.pub` if present.
+pub fn verify_lock_file(
     lock_path: &Path,
     pubkey_path: Option<&Path>,
     ssh_allowed_signers: Option<&Path>,
     root: &Path,
+) -> Result<BTreeMap<String, String>, String> {
+    verify_lock_file_with_policy(lock_path, pubkey_path, ssh_allowed_signers, None, 1, root)
+}
+
+pub fn run_verify_lock(
+    lock_path: &Path,
+    pubkey_path: Option<&Path>,
+    ssh_allowed_signers: Option<&Path>,
+    revoked_path: Option<&Path>,
+    threshold: usize,
+    root: &Path,
     as_json: bool,
 ) -> ExitCode {
-    match verify_lock_file(lock_path, pubkey_path, ssh_allowed_signers, root) {
+    match verify_lock_file_with_policy(
+        lock_path,
+        pubkey_path,
+        ssh_allowed_signers,
+        revoked_path,
+        threshold,
+        root,
+    ) {
         Ok(entries) => {
             if as_json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "ok": true,
+                        "threshold": threshold.max(1),
                         "entries": entries,
                     }))
                     .unwrap()
                 );
             } else {
                 println!(
-                    "cellproof verify-lock: OK ({} spec(s) verified)",
-                    entries.len()
+                    "cellproof verify-lock: OK ({} spec(s) verified, threshold={})",
+                    entries.len(),
+                    threshold.max(1)
                 );
             }
             ExitCode::SUCCESS
@@ -513,4 +683,91 @@ pub fn run_verify_lock(
             ExitCode::from(1)
         }
     }
+}
+
+/// Append one or more compromised Ed25519 public keys to `.cellproof/revoked.pub`.
+pub fn run_revoke_key(
+    pubkey_hex: Option<String>,
+    pubkey_file: Option<PathBuf>,
+    revoked_file: PathBuf,
+    reason: Option<String>,
+) -> ExitCode {
+    let mut to_revoke: Vec<[u8; 32]> = Vec::new();
+    if let Some(hex) = pubkey_hex {
+        match hex_decode_exact::<32>(hex.trim()) {
+            Ok(pk) => to_revoke.push(pk),
+            Err(e) => {
+                eprintln!("cellproof revoke-key: invalid --pubkey-hex: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+    if let Some(file) = pubkey_file {
+        match read_trusted_pubkeys(&file) {
+            Ok(keys) => {
+                for k in keys {
+                    if !to_revoke.contains(&k) {
+                        to_revoke.push(k);
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("cellproof revoke-key: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+    if to_revoke.is_empty() {
+        eprintln!("cellproof revoke-key: pass --pubkey-hex <64-hex> or --pubkey-file <path>");
+        return ExitCode::from(2);
+    }
+
+    let existing_text = std::fs::read_to_string(&revoked_file).unwrap_or_default();
+    let existing = match parse_pubkey_list(&existing_text) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!(
+                "cellproof revoke-key: malformed existing {}: {e:?}",
+                revoked_file.display()
+            );
+            return ExitCode::from(1);
+        }
+    };
+
+    let mut out = existing_text;
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    let mut added = 0usize;
+    for pk in to_revoke {
+        if existing.contains(&pk) {
+            continue;
+        }
+        let hex = hex_encode(&pk);
+        if let Some(ref r) = reason {
+            out.push_str(&format!("{hex} # {r}\n"));
+        } else {
+            out.push_str(&format!("{hex}\n"));
+        }
+        added += 1;
+    }
+
+    if let Some(parent) = revoked_file.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    if let Err(e) = std::fs::write(&revoked_file, out) {
+        eprintln!(
+            "cellproof revoke-key: write {}: {e}",
+            revoked_file.display()
+        );
+        return ExitCode::from(1);
+    }
+    println!(
+        "Revoked {added} key(s) -> {} (total revoked: {})",
+        revoked_file.display(),
+        existing.len() + added
+    );
+    ExitCode::SUCCESS
 }

@@ -15,6 +15,7 @@ pub mod binary;
 pub mod lexer;
 pub mod pce;
 pub mod receipt;
+pub mod rup;
 pub mod spec_guard;
 pub mod subsets;
 pub mod vacuity_ast;

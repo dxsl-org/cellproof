@@ -11,7 +11,7 @@ use cellproof_core::binary::{
     embed_binary_proof_note, extract_binary_proof_note, inspect_binary, BinaryFormat, TargetTriple,
 };
 use cellproof_core::pce::{
-    extract_binary_pce_v2, sign_binary_pce_v2, verify_pce_at_exec, PceNoteV2,
+    extract_binary_pce_v2, sign_binary_pce_v2, verify_pce_at_exec_with_revocation, PceNoteV2,
 };
 use cellproof_core::receipt::{hex_encode, unpack_elf_note};
 use cellproof_core::vacuity_ast::ContractSpec;
@@ -23,7 +23,7 @@ use cellproof_engine::runner::local::LocalSandboxedRunner;
 use cellproof_engine::runner::wsl::WslRunner;
 use cellproof_engine::runner::{CommandRunner, RunnerLimits};
 
-use crate::cmd_lock::{read_trusted_pubkey, unlock_signing_key};
+use crate::cmd_lock::{read_revoked_pubkeys, read_trusted_pubkeys, unlock_signing_key};
 use crate::cmd_verify::load_spec_toml;
 
 pub struct InspectBinOpts {
@@ -50,6 +50,7 @@ pub struct SignBinOpts {
 pub struct VerifyBinOpts {
     pub binary: PathBuf,
     pub pubkey: PathBuf,
+    pub revoked: Option<PathBuf>,
     pub require: Option<String>,
     pub allow_partial: bool,
     pub json: bool,
@@ -157,17 +158,24 @@ pub fn run_sign_bin(opts: SignBinOpts) -> ExitCode {
     }
 }
 
-/// Fail-closed CellOS Loader exec-gate verification of an Ed25519-signed `CPRF` v2 binary.
-pub fn verify_binary_pce_file(
+/// Fail-closed CellOS Loader exec-gate verification of an Ed25519-signed `CPRF` v2 binary
+/// with multi-maintainer trust and Key Revocation List enforcement.
+pub fn verify_binary_pce_file_with_revocation(
     binary: &Path,
     pubkey: &Path,
+    revoked: Option<&Path>,
     require: Option<&str>,
     allow_partial: bool,
 ) -> Result<serde_json::Value, String> {
     let raw = std::fs::read(binary)
         .map_err(|e| format!("cannot read binary {}: {e}", binary.display()))?;
-    let pk = read_trusted_pubkey(pubkey)?;
-    let note = verify_pce_at_exec(&raw, &[pk], require, allow_partial)
+    let pks = read_trusted_pubkeys(pubkey)?;
+    let root_guess = pubkey
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or_else(|| Path::new("."));
+    let revoked_pks = read_revoked_pubkeys(revoked, Some(pubkey), root_guess)?;
+    let note = verify_pce_at_exec_with_revocation(&raw, &pks, &revoked_pks, require, allow_partial)
         .map_err(|e| format!("{}: {}", e.code, e.detail))?;
     Ok(serde_json::json!({
         "ok": true,
@@ -184,10 +192,22 @@ pub fn verify_binary_pce_file(
     }))
 }
 
+/// Fail-closed CellOS Loader exec-gate verification of an Ed25519-signed `CPRF` v2 binary.
+#[allow(dead_code)]
+pub fn verify_binary_pce_file(
+    binary: &Path,
+    pubkey: &Path,
+    require: Option<&str>,
+    allow_partial: bool,
+) -> Result<serde_json::Value, String> {
+    verify_binary_pce_file_with_revocation(binary, pubkey, None, require, allow_partial)
+}
+
 pub fn run_verify_bin(opts: VerifyBinOpts) -> ExitCode {
-    match verify_binary_pce_file(
+    match verify_binary_pce_file_with_revocation(
         &opts.binary,
         &opts.pubkey,
+        opts.revoked.as_deref(),
         opts.require.as_deref(),
         opts.allow_partial,
     ) {

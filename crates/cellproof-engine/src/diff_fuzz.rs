@@ -323,9 +323,14 @@ pub fn run_qfbv_bitblaster_differential_fuzz(
         let eq_res = solver.bv_eq(&res_var, &out);
         solver.assert_true(eq_res);
 
-        // Query 1 (incremental assumption `-matches_exp`): must be UNSAT (soundness!)
+        // Query 1 (incremental assumption `-matches_exp`): must be UNSAT + RUP-verified!
         match solver.solve_with_assumptions(&[-matches_exp], DEFAULT_MAX_CONFLICTS, 2_000, None) {
             SatOutcome::Unsat => {
+                solver.verify_last_unsat_rup().map_err(|e| {
+                    format!(
+                        "QF_BV RUP proof verification failed at case {case} ({op:?} w={width}): {e}"
+                    )
+                })?;
                 subchecks += 1;
             }
             SatOutcome::Sat(model) => {
@@ -482,6 +487,14 @@ pub fn run_incremental_cdcl_differential_fuzz(
                     subchecks += 1;
                 }
                 (SatOutcome::Unsat, SatOutcome::Unsat) => {
+                    inc.verify_last_unsat_rup().map_err(|e| {
+                        format!(
+                            "incremental CDCL RUP verification failed (inst={inst}, q={q}): {e}"
+                        )
+                    })?;
+                    fresh.verify_last_unsat_rup().map_err(|e| {
+                        format!("standalone CDCL RUP verification failed (inst={inst}, q={q}): {e}")
+                    })?;
                     subchecks += 1;
                 }
                 _ => {

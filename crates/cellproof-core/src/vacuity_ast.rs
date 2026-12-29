@@ -567,6 +567,10 @@ impl Parser {
                             | "Some"
                             | "Ok"
                             | "Err"
+                            | "wrap64"
+                            | "wrapping_add"
+                            | "wrapping_sub"
+                            | "wrapping_mul"
                     ) {
                         return Err(format!("disallowed call in contract predicate: {name}"));
                     }
@@ -594,8 +598,17 @@ impl Parser {
                         let idx = it.next().unwrap();
                         return Ok(make_index_expr(base, idx));
                     }
-                    if matches!(name.as_str(), "old" | "Some" | "Ok" | "Err") && args.len() != 1 {
+                    if matches!(name.as_str(), "old" | "Some" | "Ok" | "Err" | "wrap64")
+                        && args.len() != 1
+                    {
                         return Err(format!("{name}() requires exactly 1 argument"));
+                    }
+                    if matches!(
+                        name.as_str(),
+                        "wrapping_add" | "wrapping_sub" | "wrapping_mul"
+                    ) && args.len() != 2
+                    {
+                        return Err(format!("{name}() requires exactly 2 arguments"));
                     }
                     Ok(Expr::Call(name, args))
                 } else {
@@ -988,6 +1001,34 @@ pub fn eval_expr(expr: &Expr, env: &BTreeMap<String, Val>) -> Result<Val, String
                 match (eval_expr(&args[0], env)?, eval_expr(&args[1], env)?) {
                     (Val::Int(a), Val::Int(b)) => Ok(Val::Int(a.max(b))),
                     _ => Err(String::from("max() requires two integers")),
+                }
+            }
+            "wrap64" if args.len() == 1 => match eval_expr(&args[0], env)? {
+                Val::Int(a) => Ok(Val::Int((a as u64) as i128)),
+                _ => Err(String::from("wrap64() requires integer")),
+            },
+            "wrapping_add" if args.len() == 2 => {
+                match (eval_expr(&args[0], env)?, eval_expr(&args[1], env)?) {
+                    (Val::Int(a), Val::Int(b)) => {
+                        Ok(Val::Int((a as u64).wrapping_add(b as u64) as i128))
+                    }
+                    _ => Err(String::from("wrapping_add() requires two integers")),
+                }
+            }
+            "wrapping_sub" if args.len() == 2 => {
+                match (eval_expr(&args[0], env)?, eval_expr(&args[1], env)?) {
+                    (Val::Int(a), Val::Int(b)) => {
+                        Ok(Val::Int((a as u64).wrapping_sub(b as u64) as i128))
+                    }
+                    _ => Err(String::from("wrapping_sub() requires two integers")),
+                }
+            }
+            "wrapping_mul" if args.len() == 2 => {
+                match (eval_expr(&args[0], env)?, eval_expr(&args[1], env)?) {
+                    (Val::Int(a), Val::Int(b)) => {
+                        Ok(Val::Int((a as u64).wrapping_mul(b as u64) as i128))
+                    }
+                    _ => Err(String::from("wrapping_mul() requires two integers")),
                 }
             }
             _ => Err(format!("invalid builtin call: {name}")),

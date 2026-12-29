@@ -863,4 +863,43 @@ mod tests {
             assert_eq!(hex_encode(&summary.receipt_sha256), parsed.receipt_sha256());
         }
     }
+
+    #[cfg(all(feature = "receipt-json", feature = "signing"))]
+    #[test]
+    fn spec_v1_golden_compatibility_vectors() {
+        use crate::rup::{rup_certificate_sha256_hex, verify_rup_unsat, RupCertificate};
+        use crate::spec_guard::SignedSpecLock;
+        use alloc::collections::BTreeMap;
+        use alloc::vec;
+
+        // 1. CPRF v1 exact 16-byte header vector documented in docs/SPECIFICATION_V1.md
+        let note =
+            pack_elf_note_raw("V3", true, true, false, 2, 2, &[0x11; 32], &[0x22; 16]).unwrap();
+        assert_eq!(hex_encode(&note[0..16]), "43505246010403000200020000000000");
+
+        // 2. SignedSpecLock v1 canonical signing bytes documented in docs/SPECIFICATION_V1.md
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            String::from(".agents/specs/a.spec.toml"),
+            String::from("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        );
+        assert_eq!(
+            SignedSpecLock::canonical_signing_bytes(&entries),
+            b"cellproof-spec-lock-v1\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  .agents/specs/a.spec.toml\n"
+        );
+
+        // 3. RUP certificate verification & deterministic canonical SHA-256 digest
+        let cert = RupCertificate {
+            num_vars: 2,
+            original_clauses: vec![vec![1, 2], vec![1, -2], vec![-1, 2], vec![-1, -2]],
+            derived_clauses: vec![vec![1], vec![]],
+        };
+        let summary = verify_rup_unsat(&cert).unwrap();
+        assert_eq!(summary.original_clause_count, 4);
+        assert_eq!(summary.derived_clause_count, 2);
+        let d1 = rup_certificate_sha256_hex(&cert);
+        let d2 = rup_certificate_sha256_hex(&cert);
+        assert_eq!(d1.len(), 64);
+        assert_eq!(d1, d2);
+    }
 }

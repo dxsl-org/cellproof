@@ -14,6 +14,17 @@ use crate::receipt::{
 
 /// 8-byte trailer magic appended after the 64-byte `CPRF` proof note for universal
 /// post-link embedding across ELF64, PE32+, and Mach-O 64 binaries.
+mod elf64;
+mod macho64;
+mod pe64;
+
+use elf64::{parse_elf64, try_embed_elf64_note_section};
+use macho64::{
+    extract_macho64_cprf_section, parse_macho64, select_macho_slice,
+    try_overwrite_macho64_cprf_section,
+};
+use pe64::{extract_pe64_cprf_section, parse_pe64, try_overwrite_pe64_cprf_section};
+
 pub const PROOF_TRAILER_MAGIC: [u8; 8] = *b"CPRFTLR1";
 
 /// Total byte size of the universal proof note trailer:
@@ -593,161 +604,6 @@ pub fn embed_proof_note_trailer(
     Ok(out)
 }
 
-fn try_embed_elf64_note_section(base: &[u8], note: &[u8; NOTE_SIZE]) -> Option<Vec<u8>> {
-    if base.len() < 64 || &base[0..4] != b"\x7fELF" || base[4] != 2 || base[5] != 1 {
-        return None;
-    }
-    let shoff = read_u64_le(base, 40)? as usize;
-    let shentsize = read_u16_le(base, 58)? as usize;
-    let shnum = read_u16_le(base, 60)? as usize;
-    let shstrndx = read_u16_le(base, 62)? as usize;
-    if shoff == 0 || shentsize != 64 || shnum == 0 || shstrndx >= shnum {
-        return None;
-    }
-    let sh_table_end = shoff.checked_add(shnum.checked_mul(64)?)?;
-    if sh_table_end > base.len() {
-        return None;
-    }
-
-    let str_hdr = shoff + shstrndx * 64;
-    let str_off = read_u64_le(base, str_hdr + 24)? as usize;
-    let str_sz = read_u64_le(base, str_hdr + 32)? as usize;
-    let strtab = base.get(str_off..str_off.checked_add(str_sz)?)?;
-
-    // Check if `.note.cellproof` already exists with exact 64B size -> overwrite in place
-    for idx in 0..shnum {
-        let h = shoff + idx * 64;
-        let name_off = read_u32_le(base, h)? as usize;
-        if name_off < strtab.len() {
-            let end = strtab[name_off..]
-                .iter()
-                .position(|&b| b == 0)
-                .map_or(strtab.len(), |p| name_off + p);
-            if &strtab[name_off..end] == b".note.cellproof" {
-                let sec_off = read_u64_le(base, h + 24)? as usize;
-                let sec_sz = read_u64_le(base, h + 32)? as usize;
-                if sec_sz == NOTE_SIZE && sec_off.checked_add(NOTE_SIZE)? <= base.len() {
-                    let mut out = base.to_vec();
-                    out[sec_off..sec_off + NOTE_SIZE].copy_from_slice(note);
-                    return (extract_elf64_proof_note(&out) == Some(note.as_slice()))
-                        .then_some(out);
-                }
-            }
-        }
-    }
-
-    if shnum >= usize::from(u16::MAX) - 1 {
-        return None;
-    }
-
-    // Append strictly at EOF so existing PT_LOAD / dynamic offsets stay 100% untouched:
-    //   [original bytes][8B-aligned new .shstrtab][4B-aligned 64B .note.cellproof][new section header table]
-    let mut out = Vec::with_capacity(base.len() + str_sz + 32 + NOTE_SIZE + (shnum + 1) * 64);
-    out.extend_from_slice(base);
-    while out.len() % 8 != 0 {
-        out.push(0);
-    }
-    let new_shstr_off = out.len();
-    out.extend_from_slice(strtab);
-    if !strtab.ends_with(&[0]) {
-        out.push(0);
-    }
-    let note_name_off = (out.len() - new_shstr_off) as u32;
-    out.extend_from_slice(b".note.cellproof\0");
-    let new_shstr_sz = out.len() - new_shstr_off;
-
-    while out.len() % 4 != 0 {
-        out.push(0);
-    }
-    let note_sec_off = out.len();
-    out.extend_from_slice(note);
-
-    while out.len() % 8 != 0 {
-        out.push(0);
-    }
-    let new_shoff = out.len();
-    // Copy original section headers, updating the `.shstrtab` entry
-    let orig_sh_table = &base[shoff..sh_table_end];
-    out.extend_from_slice(orig_sh_table);
-    let updated_str_hdr = new_shoff + shstrndx * 64;
-    out[updated_str_hdr + 24..updated_str_hdr + 32]
-        .copy_from_slice(&(new_shstr_off as u64).to_le_bytes());
-    out[updated_str_hdr + 32..updated_str_hdr + 40]
-        .copy_from_slice(&(new_shstr_sz as u64).to_le_bytes());
-
-    // Append new `.note.cellproof` section header (`SHT_NOTE = 7`)
-    let mut note_sh = [0u8; 64];
-    note_sh[0..4].copy_from_slice(&note_name_off.to_le_bytes());
-    note_sh[4..8].copy_from_slice(&7u32.to_le_bytes()); // SHT_NOTE
-    note_sh[24..32].copy_from_slice(&(note_sec_off as u64).to_le_bytes());
-    note_sh[32..40].copy_from_slice(&(NOTE_SIZE as u64).to_le_bytes());
-    note_sh[48..56].copy_from_slice(&4u64.to_le_bytes()); // sh_addralign
-    out.extend_from_slice(&note_sh);
-
-    // Update ELF64 header `e_shoff` and `e_shnum`
-    out[40..48].copy_from_slice(&(new_shoff as u64).to_le_bytes());
-    out[60..62].copy_from_slice(&((shnum + 1) as u16).to_le_bytes());
-
-    (extract_elf64_proof_note(&out) == Some(note.as_slice())).then_some(out)
-}
-
-fn try_overwrite_pe64_cprf_section(base: &[u8], note: &[u8; NOTE_SIZE]) -> Option<Vec<u8>> {
-    let (_, _, _, secs) = parse_pe_headers(base)?;
-    for s in secs {
-        if s.name == ".cprf" || s.name == ".note.cellproof" {
-            let start = s.raw_ptr as usize;
-            let len = (s.raw_size as usize).min(s.virtual_size.max(s.raw_size) as usize);
-            if len >= NOTE_SIZE && start.checked_add(NOTE_SIZE)? <= base.len() {
-                let mut out = base.to_vec();
-                out[start..start + NOTE_SIZE].copy_from_slice(note);
-                return (extract_pe64_cprf_section(&out) == Some(note.as_slice())).then_some(out);
-            }
-        }
-    }
-    None
-}
-
-fn try_overwrite_macho64_cprf_section(base: &[u8], note: &[u8; NOTE_SIZE]) -> Option<Vec<u8>> {
-    if base.len() < 32 || base[0..4] != [0xcf, 0xfa, 0xed, 0xfe] {
-        return None;
-    }
-    let ncmds = read_u32_le(base, 16)? as usize;
-    let mut off = 32usize;
-    for _ in 0..ncmds.min(1024) {
-        if off + 8 > base.len() {
-            break;
-        }
-        let cmd = read_u32_le(base, off)?;
-        let cmdsize = read_u32_le(base, off + 4)? as usize;
-        if cmdsize < 8 || off + cmdsize > base.len() {
-            break;
-        }
-        if cmd == 0x19 && cmdsize >= 72 {
-            let nsects = read_u32_le(base, off + 64)? as usize;
-            let mut s_off = off + 72;
-            for _ in 0..nsects.min(256) {
-                if s_off + 80 > off + cmdsize {
-                    break;
-                }
-                let sectname = read_fixed_cstr(&base[s_off..s_off + 16]);
-                if sectname == "__cellproof" {
-                    let size = read_u64_le(base, s_off + 40)? as usize;
-                    let foff = read_u32_le(base, s_off + 48)? as usize;
-                    if size >= NOTE_SIZE && foff.checked_add(NOTE_SIZE)? <= base.len() {
-                        let mut out = base.to_vec();
-                        out[foff..foff + NOTE_SIZE].copy_from_slice(note);
-                        return (extract_macho64_cprf_section(&out) == Some(note.as_slice()))
-                            .then_some(out);
-                    }
-                }
-                s_off += 80;
-            }
-        }
-        off += cmdsize;
-    }
-    None
-}
-
 /// Embed a validated 64-byte `CPRF` proof note into an ELF64, PE32+, or Mach-O 64 binary.
 ///
 /// - For ELF64 binaries, writes or updates a native `.note.cellproof` (`SHT_NOTE`) section.
@@ -830,826 +686,15 @@ fn check_banned_name(name: &str, out: &mut Vec<String>) {
     }
 }
 
-fn parse_elf64(
-    data: &[u8],
-    trailer_note: Option<[u8; NOTE_SIZE]>,
-) -> Result<BinaryInspection, BinaryError> {
-    if data.len() < 64 || &data[0..4] != b"\x7fELF" || data[4] != 2 || data[5] != 1 {
-        return Err(BinaryError::new("MalformedElf", "not an ELF64 LE binary"));
-    }
-    let e_type = read_u16_le(data, 0x10).ok_or_else(|| BinaryError::new("MalformedElf", "hdr"))?;
-    let e_machine =
-        read_u16_le(data, 0x12).ok_or_else(|| BinaryError::new("MalformedElf", "machine"))?;
-    let e_entry =
-        read_u64_le(data, 0x18).ok_or_else(|| BinaryError::new("MalformedElf", "entry"))?;
-    let e_phoff =
-        read_u64_le(data, 0x20).ok_or_else(|| BinaryError::new("MalformedElf", "phoff"))? as usize;
-    let e_shoff =
-        read_u64_le(data, 0x28).ok_or_else(|| BinaryError::new("MalformedElf", "shoff"))? as usize;
-    let e_phentsize =
-        read_u16_le(data, 0x36).ok_or_else(|| BinaryError::new("MalformedElf", "phent"))? as usize;
-    let e_phnum =
-        read_u16_le(data, 0x38).ok_or_else(|| BinaryError::new("MalformedElf", "phnum"))? as usize;
-    let e_shentsize =
-        read_u16_le(data, 0x3a).ok_or_else(|| BinaryError::new("MalformedElf", "shent"))? as usize;
-    let e_shnum =
-        read_u16_le(data, 0x3c).ok_or_else(|| BinaryError::new("MalformedElf", "shnum"))? as usize;
-    let e_shstrndx = read_u16_le(data, 0x3e)
-        .ok_or_else(|| BinaryError::new("MalformedElf", "shstrndx"))? as usize;
-
-    let arch = match e_machine {
-        62 => BinaryArch::X86_64,
-        183 => BinaryArch::Aarch64,
-        243 => BinaryArch::Riscv64,
-        other => BinaryArch::Unknown(u32::from(other)),
-    };
-    let abi = match arch {
-        BinaryArch::X86_64 => CallingAbi::SysVAmd64,
-        BinaryArch::Aarch64 => CallingAbi::Aapcs64,
-        BinaryArch::Riscv64 => CallingAbi::Riscv64Lp64,
-        BinaryArch::Unknown(_) => CallingAbi::Unknown,
-    };
-
-    // Program headers: NX (`PT_GNU_STACK`) and RELRO (`PT_GNU_RELRO`)
-    let mut nx_stack = true;
-    let mut has_relro = false;
-    if e_phoff > 0 && e_phentsize >= 56 {
-        for idx in 0..e_phnum {
-            let Some(ph) = e_phoff.checked_add(idx.saturating_mul(e_phentsize)) else {
-                break;
-            };
-            let Some(p_type) = read_u32_le(data, ph) else {
-                break;
-            };
-            let Some(p_flags) = read_u32_le(data, ph + 4) else {
-                break;
-            };
-            if p_type == 0x6474_e551 {
-                // PT_GNU_STACK: PF_X (1) must be clear
-                nx_stack = (p_flags & 1) == 0;
-            } else if p_type == 0x6474_e552 {
-                // PT_GNU_RELRO
-                has_relro = true;
-            }
-        }
-    }
-
-    struct ElfSec {
-        sh_name: usize,
-        sh_type: u32,
-        sh_flags: u64,
-        sh_addr: u64,
-        sh_offset: usize,
-        sh_size: usize,
-        sh_link: u32,
-        sh_entsize: usize,
-    }
-    let mut secs = Vec::new();
-    if e_shoff > 0 && e_shentsize >= 64 && e_shnum > 0 {
-        for idx in 0..e_shnum {
-            let Some(h) = e_shoff.checked_add(idx.saturating_mul(e_shentsize)) else {
-                break;
-            };
-            if h + 64 > data.len() {
-                break;
-            }
-            secs.push(ElfSec {
-                sh_name: read_u32_le(data, h).unwrap_or(0) as usize,
-                sh_type: read_u32_le(data, h + 4).unwrap_or(0),
-                sh_flags: read_u64_le(data, h + 8).unwrap_or(0),
-                sh_addr: read_u64_le(data, h + 16).unwrap_or(0),
-                sh_offset: read_u64_le(data, h + 24).unwrap_or(0) as usize,
-                sh_size: read_u64_le(data, h + 32).unwrap_or(0) as usize,
-                sh_link: read_u32_le(data, h + 40).unwrap_or(0),
-                sh_entsize: read_u64_le(data, h + 56).unwrap_or(0) as usize,
-            });
-        }
-    }
-
-    let shstrtab: &[u8] = secs
-        .get(e_shstrndx)
-        .and_then(|s| data.get(s.sh_offset..s.sh_offset.saturating_add(s.sh_size)))
-        .unwrap_or(&[]);
-
-    let mut section_names = Vec::new();
-    for s in &secs {
-        if let Some(name) = read_cstr(shstrtab, s.sh_name) {
-            if !name.is_empty() {
-                section_names.push(name);
-            }
-        }
-    }
-
-    let mut symbols: Vec<BinarySymbol> = Vec::new();
-    let mut banned_imports: Vec<String> = Vec::new();
-    for sec in &secs {
-        if sec.sh_type != 2 && sec.sh_type != 11 {
-            continue;
-        }
-        let Some(str_sec) = secs.get(sec.sh_link as usize) else {
-            continue;
-        };
-        let Some(strtab) =
-            data.get(str_sec.sh_offset..str_sec.sh_offset.saturating_add(str_sec.sh_size))
-        else {
-            continue;
-        };
-        let entsize = sec.sh_entsize.max(24);
-        let count = sec.sh_size / entsize;
-        for i in 0..count {
-            let e = sec.sh_offset.saturating_add(i.saturating_mul(entsize));
-            if e + 24 > data.len() {
-                break;
-            }
-            let st_name = read_u32_le(data, e).unwrap_or(0) as usize;
-            let st_shndx = read_u16_le(data, e + 6).unwrap_or(0) as usize;
-            let st_value = read_u64_le(data, e + 8).unwrap_or(0);
-            let st_size = read_u64_le(data, e + 16).unwrap_or(0) as usize;
-            if st_name == 0 || st_name >= strtab.len() {
-                continue;
-            }
-            let Some(raw_name) = read_cstr(strtab, st_name) else {
-                continue;
-            };
-            if raw_name.is_empty() {
-                continue;
-            }
-            if st_shndx == 0 {
-                // Undefined imported symbol
-                check_banned_name(&raw_name, &mut banned_imports);
-                continue;
-            }
-            let Some(target_sec) = secs.get(st_shndx) else {
-                continue;
-            };
-            let is_exec = (target_sec.sh_flags & 0x4) != 0;
-            let Some(rel_off) = st_value.checked_sub(target_sec.sh_addr) else {
-                continue;
-            };
-            let file_offset = target_sec.sh_offset.saturating_add(rel_off as usize);
-            if file_offset > data.len() {
-                continue;
-            }
-            let normalized_name = normalize_symbol_name(&raw_name);
-            if !symbols
-                .iter()
-                .any(|s| s.raw_name == raw_name && s.file_offset == file_offset)
-            {
-                symbols.push(BinarySymbol {
-                    raw_name,
-                    normalized_name,
-                    addr: st_value,
-                    file_offset,
-                    size: st_size,
-                    is_executable: is_exec,
-                });
-            }
-        }
-    }
-
-    // Infer size for zero-sized executable symbols (common in hand-written asm or minimal stubs)
-    infer_missing_symbol_sizes(&mut symbols, data.len(), arch);
-
-    let note_bytes = trailer_note.or_else(|| {
-        extract_elf64_proof_note(data).map(|s| {
-            let mut arr = [0u8; NOTE_SIZE];
-            arr.copy_from_slice(s);
-            arr
-        })
-    });
-    let proof_note = note_bytes.and_then(|n| unpack_elf_note(&n).ok());
-
-    Ok(BinaryInspection {
-        format: BinaryFormat::Elf64,
-        arch,
-        abi,
-        entry_point: e_entry,
-        sections: section_names,
-        symbols,
-        hardening: SecurityHardeningReport {
-            nx_or_dep: nx_stack,
-            pie_or_aslr: e_type == 3 || e_type == 1, // ET_DYN or ET_REL
-            relro_or_cfg: has_relro,
-            banned_imports,
-        },
-        proof_note,
-    })
-}
-
-struct PeSec {
-    name: String,
-    virtual_size: u32,
-    virtual_addr: u32,
-    raw_size: u32,
-    raw_ptr: u32,
-    characteristics: u32,
-}
-
-fn pe_rva_to_offset(secs: &[PeSec], rva: u32) -> Option<(usize, usize)> {
-    for (idx, s) in secs.iter().enumerate() {
-        let span = s.virtual_size.max(s.raw_size);
-        if rva >= s.virtual_addr && rva < s.virtual_addr.saturating_add(span) {
-            let delta = (rva - s.virtual_addr) as usize;
-            return Some((idx, (s.raw_ptr as usize).checked_add(delta)?));
-        }
-    }
-    None
-}
-
-fn parse_pe_headers(data: &[u8]) -> Option<(usize, usize, usize, Vec<PeSec>)> {
-    if data.len() < 0x40 || &data[0..2] != b"MZ" {
-        return None;
-    }
-    let pe_off = read_u32_le(data, 0x3c)? as usize;
-    if data.get(pe_off..pe_off + 4)? != b"PE\0\0" {
-        return None;
-    }
-    let coff = pe_off + 4;
-    let num_secs = read_u16_le(data, coff + 2)? as usize;
-    let opt_size = read_u16_le(data, coff + 16)? as usize;
-    let opt = coff + 20;
-    let sec_base = opt.checked_add(opt_size)?;
-
-    let symtab_off = read_u32_le(data, coff + 8)? as usize;
-    let num_syms = read_u32_le(data, coff + 12)? as usize;
-    let strtab_off = symtab_off.checked_add(num_syms.checked_mul(18)?)?;
-    let coff_strtab = if symtab_off > 0 && strtab_off + 4 <= data.len() {
-        let str_len = read_u32_le(data, strtab_off)? as usize;
-        data.get(strtab_off..strtab_off.saturating_add(str_len).min(data.len()))
-            .unwrap_or(&[])
-    } else {
-        &[]
-    };
-
-    let mut secs = Vec::with_capacity(num_secs.min(128));
-    for i in 0..num_secs {
-        let h = sec_base.checked_add(i.checked_mul(40)?)?;
-        if h + 40 > data.len() {
-            break;
-        }
-        let raw_name = read_fixed_cstr(&data[h..h + 8]);
-        let name = if let Some(num_str) = raw_name.strip_prefix('/') {
-            num_str
-                .parse::<usize>()
-                .ok()
-                .and_then(|off| read_cstr(coff_strtab, off))
-                .unwrap_or(raw_name)
-        } else {
-            raw_name
-        };
-        secs.push(PeSec {
-            name,
-            virtual_size: read_u32_le(data, h + 8)?,
-            virtual_addr: read_u32_le(data, h + 12)?,
-            raw_size: read_u32_le(data, h + 16)?,
-            raw_ptr: read_u32_le(data, h + 20)?,
-            characteristics: read_u32_le(data, h + 36)?,
-        });
-    }
-    Some((coff, opt, opt_size, secs))
-}
-
-fn extract_pe64_cprf_section(data: &[u8]) -> Option<&[u8]> {
-    let (_, _, _, secs) = parse_pe_headers(data)?;
-    for s in secs {
-        if s.name == ".cprf" || s.name == ".note.cellproof" {
-            let start = s.raw_ptr as usize;
-            let len = (s.raw_size as usize).min(s.virtual_size.max(s.raw_size) as usize);
-            if len >= NOTE_SIZE {
-                let slice = data.get(start..start + NOTE_SIZE)?;
-                if slice[0..4] == NOTE_MAGIC {
-                    return Some(slice);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn parse_pe64(
-    data: &[u8],
-    trailer_note: Option<[u8; NOTE_SIZE]>,
-) -> Result<BinaryInspection, BinaryError> {
-    let (coff, opt, opt_size, secs) = parse_pe_headers(data)
-        .ok_or_else(|| BinaryError::new("MalformedPe", "not a valid PE32+ binary"))?;
-
-    let machine = read_u16_le(data, coff).ok_or_else(|| BinaryError::new("MalformedPe", "mach"))?;
-    let arch = match machine {
-        0x8664 => BinaryArch::X86_64,
-        0xaa64 => BinaryArch::Aarch64,
-        other => BinaryArch::Unknown(u32::from(other)),
-    };
-    let abi = match arch {
-        BinaryArch::X86_64 => CallingAbi::Win64,
-        BinaryArch::Aarch64 => CallingAbi::Aapcs64,
-        _ => CallingAbi::Unknown,
-    };
-
-    if opt_size < 112 {
-        return Err(BinaryError::new(
-            "MalformedPe",
-            "PE optional header too small for PE32+",
-        ));
-    }
-    let opt_magic =
-        read_u16_le(data, opt).ok_or_else(|| BinaryError::new("MalformedPe", "opt_magic"))?;
-    if opt_magic != 0x020b {
-        return Err(BinaryError::new(
-            "MalformedPe",
-            format!("expected PE32+ magic 0x20b, got {opt_magic:#x}"),
-        ));
-    }
-
-    let entry_rva = read_u32_le(data, opt + 16).unwrap_or(0);
-    let image_base = read_u64_le(data, opt + 24).unwrap_or(0);
-    let dll_chars = read_u16_le(data, opt + 70).unwrap_or(0);
-    let num_rva = read_u32_le(data, opt + 108).unwrap_or(0) as usize;
-
-    let mut symbols: Vec<BinarySymbol> = Vec::new();
-    let mut banned_imports: Vec<String> = Vec::new();
-
-    // 1. Parse PE Export Directory (DataDirectory[0])
-    if num_rva >= 1 && opt_size >= 120 {
-        let export_rva = read_u32_le(data, opt + 112).unwrap_or(0);
-        let export_sz = read_u32_le(data, opt + 116).unwrap_or(0);
-        if export_rva > 0 && export_sz >= 40 {
-            if let Some((_, exp_off)) = pe_rva_to_offset(&secs, export_rva) {
-                let num_names = read_u32_le(data, exp_off + 24).unwrap_or(0) as usize;
-                let funcs_rva = read_u32_le(data, exp_off + 28).unwrap_or(0);
-                let names_rva = read_u32_le(data, exp_off + 32).unwrap_or(0);
-                let ords_rva = read_u32_le(data, exp_off + 36).unwrap_or(0);
-                if let (Some((_, funcs_off)), Some((_, names_off)), Some((_, ords_off))) = (
-                    pe_rva_to_offset(&secs, funcs_rva),
-                    pe_rva_to_offset(&secs, names_rva),
-                    pe_rva_to_offset(&secs, ords_rva),
-                ) {
-                    for i in 0..num_names.min(4096) {
-                        let Some(name_rva) = read_u32_le(data, names_off + i * 4) else {
-                            break;
-                        };
-                        let Some(ord) = read_u16_le(data, ords_off + i * 2) else {
-                            break;
-                        };
-                        let Some(fn_rva) = read_u32_le(data, funcs_off + (ord as usize) * 4) else {
-                            break;
-                        };
-                        let Some((_, name_off)) = pe_rva_to_offset(&secs, name_rva) else {
-                            continue;
-                        };
-                        let Some(raw_name) = read_cstr(data, name_off) else {
-                            continue;
-                        };
-                        if let Some((sec_idx, file_offset)) = pe_rva_to_offset(&secs, fn_rva) {
-                            let is_exec = (secs[sec_idx].characteristics & 0x2000_0000) != 0;
-                            let normalized_name = normalize_symbol_name(&raw_name);
-                            if !symbols
-                                .iter()
-                                .any(|s| s.raw_name == raw_name && s.file_offset == file_offset)
-                            {
-                                symbols.push(BinarySymbol {
-                                    raw_name,
-                                    normalized_name,
-                                    addr: image_base.saturating_add(u64::from(fn_rva)),
-                                    file_offset,
-                                    size: 0,
-                                    is_executable: is_exec,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 2. Parse COFF Symbol Table (emitted by `zig cc` / MinGW)
-    let symtab_off = read_u32_le(data, coff + 8).unwrap_or(0) as usize;
-    let num_syms = read_u32_le(data, coff + 12).unwrap_or(0) as usize;
-    if symtab_off > 0 && num_syms > 0 {
-        let strtab_off = symtab_off.saturating_add(num_syms.saturating_mul(18));
-        let coff_strtab = if strtab_off + 4 <= data.len() {
-            let len = read_u32_le(data, strtab_off).unwrap_or(0) as usize;
-            data.get(strtab_off..strtab_off.saturating_add(len).min(data.len()))
-                .unwrap_or(&[])
-        } else {
-            &[]
-        };
-        let mut idx = 0usize;
-        while idx < num_syms {
-            let e = symtab_off.saturating_add(idx.saturating_mul(18));
-            if e + 18 > data.len() {
-                break;
-            }
-            let zeroes = read_u32_le(data, e).unwrap_or(0);
-            let raw_name = if zeroes == 0 {
-                let str_off = read_u32_le(data, e + 4).unwrap_or(0) as usize;
-                read_cstr(coff_strtab, str_off).unwrap_or_default()
-            } else {
-                read_fixed_cstr(&data[e..e + 8])
-            };
-            let value = read_u32_le(data, e + 8).unwrap_or(0) as usize;
-            let sec_num = read_u16_le(data, e + 12).unwrap_or(0) as i16;
-            let aux_count = data[e + 17] as usize;
-            idx += 1 + aux_count;
-
-            if raw_name.is_empty() {
-                continue;
-            }
-            if sec_num == 0 {
-                check_banned_name(&raw_name, &mut banned_imports);
-                continue;
-            }
-            if sec_num > 0 {
-                if let Some(sec) = secs.get((sec_num - 1) as usize) {
-                    let file_offset = (sec.raw_ptr as usize).saturating_add(value);
-                    let is_exec = (sec.characteristics & 0x2000_0000) != 0;
-                    if file_offset < data.len()
-                        && !symbols
-                            .iter()
-                            .any(|s| s.raw_name == raw_name && s.file_offset == file_offset)
-                    {
-                        let normalized_name = normalize_symbol_name(&raw_name);
-                        symbols.push(BinarySymbol {
-                            raw_name,
-                            normalized_name,
-                            addr: image_base
-                                .saturating_add(u64::from(sec.virtual_addr))
-                                .saturating_add(value as u64),
-                            file_offset,
-                            size: 0,
-                            is_executable: is_exec,
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    // Compute PE function sizes within their section raw bounds
-    infer_pe_symbol_sizes(&mut symbols, &secs, data, arch);
-
-    let note_bytes = trailer_note.or_else(|| {
-        extract_pe64_cprf_section(data).map(|s| {
-            let mut arr = [0u8; NOTE_SIZE];
-            arr.copy_from_slice(s);
-            arr
-        })
-    });
-    let proof_note = note_bytes.and_then(|n| unpack_elf_note(&n).ok());
-
-    Ok(BinaryInspection {
-        format: BinaryFormat::Pe64,
-        arch,
-        abi,
-        entry_point: image_base.saturating_add(u64::from(entry_rva)),
-        sections: secs.into_iter().map(|s| s.name).collect(),
-        symbols,
-        hardening: SecurityHardeningReport {
-            nx_or_dep: (dll_chars & 0x0100) != 0,
-            pie_or_aslr: (dll_chars & 0x0040) != 0,
-            relro_or_cfg: (dll_chars & 0x4000) != 0 || (dll_chars & 0x0020) != 0,
-            banned_imports,
-        },
-        proof_note,
-    })
-}
-
-fn unwrap_macho_slice(data: &[u8]) -> Option<&[u8]> {
-    if data.len() < 32 {
-        return None;
-    }
-    if data[0..4] == [0xcf, 0xfa, 0xed, 0xfe] {
-        return Some(data);
-    }
-    // Universal / Fat Mach-O (`0xCAFEBABE`, big-endian header)
-    if data[0..4] == [0xca, 0xfe, 0xba, 0xbe] {
-        let nfat = read_u32_be(data, 4)? as usize;
-        for i in 0..nfat.min(16) {
-            let entry = 8 + i * 20;
-            if entry + 20 > data.len() {
-                break;
-            }
-            let off = read_u32_be(data, entry + 8)? as usize;
-            let sz = read_u32_be(data, entry + 12)? as usize;
-            if let Some(slice) = data.get(off..off.checked_add(sz)?) {
-                if slice.len() >= 32 && slice[0..4] == [0xcf, 0xfa, 0xed, 0xfe] {
-                    return Some(slice);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn extract_macho64_cprf_section(data: &[u8]) -> Option<&[u8]> {
-    let slice = unwrap_macho_slice(data)?;
-    let ncmds = read_u32_le(slice, 16)? as usize;
-    let mut off = 32usize;
-    for _ in 0..ncmds.min(1024) {
-        if off + 8 > slice.len() {
-            break;
-        }
-        let cmd = read_u32_le(slice, off)?;
-        let cmdsize = read_u32_le(slice, off + 4)? as usize;
-        if cmdsize < 8 || off + cmdsize > slice.len() {
-            break;
-        }
-        if cmd == 0x19 && cmdsize >= 72 {
-            // LC_SEGMENT_64
-            let nsects = read_u32_le(slice, off + 64)? as usize;
-            let mut s_off = off + 72;
-            for _ in 0..nsects.min(256) {
-                if s_off + 80 > off + cmdsize {
-                    break;
-                }
-                let sectname = read_fixed_cstr(&slice[s_off..s_off + 16]);
-                if sectname == "__cellproof" {
-                    let size = read_u64_le(slice, s_off + 40)? as usize;
-                    let foff = read_u32_le(slice, s_off + 48)? as usize;
-                    if size >= NOTE_SIZE {
-                        let bytes = slice.get(foff..foff + NOTE_SIZE)?;
-                        if bytes[0..4] == NOTE_MAGIC {
-                            return Some(bytes);
-                        }
-                    }
-                }
-                s_off += 80;
-            }
-        }
-        off += cmdsize;
-    }
-    None
-}
-
-fn parse_macho64(
-    data: &[u8],
-    trailer_note: Option<[u8; NOTE_SIZE]>,
-) -> Result<BinaryInspection, BinaryError> {
-    let slice = unwrap_macho_slice(data)
-        .ok_or_else(|| BinaryError::new("MalformedMachO", "not a Mach-O 64 binary"))?;
-    let cputype = read_u32_le(slice, 4).unwrap_or(0);
-    let filetype = read_u32_le(slice, 12).unwrap_or(0);
-    let ncmds = read_u32_le(slice, 16).unwrap_or(0) as usize;
-    let flags = read_u32_le(slice, 24).unwrap_or(0);
-
-    let arch = match cputype {
-        0x0100_0007 => BinaryArch::X86_64,
-        0x0100_000c => BinaryArch::Aarch64,
-        other => BinaryArch::Unknown(other),
-    };
-    let abi = match arch {
-        BinaryArch::X86_64 => CallingAbi::SysVAmd64,
-        BinaryArch::Aarch64 => CallingAbi::Aapcs64,
-        _ => CallingAbi::Unknown,
-    };
-
-    struct MachSec {
-        name: String,
-        addr: u64,
-        size: usize,
-        offset: usize,
-        is_exec: bool,
-    }
-    let mut secs: Vec<MachSec> = Vec::new();
-    let mut has_data_const = false;
-    let mut entry_point = 0u64;
-    let mut symtab_cmd: Option<(usize, usize, usize, usize)> = None;
-
-    let mut off = 32usize;
-    for _ in 0..ncmds.min(2048) {
-        if off + 8 > slice.len() {
-            break;
-        }
-        let cmd = read_u32_le(slice, off).unwrap_or(0);
-        let cmdsize = read_u32_le(slice, off + 4).unwrap_or(0) as usize;
-        if cmdsize < 8 || off + cmdsize > slice.len() {
-            break;
-        }
-        match cmd {
-            0x19 if cmdsize >= 72 => {
-                // LC_SEGMENT_64
-                let segname = read_fixed_cstr(&slice[off + 8..off + 24]);
-                if segname == "__DATA_CONST" {
-                    has_data_const = true;
-                }
-                let nsects = read_u32_le(slice, off + 64).unwrap_or(0) as usize;
-                let mut s_off = off + 72;
-                for _ in 0..nsects.min(512) {
-                    if s_off + 80 > off + cmdsize {
-                        break;
-                    }
-                    let sectname = read_fixed_cstr(&slice[s_off..s_off + 16]);
-                    let sec_seg = read_fixed_cstr(&slice[s_off + 16..s_off + 32]);
-                    let addr = read_u64_le(slice, s_off + 32).unwrap_or(0);
-                    let size = read_u64_le(slice, s_off + 40).unwrap_or(0) as usize;
-                    let foff = read_u32_le(slice, s_off + 48).unwrap_or(0) as usize;
-                    let sflags = read_u32_le(slice, s_off + 64).unwrap_or(0);
-                    let is_exec = sectname == "__text" || (sflags & 0x8000_0000) != 0;
-                    secs.push(MachSec {
-                        name: format!("{sec_seg},{sectname}"),
-                        addr,
-                        size,
-                        offset: foff,
-                        is_exec,
-                    });
-                    s_off += 80;
-                }
-            }
-            0x02 if cmdsize >= 24 => {
-                // LC_SYMTAB
-                let symoff = read_u32_le(slice, off + 8).unwrap_or(0) as usize;
-                let nsyms = read_u32_le(slice, off + 12).unwrap_or(0) as usize;
-                let stroff = read_u32_le(slice, off + 16).unwrap_or(0) as usize;
-                let strsize = read_u32_le(slice, off + 20).unwrap_or(0) as usize;
-                symtab_cmd = Some((symoff, nsyms, stroff, strsize));
-            }
-            0x8000_0028 if cmdsize >= 16 => {
-                // LC_MAIN
-                entry_point = read_u64_le(slice, off + 8).unwrap_or(0);
-            }
-            _ => {}
-        }
-        off += cmdsize;
-    }
-
-    let mut symbols: Vec<BinarySymbol> = Vec::new();
-    let mut banned_imports: Vec<String> = Vec::new();
-    if let Some((symoff, nsyms, stroff, strsize)) = symtab_cmd {
-        let strtab = slice
-            .get(stroff..stroff.saturating_add(strsize).min(slice.len()))
-            .unwrap_or(&[]);
-        for i in 0..nsyms.min(16384) {
-            let e = symoff.saturating_add(i.saturating_mul(16));
-            if e + 16 > slice.len() {
-                break;
-            }
-            let n_strx = read_u32_le(slice, e).unwrap_or(0) as usize;
-            let n_type = slice[e + 4];
-            let n_sect = slice[e + 5] as usize;
-            let n_value = read_u64_le(slice, e + 8).unwrap_or(0);
-            let Some(raw_name) = read_cstr(strtab, n_strx) else {
-                continue;
-            };
-            if raw_name.is_empty() {
-                continue;
-            }
-            // Skip STAB debug symbols
-            if (n_type & 0xe0) != 0 {
-                continue;
-            }
-            if n_sect == 0 {
-                check_banned_name(&raw_name, &mut banned_imports);
-                continue;
-            }
-            if let Some(sec) = secs.get(n_sect - 1) {
-                let Some(rel) = n_value.checked_sub(sec.addr) else {
-                    continue;
-                };
-                let file_offset = sec.offset.saturating_add(rel as usize);
-                if file_offset < slice.len() {
-                    let normalized_name = normalize_symbol_name(&raw_name);
-                    symbols.push(BinarySymbol {
-                        raw_name,
-                        normalized_name,
-                        addr: n_value,
-                        file_offset,
-                        size: 0,
-                        is_executable: sec.is_exec,
-                    });
-                }
-            }
-        }
-    }
-
-    // Infer symbol sizes bounded by each Mach-O section
-    for idx in 0..symbols.len() {
-        if !symbols[idx].is_executable || symbols[idx].size > 0 {
-            continue;
-        }
-        let off_i = symbols[idx].file_offset;
-        let sec_end = secs
-            .iter()
-            .find(|s| off_i >= s.offset && off_i < s.offset.saturating_add(s.size))
-            .map_or(slice.len(), |s| {
-                s.offset.saturating_add(s.size).min(slice.len())
-            });
-        let next_off = symbols
-            .iter()
-            .filter(|o| o.is_executable && o.file_offset > off_i && o.file_offset <= sec_end)
-            .map(|o| o.file_offset)
-            .min()
-            .unwrap_or(sec_end);
-        symbols[idx].size = next_off.saturating_sub(off_i);
-    }
-
-    let note_bytes = trailer_note.or_else(|| {
-        extract_macho64_cprf_section(slice).map(|s| {
-            let mut arr = [0u8; NOTE_SIZE];
-            arr.copy_from_slice(s);
-            arr
-        })
-    });
-    let proof_note = note_bytes.and_then(|n| unpack_elf_note(&n).ok());
-
-    Ok(BinaryInspection {
-        format: BinaryFormat::MachO64,
-        arch,
-        abi,
-        entry_point,
-        sections: secs.into_iter().map(|s| s.name).collect(),
-        symbols,
-        hardening: SecurityHardeningReport {
-            nx_or_dep: (flags & 0x0002_0000) == 0, // MH_ALLOW_STACK_EXECUTION absent
-            pie_or_aslr: (flags & 0x0020_0000) != 0 || filetype == 6 || filetype == 1,
-            relro_or_cfg: has_data_const || (flags & 0x1) != 0,
-            banned_imports,
-        },
-        proof_note,
-    })
-}
-
-fn infer_missing_symbol_sizes(symbols: &mut [BinarySymbol], file_len: usize, arch: BinaryArch) {
-    let mut exec_offsets: Vec<usize> = symbols
-        .iter()
-        .filter(|s| s.is_executable)
-        .map(|s| s.file_offset)
-        .collect();
-    exec_offsets.sort_unstable();
-    exec_offsets.dedup();
-
-    for sym in symbols.iter_mut() {
-        if sym.is_executable && sym.size == 0 {
-            let next = exec_offsets
-                .iter()
-                .copied()
-                .find(|&o| o > sym.file_offset)
-                .unwrap_or(file_len);
-            let mut sz = next.saturating_sub(sym.file_offset);
-            if arch == BinaryArch::Aarch64 {
-                sz &= !3usize;
-            } else if arch == BinaryArch::Riscv64 {
-                sz &= !1usize;
-            }
-            sym.size = sz;
-        }
-    }
-}
-
-fn infer_pe_symbol_sizes(
-    symbols: &mut [BinarySymbol],
-    secs: &[PeSec],
-    data: &[u8],
-    arch: BinaryArch,
-) {
-    let exec_offsets: Vec<usize> = {
-        let mut v: Vec<usize> = symbols
-            .iter()
-            .filter(|s| s.is_executable)
-            .map(|s| s.file_offset)
-            .collect();
-        v.sort_unstable();
-        v.dedup();
-        v
-    };
-    for sym in symbols.iter_mut() {
-        if !sym.is_executable || sym.size > 0 {
-            continue;
-        }
-        let sec_end = secs
-            .iter()
-            .find(|s| {
-                let start = s.raw_ptr as usize;
-                let span = (s.virtual_size.min(s.raw_size)) as usize;
-                let end = start.saturating_add(if span > 0 { span } else { s.raw_size as usize });
-                sym.file_offset >= start && sym.file_offset < end
-            })
-            .map_or(data.len(), |s| {
-                let span = if s.virtual_size > 0 && s.virtual_size <= s.raw_size {
-                    s.virtual_size as usize
-                } else {
-                    s.raw_size as usize
-                };
-                (s.raw_ptr as usize).saturating_add(span).min(data.len())
-            });
-        let next = exec_offsets
-            .iter()
-            .copied()
-            .find(|&o| o > sym.file_offset && o <= sec_end)
-            .unwrap_or(sec_end);
-        let mut sz = next.saturating_sub(sym.file_offset);
-        // Trim trailing x86-64 INT3 (`0xCC`) padding emitted by MSVC/LLVM/Zig PE linkers
-        if arch == BinaryArch::X86_64 {
-            while sz > 1 && data.get(sym.file_offset + sz - 1) == Some(&0xcc) {
-                sz -= 1;
-            }
-        }
-        sym.size = sz;
-    }
-}
-
 /// Inspect any ELF64, PE32+ (Windows `.exe`/`.dll`), or Mach-O 64 (macOS / Universal) binary
 /// in pure Safe Rust (`no_std`, 0 external deps).
-pub fn inspect_binary(data: &[u8]) -> Result<BinaryInspection, BinaryError> {
+///
+/// For Fat/Universal Mach-O binaries, inspects EVERY slice (intersecting hardening flags and
+/// uniting banned imports across all slices) and selects `preferred_arch` if provided.
+pub fn inspect_binary_for_arch(
+    data: &[u8],
+    preferred_arch: Option<BinaryArch>,
+) -> Result<BinaryInspection, BinaryError> {
     let (base, trailer_note) = strip_proof_trailer(data);
     if base.len() >= 4 && &base[0..4] == b"\x7fELF" {
         return parse_elf64(base, trailer_note);
@@ -1660,7 +705,7 @@ pub fn inspect_binary(data: &[u8]) -> Result<BinaryInspection, BinaryError> {
     if base.len() >= 4
         && (base[0..4] == [0xcf, 0xfa, 0xed, 0xfe] || base[0..4] == [0xca, 0xfe, 0xba, 0xbe])
     {
-        return parse_macho64(base, trailer_note);
+        return parse_macho64(base, preferred_arch, trailer_note);
     }
     Err(BinaryError::new(
         "UnsupportedBinaryFormat",
@@ -1668,21 +713,28 @@ pub fn inspect_binary(data: &[u8]) -> Result<BinaryInspection, BinaryError> {
     ))
 }
 
+/// Inspect any ELF64, PE32+ (Windows `.exe`/`.dll`), or Mach-O 64 (macOS / Universal) binary
+/// in pure Safe Rust (`no_std`, 0 external deps).
+pub fn inspect_binary(data: &[u8]) -> Result<BinaryInspection, BinaryError> {
+    inspect_binary_for_arch(data, None)
+}
+
 /// Extract the exact executable machine-code bytes of `symbol_query` from an ELF64, PE32+,
-/// or Mach-O 64 binary. Fails closed if the symbol is missing, zero-sized, or ambiguous.
-pub fn extract_binary_function<'a>(
+/// or Mach-O 64 binary (selecting `preferred_arch` for Fat/Universal Mach-O).
+/// Fails closed if the symbol is missing, zero-sized, or ambiguous.
+pub fn extract_binary_function_for_arch<'a>(
     data: &'a [u8],
     symbol_query: &str,
+    preferred_arch: Option<BinaryArch>,
 ) -> Result<ExtractedBinaryFunction<'a>, BinaryError> {
     let (base, _) = strip_proof_trailer(data);
     let slice = if base.len() >= 4 && base[0..4] == [0xca, 0xfe, 0xba, 0xbe] {
-        unwrap_macho_slice(base)
-            .ok_or_else(|| BinaryError::new("MalformedMachO", "no 64-bit slice in Fat Mach-O"))?
+        select_macho_slice(base, preferred_arch)?
     } else {
         base
     };
 
-    let inspection = inspect_binary(data)?;
+    let inspection = inspect_binary_for_arch(data, preferred_arch)?;
     let exact: Vec<&BinarySymbol> = inspection
         .symbols
         .iter()
@@ -1749,21 +801,31 @@ pub fn extract_binary_function<'a>(
     })
 }
 
+/// Extract the exact executable machine-code bytes of `symbol_query` from an ELF64, PE32+,
+/// or Mach-O 64 binary. Fails closed if the symbol is missing, zero-sized, or ambiguous.
+pub fn extract_binary_function<'a>(
+    data: &'a [u8],
+    symbol_query: &str,
+) -> Result<ExtractedBinaryFunction<'a>, BinaryError> {
+    extract_binary_function_for_arch(data, symbol_query, None)
+}
+
 /// Extract an executable function (or internal entry point) by its virtual address `target_addr`
-/// for intra-binary `CALL`/`BL`/`JAL` inlining across ELF64, PE32+, and Mach-O 64.
-pub fn extract_binary_function_by_addr<'a>(
+/// for intra-binary `CALL`/`BL`/`JAL` inlining across ELF64, PE32+, and Mach-O 64,
+/// selecting `preferred_arch` for Fat/Universal Mach-O containers.
+pub fn extract_binary_function_by_addr_for_arch<'a>(
     data: &'a [u8],
     target_addr: u64,
+    preferred_arch: Option<BinaryArch>,
 ) -> Result<ExtractedBinaryFunction<'a>, BinaryError> {
     let (base, _) = strip_proof_trailer(data);
     let slice = if base.len() >= 4 && base[0..4] == [0xca, 0xfe, 0xba, 0xbe] {
-        unwrap_macho_slice(base)
-            .ok_or_else(|| BinaryError::new("MalformedMachO", "no 64-bit slice in Fat Mach-O"))?
+        select_macho_slice(base, preferred_arch)?
     } else {
         base
     };
 
-    let inspection = inspect_binary(data)?;
+    let inspection = inspect_binary_for_arch(data, preferred_arch)?;
     let exact = inspection
         .symbols
         .iter()
@@ -1811,6 +873,15 @@ pub fn extract_binary_function_by_addr<'a>(
     })
 }
 
+/// Extract an executable function (or internal entry point) by its virtual address `target_addr`
+/// for intra-binary `CALL`/`BL`/`JAL` inlining across ELF64, PE32+, and Mach-O 64.
+pub fn extract_binary_function_by_addr<'a>(
+    data: &'a [u8],
+    target_addr: u64,
+) -> Result<ExtractedBinaryFunction<'a>, BinaryError> {
+    extract_binary_function_by_addr_for_arch(data, target_addr, None)
+}
+
 /// A read-only initialized section (`.rodata`, `.rdata`, `__TEXT,__const`, `.text`) mapped at
 /// its virtual address for PC-relative lookup-table and constant-pool verification in Layer B2.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1821,151 +892,39 @@ pub struct ReadOnlySection<'a> {
 }
 
 /// Extract all read-only, allocated, initialized sections from an ELF64, PE32+, or Mach-O 64
-/// (including Universal Fat) binary in pure `no_std`.
-pub fn extract_readonly_sections<'a>(
+/// (including Universal Fat, selecting `preferred_arch` if provided) binary in pure `no_std`.
+pub fn extract_readonly_sections_for_arch<'a>(
     data: &'a [u8],
+    preferred_arch: Option<BinaryArch>,
 ) -> Result<Vec<ReadOnlySection<'a>>, BinaryError> {
     let (base, _) = strip_proof_trailer(data);
     let slice = if base.len() >= 4 && base[0..4] == [0xca, 0xfe, 0xba, 0xbe] {
-        unwrap_macho_slice(base)
-            .ok_or_else(|| BinaryError::new("MalformedMachO", "no 64-bit slice in Fat Mach-O"))?
+        select_macho_slice(base, preferred_arch)?
     } else {
         base
     };
 
-    let mut out = Vec::new();
-    // ELF64 LE
-    if slice.len() >= 64 && &slice[0..4] == b"\x7fELF" && slice[4] == 2 && slice[5] == 1 {
-        let e_shoff = read_u64_le(slice, 0x28).unwrap_or(0) as usize;
-        let e_shentsize = read_u16_le(slice, 0x3a).unwrap_or(0) as usize;
-        let e_shnum = read_u16_le(slice, 0x3c).unwrap_or(0) as usize;
-        let e_shstrndx = read_u16_le(slice, 0x3e).unwrap_or(0) as usize;
-        if e_shoff > 0 && e_shentsize >= 64 && e_shnum > 0 {
-            let shstrtab: &[u8] = if e_shstrndx < e_shnum {
-                let sh = e_shoff.saturating_add(e_shstrndx.saturating_mul(e_shentsize));
-                if sh + 64 <= slice.len() {
-                    let off = read_u64_le(slice, sh + 24).unwrap_or(0) as usize;
-                    let sz = read_u64_le(slice, sh + 32).unwrap_or(0) as usize;
-                    slice.get(off..off.saturating_add(sz)).unwrap_or(&[])
-                } else {
-                    &[]
-                }
-            } else {
-                &[]
-            };
-            for idx in 0..e_shnum {
-                let Some(h) = e_shoff.checked_add(idx.saturating_mul(e_shentsize)) else {
-                    break;
-                };
-                if h + 64 > slice.len() {
-                    break;
-                }
-                let sh_name = read_u32_le(slice, h).unwrap_or(0) as usize;
-                let sh_type = read_u32_le(slice, h + 4).unwrap_or(0);
-                let sh_flags = read_u64_le(slice, h + 8).unwrap_or(0);
-                let sh_addr = read_u64_le(slice, h + 16).unwrap_or(0);
-                let sh_offset = read_u64_le(slice, h + 24).unwrap_or(0) as usize;
-                let sh_size = read_u64_le(slice, h + 32).unwrap_or(0) as usize;
-                // SHT_PROGBITS (1), SHF_ALLOC (0x2), !SHF_WRITE (0x1)
-                if sh_type == 1 && (sh_flags & 0x2) != 0 && (sh_flags & 0x1) == 0 && sh_size > 0 {
-                    if let Some(end) = sh_offset.checked_add(sh_size) {
-                        if let Some(bytes) = slice.get(sh_offset..end) {
-                            let name = read_cstr(shstrtab, sh_name).unwrap_or_default();
-                            out.push(ReadOnlySection {
-                                name,
-                                vaddr: sh_addr,
-                                bytes,
-                            });
-                        }
-                    }
-                }
-            }
-        }
+    if let Some(out) = elf64::extract_elf64_readonly_sections(slice) {
         return Ok(out);
     }
-
-    // PE32+
-    if let Some((_, opt, opt_size, secs)) = parse_pe_headers(slice) {
-        let image_base = if opt_size >= 32 {
-            read_u64_le(slice, opt + 24).unwrap_or(0)
-        } else {
-            0
-        };
-        for s in secs {
-            let readable = (s.characteristics & 0x4000_0000) != 0;
-            let writable = (s.characteristics & 0x8000_0000) != 0;
-            if readable && !writable {
-                let start = s.raw_ptr as usize;
-                let len = (s.raw_size as usize).min(s.virtual_size.max(s.raw_size) as usize);
-                if len > 0 {
-                    if let Some(end) = start.checked_add(len) {
-                        if let Some(bytes) = slice.get(start..end) {
-                            out.push(ReadOnlySection {
-                                name: s.name,
-                                vaddr: image_base.wrapping_add(u64::from(s.virtual_addr)),
-                                bytes,
-                            });
-                        }
-                    }
-                }
-            }
-        }
+    if let Some(out) = pe64::extract_pe64_readonly_sections(slice) {
         return Ok(out);
     }
-
-    // Mach-O 64 LE
-    if slice.len() >= 32 && slice[0..4] == [0xcf, 0xfa, 0xed, 0xfe] {
-        let ncmds = read_u32_le(slice, 16).unwrap_or(0) as usize;
-        let mut off = 32usize;
-        for _ in 0..ncmds.min(1024) {
-            if off + 8 > slice.len() {
-                break;
-            }
-            let cmd = read_u32_le(slice, off).unwrap_or(0);
-            let cmdsize = read_u32_le(slice, off + 4).unwrap_or(0) as usize;
-            if cmdsize < 8 || off + cmdsize > slice.len() {
-                break;
-            }
-            if cmd == 0x19 && cmdsize >= 72 {
-                let segname = read_fixed_cstr(&slice[off + 8..off + 24]);
-                let initprot = read_u32_le(slice, off + 60).unwrap_or(0);
-                let is_ro_seg =
-                    segname == "__TEXT" || segname == "__DATA_CONST" || (initprot & 2) == 0;
-                if is_ro_seg {
-                    let nsects = read_u32_le(slice, off + 64).unwrap_or(0) as usize;
-                    let mut s_off = off + 72;
-                    for _ in 0..nsects.min(256) {
-                        if s_off + 80 > off + cmdsize {
-                            break;
-                        }
-                        let sectname = read_fixed_cstr(&slice[s_off..s_off + 16]);
-                        let addr = read_u64_le(slice, s_off + 32).unwrap_or(0);
-                        let size = read_u64_le(slice, s_off + 40).unwrap_or(0) as usize;
-                        let foff = read_u32_le(slice, s_off + 48).unwrap_or(0) as usize;
-                        if size > 0 {
-                            if let Some(end) = foff.checked_add(size) {
-                                if let Some(bytes) = slice.get(foff..end) {
-                                    out.push(ReadOnlySection {
-                                        name: format!("{segname},{sectname}"),
-                                        vaddr: addr,
-                                        bytes,
-                                    });
-                                }
-                            }
-                        }
-                        s_off += 80;
-                    }
-                }
-            }
-            off += cmdsize;
-        }
+    if let Some(out) = macho64::extract_macho64_readonly_sections(slice) {
         return Ok(out);
     }
-
     Err(BinaryError::new(
         "UnsupportedBinaryFormat",
         "unrecognized binary magic for extract_readonly_sections",
     ))
+}
+
+/// Extract all read-only, allocated, initialized sections from an ELF64, PE32+, or Mach-O 64
+/// (including Universal Fat) binary in pure `no_std`.
+pub fn extract_readonly_sections<'a>(
+    data: &'a [u8],
+) -> Result<Vec<ReadOnlySection<'a>>, BinaryError> {
+    extract_readonly_sections_for_arch(data, None)
 }
 
 #[cfg(test)]
@@ -2387,5 +1346,56 @@ mod tests {
         let ext_x86 = extract_binary_function_by_addr(&x86_elf, 0x1000).unwrap();
         assert_eq!(ext_x86.arch, BinaryArch::X86_64);
         assert_eq!(ext_x86.normalized_name, "entry_fn");
+    }
+
+    #[test]
+    fn fat_macho_intersects_hardening_across_all_slices_and_selects_arch() {
+        let x86_code = [0x48, 0x89, 0xf8, 0x48, 0x01, 0xf0, 0xc3];
+        let arm_code = [0x00, 0x00, 0x01, 0x8b, 0xc0, 0x03, 0x5f, 0xd6];
+
+        // Slice 0: hardened x86_64 (`MH_PIE | MH_NOUNDEFS`, NX stack)
+        let x86_slice = build_minimal_macho64(0x0100_0007, "_add_u64", &x86_code);
+        // Slice 1: unhardened arm64 (`MH_ALLOW_STACK_EXECUTION`, no PIE)
+        let mut arm_slice = build_minimal_macho64(0x0100_000c, "_add_u64", &arm_code);
+        arm_slice[24..28].copy_from_slice(&0x0002_0000u32.to_le_bytes());
+
+        let s0_off = 8 + 2 * 20;
+        let s1_off = s0_off + x86_slice.len();
+        let mut fat = vec![0u8; s0_off];
+        fat[0..4].copy_from_slice(&[0xca, 0xfe, 0xba, 0xbe]);
+        fat[4..8].copy_from_slice(&2u32.to_be_bytes());
+        fat[8..12].copy_from_slice(&0x0100_0007u32.to_be_bytes());
+        fat[16..20].copy_from_slice(&(s0_off as u32).to_be_bytes());
+        fat[20..24].copy_from_slice(&(x86_slice.len() as u32).to_be_bytes());
+        fat[28..32].copy_from_slice(&0x0100_000cu32.to_be_bytes());
+        fat[36..40].copy_from_slice(&(s1_off as u32).to_be_bytes());
+        fat[40..44].copy_from_slice(&(arm_slice.len() as u32).to_be_bytes());
+        fat.extend_from_slice(&x86_slice);
+        fat.extend_from_slice(&arm_slice);
+
+        // Intersected hardening MUST fail closed because slice 1 lacks NX and PIE!
+        let info = inspect_binary(&fat).unwrap();
+        assert_eq!(info.arch, BinaryArch::X86_64);
+        assert!(!info.hardening.nx_or_dep);
+        assert!(!info.hardening.pie_or_aslr);
+
+        // Arch-aware selection pulls exact slice bytes for x86_64 vs aarch64
+        let ext_x86 =
+            extract_binary_function_for_arch(&fat, "add_u64", Some(BinaryArch::X86_64)).unwrap();
+        assert_eq!(ext_x86.arch, BinaryArch::X86_64);
+        assert_eq!(ext_x86.bytes, &x86_code);
+
+        let ext_arm =
+            extract_binary_function_for_arch(&fat, "add_u64", Some(BinaryArch::Aarch64)).unwrap();
+        assert_eq!(ext_arm.arch, BinaryArch::Aarch64);
+        assert_eq!(ext_arm.bytes, &arm_code);
+
+        // Requesting an arch absent from Fat Mach-O fails closed
+        assert_eq!(
+            inspect_binary_for_arch(&fat, Some(BinaryArch::Riscv64))
+                .unwrap_err()
+                .code,
+            "TargetArchMissingInFatBinary"
+        );
     }
 }

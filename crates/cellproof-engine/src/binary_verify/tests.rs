@@ -871,3 +871,108 @@ fn b2_proves_rodata_pc_relative_and_spec_v2_mut_ptr_and_struct_return_offline() 
     );
     assert_eq!(cap_res.assurance_level, "V3");
 }
+
+#[test]
+fn b2_unified_68bit_contract_refutes_unguarded_u64_overflow_and_proves_wrap64() {
+    let tmp = tempfile::tempdir().unwrap();
+    let offline = MockRunner::new(Vec::<String>::new(), vec![]);
+
+    // x86_64 SysV ABI: `mov rax, rdi; add rax, rsi; ret` (modular 64-bit wraparound addition)
+    let add_code: &[u8] = &[0x48, 0x89, 0xf8, 0x48, 0x01, 0xf0, 0xc3];
+    let elf = tmp.path().join("wrap_add.elf");
+    std::fs::write(
+        &elf,
+        make_test_elf64_multi(62, &[("add_u64", 0x1000, add_code)]),
+    )
+    .unwrap();
+
+    // 1. Mathematical contract `result == a + b` WITHOUT overflow precondition MUST BE REFUTED
+    //    because 64-bit hardware `add` wraps modulo 2^64 while contracts evaluate in 68-bit math!
+    let math_contract = ContractSpec {
+        function: String::from("add_u64"),
+        params: BTreeMap::from([
+            (String::from("a"), String::from("u64")),
+            (String::from("b"), String::from("u64")),
+        ]),
+        requires_expr: String::from("true"),
+        ensures_expr: String::from("result == a + b"),
+    };
+    let refuted = verify_binary_b2_smt(
+        &offline,
+        &elf,
+        &math_contract,
+        &[String::from("a"), String::from("b")],
+        "u64",
+        false,
+        None,
+        &RunnerLimits::default(),
+    );
+    assert_eq!(
+        refuted.status,
+        AdapterStatus::Counterexample,
+        "expected unguarded u64 overflow counterexample, got: {}",
+        refuted.raw_output
+    );
+    let a_val: u128 = refuted.counterexamples[0].inputs["a"].parse().unwrap();
+    let b_val: u128 = refuted.counterexamples[0].inputs["b"].parse().unwrap();
+    assert!(
+        a_val + b_val > u128::from(u64::MAX),
+        "counterexample must witness true 64-bit overflow: a={a_val}, b={b_val}"
+    );
+
+    // 2. Explicit modular contract `result == wrap64(a + b)` MUST BE PROVED at V3!
+    let wrap_contract = ContractSpec {
+        function: String::from("add_u64"),
+        params: BTreeMap::from([
+            (String::from("a"), String::from("u64")),
+            (String::from("b"), String::from("u64")),
+        ]),
+        requires_expr: String::from("true"),
+        ensures_expr: String::from("result == wrap64(a + b)"),
+    };
+    let proved_wrap = verify_binary_b2_smt(
+        &offline,
+        &elf,
+        &wrap_contract,
+        &[String::from("a"), String::from("b")],
+        "u64",
+        false,
+        None,
+        &RunnerLimits::default(),
+    );
+    assert_eq!(
+        proved_wrap.status,
+        AdapterStatus::Proved,
+        "wrap64(a + b) failed: {}",
+        proved_wrap.raw_output
+    );
+    assert_eq!(proved_wrap.assurance_level, "V3");
+
+    // 3. `wrapping_add(a, b)` builtin MUST ALSO BE PROVED at V3!
+    let wadd_contract = ContractSpec {
+        function: String::from("add_u64"),
+        params: BTreeMap::from([
+            (String::from("a"), String::from("u64")),
+            (String::from("b"), String::from("u64")),
+        ]),
+        requires_expr: String::from("true"),
+        ensures_expr: String::from("result == wrapping_add(a, b)"),
+    };
+    let proved_wadd = verify_binary_b2_smt(
+        &offline,
+        &elf,
+        &wadd_contract,
+        &[String::from("a"), String::from("b")],
+        "u64",
+        false,
+        None,
+        &RunnerLimits::default(),
+    );
+    assert_eq!(
+        proved_wadd.status,
+        AdapterStatus::Proved,
+        "wrapping_add(a, b) failed: {}",
+        proved_wadd.raw_output
+    );
+    assert_eq!(proved_wadd.assurance_level, "V3");
+}

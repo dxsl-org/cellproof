@@ -1099,6 +1099,72 @@ fn lower_spec_expr(
                     orig_signed: true,
                 })
             }
+            ("wrap64", 1) => {
+                let ContractTerm::Int { bv: a, .. } = lower_spec_expr(solver, &args[0], vars)?
+                else {
+                    return Err(String::from("wrap64() expects integer"));
+                };
+                let lo64 = solver.bv_extract(&a, 63, 0);
+                Ok(ContractTerm::Int {
+                    bv: solver.bv_zero_extend(&lo64, MATH_WIDTH - 64),
+                    orig_width: 64,
+                    orig_signed: false,
+                })
+            }
+            ("wrapping_add", 2) => {
+                let ContractTerm::Int { bv: a, .. } = lower_spec_expr(solver, &args[0], vars)?
+                else {
+                    return Err(String::from("wrapping_add() expects integer"));
+                };
+                let ContractTerm::Int { bv: b, .. } = lower_spec_expr(solver, &args[1], vars)?
+                else {
+                    return Err(String::from("wrapping_add() expects integer"));
+                };
+                let a64 = solver.bv_extract(&a, 63, 0);
+                let b64 = solver.bv_extract(&b, 63, 0);
+                let sum64 = solver.bv_add(&a64, &b64);
+                Ok(ContractTerm::Int {
+                    bv: solver.bv_zero_extend(&sum64, MATH_WIDTH - 64),
+                    orig_width: 64,
+                    orig_signed: false,
+                })
+            }
+            ("wrapping_sub", 2) => {
+                let ContractTerm::Int { bv: a, .. } = lower_spec_expr(solver, &args[0], vars)?
+                else {
+                    return Err(String::from("wrapping_sub() expects integer"));
+                };
+                let ContractTerm::Int { bv: b, .. } = lower_spec_expr(solver, &args[1], vars)?
+                else {
+                    return Err(String::from("wrapping_sub() expects integer"));
+                };
+                let a64 = solver.bv_extract(&a, 63, 0);
+                let b64 = solver.bv_extract(&b, 63, 0);
+                let diff64 = solver.bv_sub(&a64, &b64);
+                Ok(ContractTerm::Int {
+                    bv: solver.bv_zero_extend(&diff64, MATH_WIDTH - 64),
+                    orig_width: 64,
+                    orig_signed: false,
+                })
+            }
+            ("wrapping_mul", 2) => {
+                let ContractTerm::Int { bv: a, .. } = lower_spec_expr(solver, &args[0], vars)?
+                else {
+                    return Err(String::from("wrapping_mul() expects integer"));
+                };
+                let ContractTerm::Int { bv: b, .. } = lower_spec_expr(solver, &args[1], vars)?
+                else {
+                    return Err(String::from("wrapping_mul() expects integer"));
+                };
+                let a64 = solver.bv_extract(&a, 63, 0);
+                let b64 = solver.bv_extract(&b, 63, 0);
+                let prod64 = solver.bv_mul(&a64, &b64);
+                Ok(ContractTerm::Int {
+                    bv: solver.bv_zero_extend(&prod64, MATH_WIDTH - 64),
+                    orig_width: 64,
+                    orig_signed: false,
+                })
+            }
             ("old", 1) => {
                 let mut old_vars = vars.clone();
                 for (k, v) in vars {
@@ -2010,41 +2076,46 @@ pub fn verify_source_function_qfbv(
         ctx.limits.timeout_ms.min(15_000),
         ctx.limits.cancel_token.as_ref(),
     ) {
-        SatOutcome::Unsat => Ok(AdapterVerifyResult {
-            status: AdapterStatus::Proved,
-            assurance_level: String::from("V2"),
-            obligations: vec![
-                ObligationRecord {
-                    detail: format!("witness={:?}", vac.witness),
-                    elapsed_ms: 1,
-                    function: ctx.function_name.clone(),
-                    kind: String::from("vacuity_sat"),
-                    obligation_id: format!("{}::vacuity_sat", ctx.function_name),
-                    solver: vac.engine.clone(),
-                    status: String::from("Proved"),
-                },
-                ObligationRecord {
-                    detail: format!(
-                        "Pure-Rust cellproof-source-qfbv proved {} contract offline ({lang_str})",
-                        ctx.function_name
-                    ),
-                    elapsed_ms,
-                    function: ctx.function_name.clone(),
-                    kind: String::from("contract"),
-                    obligation_id: format!("{}::source_symbolic_qfbv", ctx.function_name),
-                    solver: String::from("cellproof-qfbv-cdcl"),
-                    status: String::from("Proved"),
-                },
-            ],
-            counterexamples: Vec::new(),
-            subset_findings: Vec::new(),
-            verifier_tool: String::from("cellproof-source-qfbv"),
-            verifier_version: String::from(env!("CARGO_PKG_VERSION")),
-            artifact_path: None,
-            artifact_sha256: None,
-            raw_output: String::from("SOURCE_QFBV_VERIFIED"),
-            weak_spec_warning,
-        }),
+        SatOutcome::Unsat => {
+            let rup = solver
+                .verify_last_unsat_rup()
+                .map_err(|e| format!("RUP proof verification failed: {e}"))?;
+            Ok(AdapterVerifyResult {
+                status: AdapterStatus::Proved,
+                assurance_level: String::from("V2"),
+                obligations: vec![
+                    ObligationRecord {
+                        detail: format!("witness={:?}", vac.witness),
+                        elapsed_ms: 1,
+                        function: ctx.function_name.clone(),
+                        kind: String::from("vacuity_sat"),
+                        obligation_id: format!("{}::vacuity_sat", ctx.function_name),
+                        solver: vac.engine.clone(),
+                        status: String::from("Proved"),
+                    },
+                    ObligationRecord {
+                        detail: format!(
+                            "Pure-Rust cellproof-source-qfbv proved {} contract offline ({lang_str}; rup_checked=true, clauses={}, derived={})",
+                            ctx.function_name, rup.original_clause_count, rup.derived_clause_count
+                        ),
+                        elapsed_ms,
+                        function: ctx.function_name.clone(),
+                        kind: String::from("contract"),
+                        obligation_id: format!("{}::source_symbolic_qfbv", ctx.function_name),
+                        solver: String::from("cellproof-qfbv-cdcl+rup"),
+                        status: String::from("Proved"),
+                    },
+                ],
+                counterexamples: Vec::new(),
+                subset_findings: Vec::new(),
+                verifier_tool: String::from("cellproof-source-qfbv"),
+                verifier_version: String::from(env!("CARGO_PKG_VERSION")),
+                artifact_path: None,
+                artifact_sha256: None,
+                raw_output: String::from("SOURCE_QFBV_VERIFIED"),
+                weak_spec_warning,
+            })
+        }
         SatOutcome::Sat(model) => {
             let eval_lit = |lit: i32| -> bool {
                 if lit == LIT_TRUE {

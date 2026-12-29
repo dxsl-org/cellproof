@@ -3,9 +3,9 @@ name: cellproof
 description: CLI-first formal verification, multi-format binary verification (ELF64 / PE32+ / Mach-O 64), hybrid cross-platform compiler, and universal Spec-Guard for Rust, Zig, C, C++, and Python (plus optional TypeScript).
 ---
 
-# CellProof v0.12 — Universal OS & AI Coding Agent Skill
+# CellProof v0.13 — Universal OS & AI Coding Agent Skill
 
-Use the single cross-platform `cellproof` binary during your implementation, compilation, PCE signing, draft spec inference, parallel/watch workspace `check`, Zero-Manual-Proof `--v4-auto` (with 2-register structs and full ABI arities), and Auto-CEGIS self-repair loop across Linux, macOS, Windows, and CellOS (with built-in Zero-Prover offline `V2` source verification across all 6 languages supporting Spec Language v2 structs/tuples/`Option<T>`/`Result<T, E>`/Zig `?T`/enums/arrays/`old()`/`forall()` + cross-file helpers + `match`/`if let`/`?`/`orelse`/`switch`, incremental CDCL multi-query solving, and Zero-Z3 `V3` binary verification with `.rodata` PC-relative lookup tables).
+Use the single cross-platform `cellproof` binary during your implementation, compilation, PCE signing, draft spec inference, parallel/watch workspace `check`, `doctor` diagnostics, Zero-Manual-Proof `--v4-auto` (with 2-register structs and full ABI arities), and Auto-CEGIS self-repair loop across Linux, macOS, Windows, and CellOS (with built-in Zero-Prover offline `V2` source verification across all 6 languages, independent `#![no_std]` RUP UNSAT proof checking `cellproof-qfbv-cdcl+rup`, unified 68-bit signed contract semantics + `wrap64`/`wrapping_*` builtins, Fat Mach-O all-slice hardening/hashing, Key Revocation Lists + `M-of-N` quorum co-signing, and Zero-Z3 `V3` binary verification with `.rodata` PC-relative lookup tables).
 
 ## Hard Rules (Non-Negotiable)
 1. **Spec-Guard:** NEVER edit files under `.agents/specs/**`, `.cellproof/**`, `.git/hooks/**`, `.claude/**`, `.omy/**`, `.opencode/**`, or `.cursor/**`. Specs are authored/approved and cryptographically signed by a human via `cellproof lock-spec --sign`.
@@ -16,8 +16,9 @@ Use the single cross-platform `cellproof` binary during your implementation, com
 4. **Independent Gate:** Your work is not done until `cellproof gate stop` and `cellproof gate pre-commit` pass against the committed `.cellproof/maintainer.pub`.
 
 ## CEGIS, PCE & Cross-Build Workflow
-1. **Fast Preflight (`< 1 ms`, zero solver) & Parallel / Watch Workspace Suite (`cellproof check`):**
+1. **Fast Preflight (`< 1 ms`, zero solver), Workspace Doctor & Parallel / Watch Suite (`cellproof check`):**
    ```bash
+   cellproof doctor [--root .] [--json]
    cellproof scan --json <changed_files...>
    cellproof check [-j 4] [--format text|json|sarif|junit] [--sign] [--force]
    cellproof check --watch --poll-ms 500

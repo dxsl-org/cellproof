@@ -256,3 +256,18 @@ Phase 1 closes six soundness and production-readiness gaps identified during the
    - Upgraded `synthesize_auto_v4_lean_driver` for 2-register immutable structs/tuples, `bool` ABI constraints, and full register arities, and fixed an AArch64 `LSRV`/`ASRV` decode mask bug (`0x7fe0_fc00` -> `0x7fe0_f000`) in `binary_verify/decoders.rs`.
 4. **Deterministic Differential Fuzzing (`crates/cellproof-engine/src/diff_fuzz.rs`):**
    - Added `run_qfbv_bitblaster_differential_fuzz` (256 cases across `8/16/32/64` bits), `run_incremental_cdcl_differential_fuzz` (480 incremental vs standalone queries), and `run_tri_arch_lifter_differential_fuzz` (72 compiled `x86_64`/`aarch64`/`riscv64` binaries across `simulate_raw_machine_code`, offline `B2` `V3` proofs, mutation refutation, and Lean `V4` lifting).
+
+---
+
+## Phase 11 (`v0.13.0`) — Pre-1.0 Hardening, Independent RUP Checker, Key Governance & Modularization
+
+1. **Fat/Universal Mach-O All-Slice Hashing & Hardening:**
+   - `cellproof_core::pce::compute_executable_image_digest` hashes all slices under `"CELLPROOF-FATMACHO64-IMG-V2\0"` and rejects overlapping or non-Mach-O64 slices; `cellproof_core::binary::inspect_binary_for_arch` intersects hardening flags and unites banned imports across all slices.
+2. **Unified 68-Bit Signed Contract Semantics & `wrap64`/`wrapping_*` Builtins:**
+   - Layer `B2` (`binary_verify/smt.rs`) widens fixed-width parameters and return values into 68-bit signed two's-complement math (matching `vacuity_ast` and `source_qfbv`), refuting unguarded 64-bit overflows while offering explicit `wrap64`, `wrapping_add`, `wrapping_sub`, and `wrapping_mul`.
+3. **Independent `#![no_std]` RUP UNSAT Proof Checker (`cellproof_core::rup`):**
+   - `CdclSolver` records raw clauses and 1-UIP learnt clauses; `verify_rup_unsat` independently re-verifies every `Unsat` via 0-dep 2-watched-literal BCP before `V2` (`source_qfbv`) or `V3` (`binary_verify`) is granted (`cellproof-qfbv-cdcl+rup`).
+4. **Key Revocation List (`.cellproof/revoked.pub`) & Multi-Maintainer `M-of-N` Co-Signing:**
+   - `SignedSpecLock::cosigs_ed25519` (`# cosig_ed25519:`), `KeyPolicy`, `verify_ed25519_policy`, `verify_pce_at_exec_with_revocation`, `lock-spec --cosign`, `verify-lock --threshold/--revoked`, `verify-bin --revoked`, and `cellproof revoke-key`.
+5. **Modular Codebase, `cellproof doctor`, MSRV `1.89` & `SPECIFICATION_V1`:**
+   - Clean splits of `cli_tests.rs`, `binary/{mod,elf64,pe64,macho64}.rs`, `adapters/lean_v4/{mod,lifters,auto_driver}.rs` (with `x86_elf_v4.rs` re-export), and `binary_verify/{mod,sym_dag,smt}.rs`; added `cellproof doctor`, [docs/SPECIFICATION_V1.md](SPECIFICATION_V1.md), and [CHANGELOG.md](../CHANGELOG.md).

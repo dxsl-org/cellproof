@@ -1,4 +1,4 @@
-# CellProof Security & Soundness Threat Model (`v0.12.0`)
+# CellProof Security & Soundness Threat Model (`v0.13.0`)
 
 This document defines CellProof's trust boundaries, attacker models, cryptographic invariants,
 and Trusted Computing Base (TCB) across all three tiers (`cellproof-core`, `cellproof-engine`,
@@ -20,15 +20,17 @@ and `cellproof-cli`) plus the foundational Lean 4 `V4` packages (`CellProofX86`,
 
 ## 2. Spec-Guard & `SignedSpecLock` Invariants
 
-- **Human-Only Specification Pinning:** `.agents/specs/spec.lock` is signed offline by the human
-  maintainer via Ed25519 (`Argon2id` + `AES-256-GCM` encrypted key, zeroized after unlock) or
+- **Human-Only Specification Pinning & `M-of-N` Quorum (`v0.13.0`):** `.agents/specs/spec.lock` is
+  signed offline by one or more human maintainers via Ed25519 (`Argon2id` + `AES-256-GCM`
+  encrypted key, zeroized after unlock, with `# cosig_ed25519:` multi-maintainer co-signing) or
   OpenSSH/FIDO2 (`ssh-keygen -Y sign -n cellproof-spec-lock`) and verified against the committed
-  `.cellproof/maintainer.pub`.
+  multi-key `.cellproof/maintainer.pub` and Key Revocation List `.cellproof/revoked.pub`
+  (revocation always overrides trust; `RevokedSigner` / `InsufficientSignatures`).
 - **Rust-Native `PreToolUse` Gate (`cellproof gate pre-tool`):** Lexically collapses `.` and `..`
   segments, recursively inspects nested `MultiEdit`/`files` and `apply_patch` unified diff
   headers, and blocks destructive/mutating shell commands (`rm`, `mv`, `cp`, `sed`, `perl`, `ln`,
   `tar`, `unzip`, `rsync`, `git checkout/restore/reset/clean/apply`, `cellproof lock-spec`,
-  `cellproof infer-spec --out .agents/specs/...`).
+  `cellproof keygen`, `cellproof revoke-key`, `cellproof infer-spec --out .agents/specs/...`).
 - **1-to-1 Lock Coverage (`cellproof gate stop` & `pre-commit`):** Every spec entry pinned in
   signed `spec.lock` MUST have a fresh `ProofReceipt` meeting `--require` (`SpecCoverageGap` on
   any missing or stale receipt).
@@ -68,11 +70,12 @@ and `cellproof-cli`) plus the foundational Lean 4 `V4` packages (`CellProofX86`,
 - **Code-Image Binding (`cellproof-core::pce`, `#![no_std]`):** The 192-byte Ed25519-signed
   `PceNoteV2` (`CELLPROOF-PCE-V2\0`) binds `assurance_level`, flags, counts, `receipt_sha256`,
   `spec_sha256_prefix`, and canonical `code_image_sha256` covering executable/loadable segments
-  and security headers across ELF64, PE32+, and Mach-O 64.
-- **Fail-Closed Loader Exec Gate (`verify_pce_at_exec`):** Rejects 1-byte code/header tampering
-  (`CodeImageTampered`), forged signatures (`InvalidPceSignature`), untrusted signers
-  (`UntrustedPceSigner`), note transplants across binaries, and unapproved `PartialVerified`
-  attestations.
+  and security headers across ELF64, PE32+, thin Mach-O 64, and **all slices** of Fat/Universal
+  Mach-O (`CELLPROOF-FATMACHO64-IMG-V2\0`, rejecting overlapping or non-Mach-O64 slices).
+- **Fail-Closed Loader Exec Gate (`verify_pce_at_exec_with_revocation`):** Rejects 1-byte
+  code/header tampering (`CodeImageTampered`), revoked signers (`RevokedPceSigner`), forged
+  signatures (`InvalidPceSignature`), untrusted signers (`UntrustedPceSigner`), note transplants
+  across binaries, and unapproved `PartialVerified` attestations.
 
 ---
 
@@ -99,12 +102,16 @@ and `cellproof-cli`) plus the foundational Lean 4 `V4` packages (`CellProofX86`,
 - **Anti-Cheat & Non-Vacuity (`V1`–`V4`):** Line-preserving lexers strip comments/strings before
   scanning proof-bypass tokens; SMT/CDCL checks enforce satisfiable preconditions (`vacuity_sat`)
   and `WeakSpec` mutation sanity refuses trivial postconditions under `--strict-spec`.
-- **Offline `V2` (`source_qfbv`) & `V3` (`binary_verify` + `cellproof-qfbv-cdcl`):** Pure Safe
+- **Offline `V2` (`source_qfbv`) & `V3` (`binary_verify` + `cellproof-qfbv-cdcl+rup`):** Pure Safe
   Rust (`#![forbid(unsafe_code)]`, 0 C/C++ FFI). Unmodeled syntax, opcodes, or exceeded loop
   unrolling bounds fail closed via unwinding assertions (`requires && (unwind_fail || !ensures)`).
-  Binary layers (`B2` and `--v4-auto`) fail closed on `Option<T>` / `Result<T, E>` because
-  default `#[repr(Rust)]` ABI layouts are unspecified (use `#[repr(C)]` 2-field structs for
-  machine-code proofs).
+  Every `Unsat` derivation from `CdclSolver`/`BvSolver` is independently re-verified by the small
+  0-dep `#![no_std]` RUP proof checker (`cellproof_core::rup::verify_rup_unsat`), removing the
+  CDCL search engine from the TCB. Contract expressions across `vacuity_ast`, `source_qfbv`, and
+  Layer `B2` uniformly evaluate in 68-bit signed mathematical integers (with explicit `wrap64` /
+  `wrapping_*` builtins for modular hardware semantics). Binary layers (`B2` and `--v4-auto`) fail
+  closed on `Option<T>` / `Result<T, E>` because default `#[repr(Rust)]` ABI layouts are
+  unspecified (use `#[repr(C)]` 2-field structs for machine-code proofs).
 - **Differential Equivalence & Soundness Verification (`v0.12.0`, `diff_fuzz.rs`):** Deterministic
   seeded differential fuzz harnesses continuously cross-check `BvSolver` bit-blasting across
   8/16/32/64-bit widths, incremental `CdclSolver::solve_with_assumptions` vs fresh standalone

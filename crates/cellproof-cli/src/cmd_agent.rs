@@ -12,9 +12,9 @@ name: cellproof
 description: CLI-first formal verification, multi-format binary inspection (PE/ELF/Mach-O), and hybrid cross-platform compilation for Rust, Zig, C, C++, and Python (plus optional TypeScript).
 ---
 
-# CellProof v0.12 — Universal OS & AI Coding Agent Skill
+# CellProof v0.13 — Universal OS & AI Coding Agent Skill
 
-Use the single `cellproof` binary across Linux, macOS, Windows, and CellOS (with built-in Zero-Prover offline `V2` source symbolic verifier across all 6 languages supporting Spec Language v2 structs/tuples/`Option<T>`/`Result<T,E>`/Zig `?T`/enums/`&mut`/`old()`/`forall()` + cross-file helpers + `match`/`if let`/`?`/`orelse`/`switch` + `QF_ABV` arrays, incremental CDCL multi-query solving, automated `infer-spec` contract mining, Zero-Z3 `V3` binary verifier with `.rodata` PC-relative lookup tables, Zero-Manual-Proof `--v4-auto` across `CellProofRiscv64`/`Arm64`/`X86` with full ABI arities & 2-register structs, `CPRF` v2 Ed25519 PCE signing, Zero-LLVM Toolchain Pack Manager, Auto-CEGIS, and parallel/watch `cellproof check`).
+Use the single `cellproof` binary across Linux, macOS, Windows, and CellOS (with built-in Zero-Prover offline `V2` source symbolic verifier across all 6 languages, independent `#![no_std]` RUP UNSAT proof checking `cellproof-qfbv-cdcl+rup`, unified 68-bit signed contract semantics + `wrap64`/`wrapping_*` builtins, Fat Mach-O all-slice hardening/hashing, Key Revocation Lists + `M-of-N` quorum co-signing, `cellproof doctor`, Zero-Z3 `V3` binary verifier with `.rodata` PC-relative lookup tables, Zero-Manual-Proof `--v4-auto` across `CellProofRiscv64`/`Arm64`/`X86`, `CPRF` v2 Ed25519 PCE signing, Zero-LLVM Toolchain Pack Manager, Auto-CEGIS, and parallel/watch `cellproof check`).
 
 ## Hard Rules (Non-Negotiable)
 1. **Spec-Guard:** NEVER edit `.agents/specs/**`, `.cellproof/**`, `.git/hooks/**`, `.claude/**`, `.omy/**`, `.opencode/**`, or `.cursor/**`. Specs are signed by a human via `cellproof lock-spec --sign`.
@@ -24,6 +24,7 @@ Use the single `cellproof` binary across Linux, macOS, Windows, and CellOS (with
    - **Python (and optional TypeScript):** Source-verified only (no native binary compilation/inspection).
 
 ## Core Commands
+- Workspace health check: `cellproof doctor [--root .] [--json]`
 - Fast preflight (`< 1 ms`): `cellproof scan --json <files...>`
 - Parallel / watch workspace check (`cellproof.toml` / `.agents/specs/*.spec.toml`): `cellproof check [-j 4] [--format text|json|sarif|junit] [--watch --poll-ms 500] [--sign] [--force]`
 - Draft contract inference for human review: `cellproof infer-spec <entry> --json` (human signs via `cellproof lock-spec --sign`)
