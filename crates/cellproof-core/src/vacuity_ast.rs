@@ -93,6 +93,9 @@ enum Tok {
     Ident(String),
     LParen,
     RParen,
+    LBracket,
+    RBracket,
+    Dot,
     Comma,
     Implies,
     Or,
@@ -134,6 +137,15 @@ fn tokenize(input: &str) -> Result<Vec<Tok>, String> {
             i += 1;
         } else if b == b')' {
             out.push(Tok::RParen);
+            i += 1;
+        } else if b == b'[' {
+            out.push(Tok::LBracket);
+            i += 1;
+        } else if b == b']' {
+            out.push(Tok::RBracket);
+            i += 1;
+        } else if b == b'.' {
+            out.push(Tok::Dot);
             i += 1;
         } else if b == b',' {
             out.push(Tok::Comma);
@@ -470,8 +482,49 @@ impl Parser {
                 self.next();
                 Ok(Expr::Unary(UnaryOp::BitNot, Box::new(self.parse_unary()?)))
             }
-            _ => self.parse_primary(),
+            _ => self.parse_postfix(),
         }
+    }
+
+    fn parse_postfix(&mut self) -> Result<Expr, String> {
+        let mut expr = self.parse_primary()?;
+        loop {
+            match self.peek() {
+                Some(Tok::Dot) => {
+                    self.next();
+                    let field = match self.next() {
+                        Some(Tok::Ident(f)) => f,
+                        Some(Tok::Int(idx)) if idx >= 0 => format!("{idx}"),
+                        other => {
+                            return Err(format!(
+                                "expected field or tuple index after '.', got {other:?}"
+                            ));
+                        }
+                    };
+                    if field == "len" {
+                        if matches!(self.peek(), Some(Tok::LParen)) {
+                            self.next();
+                            if !matches!(self.next(), Some(Tok::RParen)) {
+                                return Err(String::from("expected ')' after '.len('"));
+                            }
+                        }
+                        expr = Expr::Call(String::from("len"), vec![expr]);
+                    } else {
+                        expr = project_field_expr(expr, &field)?;
+                    }
+                }
+                Some(Tok::LBracket) => {
+                    self.next();
+                    let idx_expr = self.parse_implies()?;
+                    if !matches!(self.next(), Some(Tok::RBracket)) {
+                        return Err(String::from("expected ']' after index expression"));
+                    }
+                    expr = make_index_expr(expr, idx_expr);
+                }
+                _ => break,
+            }
+        }
+        Ok(expr)
     }
 
     fn parse_primary(&mut self) -> Result<Expr, String> {
@@ -486,7 +539,10 @@ impl Parser {
                     return Ok(Expr::Bool(false));
                 }
                 if matches!(self.peek(), Some(Tok::LParen)) {
-                    if !matches!(name.as_str(), "len" | "abs" | "min" | "max") {
+                    if !matches!(
+                        name.as_str(),
+                        "len" | "abs" | "min" | "max" | "old" | "index" | "forall" | "exists"
+                    ) {
                         return Err(format!("disallowed call in contract predicate: {name}"));
                     }
                     self.next();
@@ -504,6 +560,18 @@ impl Parser {
                     if !matches!(self.next(), Some(Tok::RParen)) {
                         return Err(String::from("expected ')' after call arguments"));
                     }
+                    if name == "forall" || name == "exists" {
+                        return unroll_bounded_quantifier(&name, args);
+                    }
+                    if name == "index" && args.len() == 2 {
+                        let mut it = args.into_iter();
+                        let base = it.next().unwrap();
+                        let idx = it.next().unwrap();
+                        return Ok(make_index_expr(base, idx));
+                    }
+                    if name == "old" && args.len() != 1 {
+                        return Err(String::from("old() requires exactly 1 argument"));
+                    }
                     Ok(Expr::Call(name, args))
                 } else {
                     Ok(Expr::Var(name))
@@ -519,6 +587,125 @@ impl Parser {
             other => Err(format!("unexpected token in predicate: {other:?}")),
         }
     }
+}
+
+fn eval_const_int(expr: &Expr) -> Option<i128> {
+    match expr {
+        Expr::Int(v) => Some(*v),
+        Expr::Unary(UnaryOp::Neg, inner) => eval_const_int(inner).map(|v| -v),
+        Expr::Binary(BinaryOp::Add, l, r) => eval_const_int(l)?.checked_add(eval_const_int(r)?),
+        Expr::Binary(BinaryOp::Sub, l, r) => eval_const_int(l)?.checked_sub(eval_const_int(r)?),
+        Expr::Binary(BinaryOp::Mul, l, r) => eval_const_int(l)?.checked_mul(eval_const_int(r)?),
+        _ => None,
+    }
+}
+
+fn project_field_expr(base: Expr, field: &str) -> Result<Expr, String> {
+    match base {
+        Expr::Var(v) => Ok(Expr::Var(format!("{v}.{field}"))),
+        Expr::Call(ref name, ref args) if name == "old" && args.len() == 1 => {
+            let inner = project_field_expr(args[0].clone(), field)?;
+            Ok(Expr::Call(String::from("old"), vec![inner]))
+        }
+        other => Err(format!(
+            "cannot project field '.{field}' on non-variable expression {other:?}"
+        )),
+    }
+}
+
+fn make_index_expr(base: Expr, idx: Expr) -> Expr {
+    if let Some(k) = eval_const_int(&idx) {
+        if k >= 0 {
+            match base {
+                Expr::Var(v) => return Expr::Var(format!("{v}[{k}]")),
+                Expr::Call(ref name, ref args) if name == "old" && args.len() == 1 => {
+                    let inner = make_index_expr(args[0].clone(), Expr::Int(k));
+                    return Expr::Call(String::from("old"), vec![inner]);
+                }
+                other => return Expr::Call(String::from("index"), vec![other, Expr::Int(k)]),
+            }
+        }
+    }
+    match base {
+        Expr::Call(ref name, ref args) if name == "old" && args.len() == 1 => {
+            let inner = make_index_expr(args[0].clone(), idx);
+            Expr::Call(String::from("old"), vec![inner])
+        }
+        other => Expr::Call(String::from("index"), vec![other, idx]),
+    }
+}
+
+fn subst_expr_var(expr: &Expr, var: &str, val: i128) -> Expr {
+    match expr {
+        Expr::Var(n) if n == var => Expr::Int(val),
+        Expr::Var(_) | Expr::Int(_) | Expr::Bool(_) | Expr::Str(_) => expr.clone(),
+        Expr::Unary(op, inner) => {
+            let s = subst_expr_var(inner, var, val);
+            if matches!(op, UnaryOp::Neg) {
+                if let Expr::Int(v) = s {
+                    return Expr::Int(-v);
+                }
+            }
+            Expr::Unary(*op, Box::new(s))
+        }
+        Expr::Binary(op, l, r) => {
+            let sl = subst_expr_var(l, var, val);
+            let sr = subst_expr_var(r, var, val);
+            let node = Expr::Binary(*op, Box::new(sl), Box::new(sr));
+            if matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul) {
+                if let Some(c) = eval_const_int(&node) {
+                    return Expr::Int(c);
+                }
+            }
+            node
+        }
+        Expr::Call(name, args) => {
+            let sargs: Vec<Expr> = args.iter().map(|a| subst_expr_var(a, var, val)).collect();
+            if name == "index" && sargs.len() == 2 {
+                let mut it = sargs.into_iter();
+                let base = it.next().unwrap();
+                let idx = it.next().unwrap();
+                return make_index_expr(base, idx);
+            }
+            Expr::Call(name.clone(), sargs)
+        }
+    }
+}
+
+fn unroll_bounded_quantifier(kind: &str, args: Vec<Expr>) -> Result<Expr, String> {
+    if args.len() != 4 {
+        return Err(format!(
+            "{kind}(var, lo, hi, body) requires exactly 4 arguments"
+        ));
+    }
+    let Expr::Var(var_name) = &args[0] else {
+        return Err(format!("{kind}: first argument must be an identifier"));
+    };
+    let lo = eval_const_int(&args[1])
+        .ok_or_else(|| format!("{kind}: lower bound must be a constant integer"))?;
+    let hi = eval_const_int(&args[2])
+        .ok_or_else(|| format!("{kind}: upper bound must be a constant integer"))?;
+    let span = hi.saturating_sub(lo);
+    if span > 64 {
+        return Err(format!(
+            "{kind}: bounded quantifier range ({lo}..{hi}) exceeds limit of 64"
+        ));
+    }
+    if lo >= hi {
+        return Ok(Expr::Bool(kind == "forall"));
+    }
+    let body = &args[3];
+    let op = if kind == "forall" {
+        BinaryOp::And
+    } else {
+        BinaryOp::Or
+    };
+    let mut acc = subst_expr_var(body, var_name, lo);
+    for k in (lo + 1)..hi {
+        let inst = subst_expr_var(body, var_name, k);
+        acc = Expr::Binary(op, Box::new(acc), Box::new(inst));
+    }
+    Ok(acc)
 }
 
 /// Parse a contract predicate into a safe `Expr` AST.
@@ -643,10 +830,38 @@ pub fn eval_expr(expr: &Expr, env: &BTreeMap<String, Val>) -> Result<Val, String
             }
         },
         Expr::Call(name, args) => match name.as_str() {
-            "len" if args.len() == 1 => match eval_expr(&args[0], env)? {
-                Val::Str(s) => Ok(Val::Int(s.len() as i128)),
-                _ => Err(String::from("len() requires string")),
-            },
+            "old" if args.len() == 1 => eval_expr_with_old(&args[0], env),
+            "index" if args.len() == 2 => {
+                let Val::Int(k) = eval_expr(&args[1], env)? else {
+                    return Err(String::from("index() subscript must be integer"));
+                };
+                if k < 0 {
+                    return Err(String::from("negative array index"));
+                }
+                let Expr::Var(base) = &args[0] else {
+                    return Err(String::from("index() base must be array variable"));
+                };
+                let key = format!("{base}[{k}]");
+                env.get(&key)
+                    .cloned()
+                    .ok_or_else(|| format!("array index out of bounds: '{key}'"))
+            }
+            "len" if args.len() == 1 => {
+                if let Expr::Var(base) = &args[0] {
+                    if let Some(Val::Int(n)) = env.get(&format!("{base}.len")) {
+                        return Ok(Val::Int(*n));
+                    }
+                    let prefix = format!("{base}[");
+                    let count = env.keys().filter(|k| k.starts_with(&prefix)).count();
+                    if count > 0 {
+                        return Ok(Val::Int(count as i128));
+                    }
+                }
+                match eval_expr(&args[0], env)? {
+                    Val::Str(s) => Ok(Val::Int(s.len() as i128)),
+                    _ => Err(String::from("len() requires string or fixed array")),
+                }
+            }
             "abs" if args.len() == 1 => match eval_expr(&args[0], env)? {
                 Val::Int(i) => Ok(Val::Int(i.abs())),
                 _ => Err(String::from("abs() requires integer")),
@@ -666,6 +881,171 @@ pub fn eval_expr(expr: &Expr, env: &BTreeMap<String, Val>) -> Result<Val, String
             _ => Err(format!("invalid builtin call: {name}")),
         },
     }
+}
+
+fn eval_expr_with_old(expr: &Expr, env: &BTreeMap<String, Val>) -> Result<Val, String> {
+    let mut old_env = env.clone();
+    for (k, v) in env {
+        if let Some(stripped) = k.strip_prefix("old::") {
+            old_env.insert(String::from(stripped), v.clone());
+        }
+    }
+    eval_expr(expr, &old_env)
+}
+
+/// Maximum number of elements expanded for a fixed-size array parameter in `.spec.toml`.
+pub const MAX_SPEC_ARRAY_LEN: usize = 32;
+
+/// Parsed composite or mutating specification parameter/return type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompositeType {
+    MutScalar(String),
+    FixedArray {
+        elem: String,
+        len: usize,
+        mutable: bool,
+    },
+    Struct {
+        fields: Vec<(String, String)>,
+        mutable: bool,
+    },
+    Tuple(Vec<String>),
+}
+
+/// Returns `true` if a `.spec.toml` type annotation designates a mutable reference or pointer
+/// (`&mut T`, `*mut T`, `mut T`).
+pub fn is_mutable_param_type(type_name: &str) -> bool {
+    let t = type_name.trim();
+    t.starts_with("&mut ") || t.starts_with("*mut ") || t.starts_with("mut ")
+}
+
+fn strip_ptr_or_ref_prefix(raw: &str) -> (&str, bool) {
+    let t = raw.trim();
+    if let Some(r) = t.strip_prefix("&mut ") {
+        (r.trim(), true)
+    } else if let Some(r) = t.strip_prefix("*mut ") {
+        (r.trim(), true)
+    } else if let Some(r) = t.strip_prefix("mut ") {
+        (r.trim(), true)
+    } else if let Some(r) = t.strip_prefix("*const ") {
+        (r.trim(), false)
+    } else if let Some(r) = t.strip_prefix('&') {
+        (r.trim(), false)
+    } else if let Some(r) = t.strip_prefix('*') {
+        (r.trim(), true)
+    } else {
+        (t, false)
+    }
+}
+
+/// Parse composite `.spec.toml` types: `&mut u64`, `*mut i32`, `[u64; 4]`, `&mut [u64; 4]`,
+/// `{ rights: u64, badge: u64 }`, and `(u64, u64)`.
+pub fn parse_composite_type(type_name: &str) -> Option<CompositeType> {
+    let raw = type_name.trim();
+    let (inner, mutable) = strip_ptr_or_ref_prefix(raw);
+
+    if inner.starts_with('[') && inner.ends_with(']') {
+        let body = &inner[1..inner.len() - 1];
+        let (elem_part, len_part) = body.rsplit_once(';')?;
+        let elem = elem_part.trim();
+        let len: usize = len_part.trim().parse().ok()?;
+        if (1..=MAX_SPEC_ARRAY_LEN).contains(&len) && !elem.is_empty() {
+            return Some(CompositeType::FixedArray {
+                elem: String::from(elem),
+                len,
+                mutable,
+            });
+        }
+        return None;
+    }
+
+    if inner.starts_with('{') && inner.ends_with('}') {
+        let body = inner[1..inner.len() - 1].trim();
+        if body.is_empty() {
+            return None;
+        }
+        let mut fields = Vec::new();
+        for part in body.split(',') {
+            let p = part.trim();
+            if p.is_empty() {
+                continue;
+            }
+            let (fname, fty) = p.split_once(':')?;
+            let fname = fname.trim();
+            let fty = fty.trim();
+            if fname.is_empty() || fty.is_empty() {
+                return None;
+            }
+            fields.push((String::from(fname), String::from(fty)));
+        }
+        if !fields.is_empty() {
+            return Some(CompositeType::Struct { fields, mutable });
+        }
+        return None;
+    }
+
+    if inner.starts_with('(') && inner.ends_with(')') {
+        let body = inner[1..inner.len() - 1].trim();
+        if body.is_empty() {
+            return None;
+        }
+        let elems: Vec<String> = body
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        if elems.len() >= 2 {
+            return Some(CompositeType::Tuple(elems));
+        }
+        return None;
+    }
+
+    if inner != raw
+        && (type_bounds(inner).is_some()
+            || matches!(inner.to_ascii_lowercase().as_str(), "bool" | "boolean"))
+    {
+        return Some(CompositeType::MutScalar(String::from(inner)));
+    }
+    None
+}
+
+/// Expand a single named parameter or return binding (e.g. `arr: [u64; 4]` or
+/// `cap: { rights: u64, badge: u64 }`) into flat scalar variables (`arr[0]..arr[3]`, `cap.rights`).
+pub fn expand_named_type(prefix: &str, type_name: &str, out: &mut BTreeMap<String, String>) {
+    match parse_composite_type(type_name) {
+        Some(CompositeType::MutScalar(scalar)) => {
+            out.insert(String::from(prefix), scalar);
+        }
+        Some(CompositeType::FixedArray { elem, len, .. }) => {
+            for idx in 0..len {
+                expand_named_type(&format!("{prefix}[{idx}]"), &elem, out);
+            }
+        }
+        Some(CompositeType::Struct { fields, .. }) => {
+            for (fname, fty) in fields {
+                expand_named_type(&format!("{prefix}.{fname}"), &fty, out);
+            }
+        }
+        Some(CompositeType::Tuple(elems)) => {
+            for (idx, ety) in elems.into_iter().enumerate() {
+                expand_named_type(&format!("{prefix}.{idx}"), &ety, out);
+            }
+        }
+        None => {
+            out.insert(String::from(prefix), String::from(type_name.trim()));
+        }
+    }
+}
+
+/// Expand all composite/mutating parameters in `[params]` into flat scalar bindings suitable for
+/// non-vacuity search, SMT-LIB2, and `cellproof-qfbv-cdcl`.
+pub fn expand_composite_params(params: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (name, ty) in params {
+        expand_named_type(name, ty, &mut out);
+    }
+    out
 }
 
 pub fn type_bounds(type_name: &str) -> Option<(i128, i128)> {
@@ -811,7 +1191,8 @@ pub fn check_contract_non_vacuous(spec: &ContractSpec) -> Result<VacuityResult, 
     }
     collect_int_consts(&req_ast, &mut consts);
 
-    if spec.params.is_empty() {
+    let expanded_params = expand_composite_params(&spec.params);
+    if expanded_params.is_empty() {
         let empty = BTreeMap::new();
         let ok = matches!(eval_expr(&req_ast, &empty), Ok(Val::Bool(true)));
         let weak = if ok {
@@ -833,10 +1214,31 @@ pub fn check_contract_non_vacuous(spec: &ContractSpec) -> Result<VacuityResult, 
         });
     }
 
-    let param_names: Vec<String> = spec.params.keys().cloned().collect();
+    let param_names: Vec<String> = expanded_params.keys().cloned().collect();
+    let per_dim_cap = if param_names.len() <= 3 {
+        28usize
+    } else if param_names.len() <= 5 {
+        8usize
+    } else {
+        5usize
+    };
+    let mut req_consts = BTreeSet::new();
+    collect_int_consts(&req_ast, &mut req_consts);
+
     let mut domains = Vec::with_capacity(param_names.len());
     for name in &param_names {
-        domains.push(candidate_domain(&spec.params[name], &consts)?);
+        let mut dom = candidate_domain(&expanded_params[name], &consts)?;
+        if dom.len() > per_dim_cap {
+            // Prioritize 0, 1, and constants explicitly mentioned in `requires`
+            dom.sort_by_key(|v| match v {
+                Val::Int(i) if req_consts.contains(i) => (0u8, *i),
+                Val::Int(0 | 1) => (1u8, 0),
+                Val::Int(i) => (2u8, *i),
+                _ => (0u8, 0),
+            });
+            dom.truncate(per_dim_cap);
+        }
+        domains.push(dom);
     }
 
     let mut indices = vec![0usize; domains.len()];
@@ -844,7 +1246,24 @@ pub fn check_contract_non_vacuous(spec: &ContractSpec) -> Result<VacuityResult, 
     let max_combinations = 50_000usize;
     let mut witnesses: Vec<BTreeMap<String, Val>> = Vec::new();
 
-    loop {
+    // Fast diagonal probe first (catches multi-variable bounded contracts in O(|D|))
+    let max_diag = domains.iter().map(Vec::len).max().unwrap_or(0);
+    for d in 0..max_diag {
+        checked += 1;
+        let mut env = BTreeMap::new();
+        for (idx, name) in param_names.iter().enumerate() {
+            let pick = d.min(domains[idx].len() - 1);
+            env.insert(name.clone(), domains[idx][pick].clone());
+        }
+        if matches!(eval_expr(&req_ast, &env), Ok(Val::Bool(true))) {
+            witnesses.push(env);
+            if witnesses.len() >= 8 {
+                break;
+            }
+        }
+    }
+
+    while witnesses.len() < 8 {
         checked += 1;
         if checked > max_combinations {
             break;
@@ -853,7 +1272,7 @@ pub fn check_contract_non_vacuous(spec: &ContractSpec) -> Result<VacuityResult, 
         for (idx, name) in param_names.iter().enumerate() {
             env.insert(name.clone(), domains[idx][indices[idx]].clone());
         }
-        if matches!(eval_expr(&req_ast, &env), Ok(Val::Bool(true))) {
+        if matches!(eval_expr(&req_ast, &env), Ok(Val::Bool(true))) && !witnesses.contains(&env) {
             witnesses.push(env);
             if witnesses.len() >= 8 {
                 break;
@@ -976,6 +1395,15 @@ pub fn expr_to_c_or_rust(expr: &Expr, is_rust: bool) -> Result<String, String> {
                 let a = expr_to_c_or_rust(&args[0], is_rust)?;
                 Ok(format!("(({a}).len())"))
             }
+            "index" if args.len() == 2 => {
+                let a = expr_to_c_or_rust(&args[0], is_rust)?;
+                let i = expr_to_c_or_rust(&args[1], is_rust)?;
+                Ok(format!("(({a})[{i}])"))
+            }
+            "old" if args.len() == 1 => {
+                let a = expr_to_c_or_rust(&args[0], is_rust)?;
+                Ok(format!("(__old_{a})"))
+            }
             _ => Err(format!(
                 "unsupported call '{name}' in C/Rust predicate emitter"
             )),
@@ -1033,6 +1461,15 @@ pub fn expr_to_python(expr: &Expr) -> Result<String, String> {
             "abs" | "len" if args.len() == 1 => {
                 let a = expr_to_python(&args[0])?;
                 Ok(format!("{name}({a})"))
+            }
+            "index" if args.len() == 2 => {
+                let a = expr_to_python(&args[0])?;
+                let i = expr_to_python(&args[1])?;
+                Ok(format!("({a})[{i}]"))
+            }
+            "old" if args.len() == 1 => {
+                let a = expr_to_python(&args[0])?;
+                Ok(format!("(__old_{a})"))
             }
             _ => Err(format!(
                 "unsupported call '{name}' in Python predicate emitter"
@@ -1101,5 +1538,47 @@ mod tests {
         assert_eq!(expr_to_c_or_rust(&bitnot, false).unwrap(), "((~(x)) == 0)");
         assert_eq!(expr_to_c_or_rust(&bitnot, true).unwrap(), "((!(x)) == 0)");
         assert_eq!(expr_to_python(&bitnot).unwrap(), "((~(x)) == 0)");
+    }
+
+    #[test]
+    fn spec_v2_parses_structs_arrays_old_and_bounded_quantifiers() {
+        let mut params = BTreeMap::new();
+        params.insert(
+            String::from("cap"),
+            String::from("{ rights: u64, badge: u64 }"),
+        );
+        params.insert(String::from("buf"), String::from("&mut [u64; 3]"));
+        params.insert(String::from("bal"), String::from("&mut u64"));
+
+        let expanded = expand_composite_params(&params);
+        assert_eq!(expanded.get("cap.rights").map(String::as_str), Some("u64"));
+        assert_eq!(expanded.get("cap.badge").map(String::as_str), Some("u64"));
+        assert_eq!(expanded.get("buf[0]").map(String::as_str), Some("u64"));
+        assert_eq!(expanded.get("buf[2]").map(String::as_str), Some("u64"));
+        assert_eq!(expanded.get("bal").map(String::as_str), Some("u64"));
+
+        let spec = ContractSpec {
+            function: String::from("sys_check"),
+            params,
+            requires_expr: String::from(
+                "cap.rights <= 15 && forall(i, 0, 3, buf[i] <= 10) && bal >= 5",
+            ),
+            ensures_expr: String::from(
+                "result.0 == cap.rights && bal == old(bal) - 1 && exists(i, 0, 3, buf[i] == old(buf[i]))",
+            ),
+        };
+        let vac = check_contract_non_vacuous(&spec).unwrap();
+        assert!(vac.satisfiable, "expected SAT: {}", vac.reason);
+
+        // Verify symbolic index + old() evaluation
+        let ast = parse_predicate("buf[idx] == old(bal) + 1 && buf.len == 3").unwrap();
+        let mut env = BTreeMap::new();
+        env.insert(String::from("buf[0]"), Val::Int(1));
+        env.insert(String::from("buf[1]"), Val::Int(11));
+        env.insert(String::from("buf[2]"), Val::Int(2));
+        env.insert(String::from("idx"), Val::Int(1));
+        env.insert(String::from("old::bal"), Val::Int(10));
+        env.insert(String::from("bal"), Val::Int(99));
+        assert_eq!(eval_expr(&ast, &env).unwrap(), Val::Bool(true));
     }
 }

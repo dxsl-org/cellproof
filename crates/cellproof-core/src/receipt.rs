@@ -277,8 +277,16 @@ mod json_receipt {
     use serde::{Deserialize, Serialize};
     use sha2::{Digest, Sha256};
 
-    const SUPPORTED_LANGUAGES: &[&str] =
-        &["rust", "c", "cpp", "zig", "python", "lean4", "typescript"];
+    const SUPPORTED_LANGUAGES: &[&str] = &[
+        "rust",
+        "c",
+        "cpp",
+        "zig",
+        "python",
+        "lean4",
+        "typescript",
+        "binary",
+    ];
     const OBLIGATION_KINDS: &[&str] = &[
         "safety",
         "contract",

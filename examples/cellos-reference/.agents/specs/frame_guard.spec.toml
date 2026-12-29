@@ -1,0 +1,10 @@
+target = "frame_guard"
+language = "zig"
+entry = "src/frame_guard.zig"
+function = "classify_cpw1_kind"
+return_type = "u64"
+requires = "kind <= 10"
+ensures = "((kind >= 1 && kind <= 5) ==> (result == kind * 10)) && ((kind == 0 || kind > 5) ==> (result == 0))"
+
+[params]
+kind = "u64"

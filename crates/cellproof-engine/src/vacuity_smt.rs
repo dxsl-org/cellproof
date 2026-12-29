@@ -7,8 +7,8 @@
 use std::collections::BTreeMap;
 
 use cellproof_core::vacuity_ast::{
-    check_contract_non_vacuous, parse_predicate, type_bounds, BinaryOp, ContractSpec, Expr,
-    UnaryOp, VacuityResult, Val,
+    check_contract_non_vacuous, expand_composite_params, parse_predicate, type_bounds, BinaryOp,
+    ContractSpec, Expr, UnaryOp, VacuityResult, Val,
 };
 
 use crate::runner::{CommandRunner, CommandSpec, RunStatus, RunnerLimits};
@@ -163,11 +163,18 @@ pub fn check_non_vacuous_smt(
     limits: &RunnerLimits,
 ) -> Result<VacuityResult, String> {
     let req_ast = parse_predicate(&spec.requires_expr)?;
-    let Ok(decls) = build_param_declarations(&spec.params) else {
-        return check_contract_non_vacuous(spec);
+    let expanded = expand_composite_params(&spec.params);
+    let fallback_non_vacuous = || -> Result<VacuityResult, String> {
+        if let Some(qfbv_res) = crate::qfbv_solver::check_contract_non_vacuous_qfbv(spec, limits) {
+            return Ok(qfbv_res);
+        }
+        check_contract_non_vacuous(spec)
     };
-    let Ok(req_smt) = expr_to_smtlib(&req_ast, &spec.params) else {
-        return check_contract_non_vacuous(spec);
+    let Ok(decls) = build_param_declarations(&expanded) else {
+        return fallback_non_vacuous();
+    };
+    let Ok(req_smt) = expr_to_smtlib(&req_ast, &expanded) else {
+        return fallback_non_vacuous();
     };
 
     let mut script = String::new();

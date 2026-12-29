@@ -1269,6 +1269,7 @@ pub fn build_and_verify(
                 v4_spec_path: None,
                 v4_spec_sha256: None,
                 v4_proof_path: None,
+                v4_auto: false,
                 x86_lean_pkg_dir: None,
                 binary_artifact: None,
                 limits: opts.build.limits.clone(),
@@ -1463,7 +1464,7 @@ pub fn build_and_verify(
                 vacuity_passed: true,
                 verified_ratio: 1.0,
                 verifier_tool: format!("cellproof-build+{compiler_used}"),
-                verifier_version: String::from("0.7"),
+                verifier_version: String::from("0.10"),
             };
             if let Ok(note) = receipt.pack_elf_note() {
                 if let Ok(raw) = std::fs::read(&out_file) {

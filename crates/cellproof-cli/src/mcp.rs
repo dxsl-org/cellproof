@@ -205,6 +205,7 @@ pub fn handle_mcp_request(cfg: &McpPinnedConfig, req: &Value) -> Option<Value> {
                                 runner: String::from("local"),
                                 strict_spec: cfg.strict_spec,
                                 allow_partial: false,
+                                v4_auto: false,
                                 out: None,
                                 json: true,
                             })

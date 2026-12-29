@@ -100,6 +100,7 @@ pub struct VerifyRequestContext {
     pub v4_spec_path: Option<PathBuf>,
     pub v4_spec_sha256: Option<String>,
     pub v4_proof_path: Option<PathBuf>,
+    pub v4_auto: bool,
     pub x86_lean_pkg_dir: Option<PathBuf>,
     pub binary_artifact: Option<PathBuf>,
     pub limits: RunnerLimits,
@@ -147,10 +148,14 @@ impl AdapterRegistry {
             "cpp" | "c++" => c_cpp_esbmc::EsbmcAdapter.verify(runner, ctx),
             "zig" => zig_zean::ZeanLeanAdapter.verify(runner, ctx),
             "binary" | "bin" | "pe64" | "macho64" | "elf64-b2" => {
-                crate::binary_verify::BinarySmtAdapter.verify(runner, ctx)
+                if ctx.v4_auto {
+                    x86_elf_v4::X86ElfLeanV4Adapter.verify(runner, ctx)
+                } else {
+                    crate::binary_verify::BinarySmtAdapter.verify(runner, ctx)
+                }
             }
             "x86-elf-v4" | "arm64-v4" | "riscv64-elf-v4" | "v4" | "elf64" => {
-                if ctx.v4_spec_path.is_some() {
+                if ctx.v4_spec_path.is_some() || ctx.v4_auto {
                     x86_elf_v4::X86ElfLeanV4Adapter.verify(runner, ctx)
                 } else {
                     crate::binary_verify::BinarySmtAdapter.verify(runner, ctx)

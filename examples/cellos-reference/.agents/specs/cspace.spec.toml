@@ -1,0 +1,11 @@
+target = "cspace"
+language = "rust"
+entry = "src/cspace.rs"
+function = "attenuate_cap"
+return_type = "{ rights: u64, badge: u64 }"
+requires = "cap.rights <= 255 && mask <= 255"
+ensures = "result.rights == (cap.rights & mask) && result.badge == cap.badge"
+
+[params]
+cap = "{ rights: u64, badge: u64 }"
+mask = "u64"

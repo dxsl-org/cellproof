@@ -207,3 +207,22 @@ Phase 1 closes six soundness and production-readiness gaps identified during the
 3. **`CPW1` Multi-Function Verify Parity & Release CI (`daemon.rs`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`):**
    - `daemon::handle_verify_job` now resolves all `[[functions]]` entries from bundled `.spec.toml` files identically to `handle_build_job` and `cmd_verify`.
    - CI enforces bare-metal `riscv64gc-unknown-none-elf --features signing` on every push, and `release.yml` builds & `B1`-audits 5 platform binaries with `SHA256SUMS.txt` on `v*` tags.
+
+---
+
+## 12. v0.8.0 – v0.10.0 Phases 6–8 — Gate Hardening, Spec Language v2, `.rodata` B2, Auto-`V4`, Parallel SARIF/JUnit `check`, Watch Mode & CellOS Reference Suite
+
+1. **P0 Gate Security Hardening (`v0.8.0`, `crates/cellproof-cli/src/cmd_gate.rs`):**
+   - `evaluate_stop_gate` and `evaluate_pre_commit_gate` enforce 1-to-1 coverage of every entry locked inside signed `spec.lock` (`SpecCoverageGap` on any omitted receipt).
+   - `evaluate_pre_tool_payload` lexically collapses `.` and `..` segments, recursively audits nested `MultiEdit`/`files` and `apply_patch` unified diff headers without false-positiving on plain file content, and blocks mutating shell vectors (`git checkout/restore/reset/clean/apply`, `perl`, `ln`, `tar`, `unzip`, `rsync`).
+2. **Specification Language v2 (`v0.8.0`, `vacuity_ast.rs`, `qfbv_solver.rs`, `source_qfbv/`, `binary_verify/`):**
+   - Extends `.spec.toml` with struct/tuple projections (`s.field`, `pair.0`, `{ rights: u64, badge: u64 }`), mutable scalar/array references (`&mut T`, `*mut T`, `&mut [T; N]`), pre-state `old(...)`, symbolic array indexing `arr[idx]` / `arr.len`, and parse-time bounded quantifiers `forall(i, lo, hi, body)` / `exists(i, lo, hi, body)` (`0 <= hi - lo <= 64`).
+3. **`.rodata` / `.rdata` / `__const` PC-Relative `B2` & Word-Level `BvSolver` Optimization (`v0.8.0`):**
+   - `cellproof_core::binary::extract_readonly_sections` maps immutable ELF64/PE32+/Mach-O 64 sections into `SymMemory` with write-protection traps, paired with `x86_64` RIP-relative (`X86_RIP_REG`), `aarch64` `ADR`/`ADRP`, and `riscv64` `AUIPC`.
+   - `BvSolver` applies word-level algebraic simplifications (power-of-2 shift/mask fast paths) and `effective_unsigned_width` narrowing before bit-blasting `bv_mul` and `bv_udiv_urem`.
+4. **Zero-Manual-Proof Auto-`V4`, Parallel `check -j` + SARIF/JUnit & Modular Submodules (`v0.9.0`):**
+   - `x86_elf_v4::synthesize_auto_v4_lean_driver` (`cellproof verify --v4-auto`) synthesizes complete Lean 4 `bv_decide` theorems across `CellProofX86`, `CellProofArm64`, and `CellProofRiscv64` and verifies via `lean --trust=0` + `#print axioms` + `leanchecker`.
+   - `cmd_check.rs` parallelizes independent `[[target]]` entries with `std::thread::scope` (`-j N`, deterministic ordering) and renders SARIF 2.1.0 & JUnit XML reports (`--format sarif|junit`).
+   - Refactored `binary_verify/` (`mod`, `decoders`, `sim`, `tests`) and `source_qfbv/` (`mod`, `parser`, `exec`, `tests`) into cohesive submodules.
+5. **CellOS Reference Verification Suite & Incremental `--watch` (`v0.10.0`):**
+   - Added `examples/cellos-reference/` (4-language verified workspace with Ed25519-signed `spec.lock`) and zero-dependency Merkle-fingerprint polling in `cellproof check --watch [--poll-ms 500] [--max-cycles N]`.

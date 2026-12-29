@@ -1,0 +1,11 @@
+target = "policy_monty"
+language = "python"
+entry = "src/policy_monty.py"
+function = "allow_tool_call"
+return_type = "bool"
+requires = "tier >= 0 && tier <= 4 && risk >= 0 && risk <= 10"
+ensures = "((tier == 0) ==> (!result)) && ((tier >= 1) ==> (result == (risk <= tier * 2)))"
+
+[params]
+tier = "int"
+risk = "int"

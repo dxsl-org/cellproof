@@ -152,6 +152,9 @@ enum Commands {
         /// Permit `PartialVerified` (`< 100%`) results with human-attested `residuals.toml`.
         #[arg(long)]
         allow_partial: bool,
+        /// Auto-synthesize Lean 4 `V4` (`bv_decide` + `leanchecker`) proof directly from `.spec.toml` + binary (zero manual `.lean` files).
+        #[arg(long)]
+        v4_auto: bool,
         /// Write validated `ProofReceipt` JSON to this path when proved.
         #[arg(long)]
         out: Option<PathBuf>,
@@ -334,6 +337,21 @@ enum Commands {
         /// Refuse trivial `WeakSpec` postconditions.
         #[arg(long)]
         strict_spec: bool,
+        /// Maximum parallel worker threads (defaults to host cores capped at 8).
+        #[arg(short = 'j', long)]
+        jobs: Option<usize>,
+        /// Output format (`text`, `json`, `sarif`, `junit`).
+        #[arg(long, default_value = "text")]
+        format: String,
+        /// Continuously watch workspace files and incrementally re-verify on changes.
+        #[arg(long)]
+        watch: bool,
+        /// Watch polling interval in milliseconds (used with `--watch`).
+        #[arg(long, default_value_t = 500)]
+        poll_ms: u64,
+        /// Optional maximum watch cycles before exiting (for CI/tests).
+        #[arg(long)]
+        max_cycles: Option<usize>,
         #[arg(long)]
         json: bool,
     },
@@ -728,6 +746,7 @@ fn main() -> ExitCode {
             runner,
             strict_spec,
             allow_partial,
+            v4_auto,
             out,
             json,
         } => cmd_verify::run_verify(cmd_verify::VerifyCliOpts {
@@ -743,6 +762,7 @@ fn main() -> ExitCode {
             runner,
             strict_spec,
             allow_partial,
+            v4_auto,
             out,
             json,
         }),
@@ -919,6 +939,11 @@ fn main() -> ExitCode {
             passphrase_stdin,
             allow_partial,
             strict_spec,
+            jobs,
+            format,
+            watch,
+            poll_ms,
+            max_cycles,
             json,
         } => cmd_check::run_check(cmd_check::CheckCliOpts {
             manifest,
@@ -931,6 +956,11 @@ fn main() -> ExitCode {
             passphrase_stdin,
             allow_partial,
             strict_spec,
+            jobs,
+            format,
+            watch,
+            poll_ms,
+            max_cycles,
             json,
         }),
         Commands::InferSpec {
@@ -1751,6 +1781,7 @@ mod tests {
                 runner: String::from("local"),
                 strict_spec: false,
                 allow_partial: true,
+                v4_auto: false,
                 out: Some(receipt_out.clone()),
                 json: true,
             },
@@ -2272,6 +2303,11 @@ mod tests {
             passphrase_stdin: false,
             allow_partial: false,
             strict_spec: true,
+            jobs: Some(2),
+            format: String::from("text"),
+            watch: false,
+            poll_ms: 100,
+            max_cycles: None,
             json: true,
         };
 
@@ -2357,6 +2393,7 @@ mod tests {
                 runner: String::from("local"),
                 strict_spec: true,
                 allow_partial: false,
+                v4_auto: false,
                 out: None,
                 json: true,
             },
@@ -2452,5 +2489,250 @@ mod tests {
             bad_rep.verdict,
             bad_rep.summary
         );
+    }
+
+    fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap().flatten() {
+            let sp = entry.path();
+            let dp = dst.join(entry.file_name());
+            if sp.is_dir() {
+                copy_dir_recursive(&sp, &dp);
+            } else {
+                std::fs::copy(&sp, &dp).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn cellos_reference_suite_verifies_in_parallel_emits_sarif_junit_and_passes_stop_gate() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let ref_src = manifest_dir
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("examples/cellos-reference");
+        assert!(
+            ref_src.join("cellproof.toml").is_file(),
+            "missing examples/cellos-reference at {}",
+            ref_src.display()
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        copy_dir_recursive(&ref_src, tmp.path());
+
+        let mock = MockRunner::new(Vec::<String>::new(), vec![]);
+        let opts = cmd_check::CheckCliOpts {
+            manifest: None,
+            root: tmp.path().to_path_buf(),
+            require: None,
+            force: false,
+            sign: false,
+            key: None,
+            passphrase_env: None,
+            passphrase_stdin: false,
+            allow_partial: false,
+            strict_spec: true,
+            jobs: Some(4),
+            format: String::from("sarif"),
+            watch: false,
+            poll_ms: 50,
+            max_cycles: Some(1),
+            json: false,
+        };
+
+        let rep = cmd_check::execute_check_with_runner(&mock, &opts, None).unwrap();
+        assert!(rep.ok, "cellos-reference failed: {:?}", rep.targets);
+        assert_eq!(rep.total_targets, 4);
+        assert_eq!(rep.proved_targets, 4);
+        assert_eq!(rep.failed_targets, 0);
+        // Verify deterministic target ordering preserved under parallel `-j 4`
+        let names: Vec<&str> = rep.targets.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["cspace", "charge_journal", "frame_guard", "policy_monty"]
+        );
+
+        // SARIF 2.1.0 & JUnit XML renderers
+        let sarif_json: serde_json::Value =
+            serde_json::from_str(&cmd_check::render_check_sarif(&rep)).unwrap();
+        assert_eq!(sarif_json["version"].as_str(), Some("2.1.0"));
+        assert_eq!(
+            sarif_json["runs"][0]["results"].as_array().unwrap().len(),
+            4
+        );
+
+        let junit = cmd_check::render_check_junit(&rep);
+        assert!(junit.contains("<testsuites tests=\"4\" failures=\"0\""));
+        assert!(junit.contains("classname=\"cellproof.rust\" name=\"cspace\""));
+
+        // Hardened Stop Gate & Pre-Commit Gate cover all 4 Ed25519-signed locked specs!
+        let stop_ok = cmd_gate::evaluate_stop_gate(tmp.path(), None, None, None, "V2").unwrap();
+        assert!(
+            stop_ok.contains("covering all 4 locked spec(s)"),
+            "{stop_ok}"
+        );
+        let pc_ok = cmd_gate::evaluate_pre_commit_gate(tmp.path(), "V2").unwrap();
+        assert!(pc_ok.contains("covering all 4 locked spec(s)"), "{pc_ok}");
+
+        // Watch fingerprint detects source modification
+        let fp1 = cmd_check::compute_workspace_watch_fingerprint(tmp.path(), None);
+        std::fs::write(
+            tmp.path().join("src/policy_monty.py"),
+            "def allow_tool_call(tier: int, risk: int) -> bool:\n    return False\n",
+        )
+        .unwrap();
+        let fp2 = cmd_check::compute_workspace_watch_fingerprint(tmp.path(), None);
+        assert_ne!(fp1, fp2);
+    }
+
+    #[test]
+    fn verify_cli_v4_auto_emits_foundational_v4_receipt_without_manual_lean_files() {
+        use cellproof_engine::adapters::AdapterStatus;
+        use cellproof_engine::runner::{RunOutcome, RunStatus};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let elf_path = tmp.path().join("attenuate.elf");
+        let spec_path = tmp.path().join("attenuate.spec.toml");
+        let rec_out = tmp.path().join("attenuate.proof.json");
+
+        // Minimal ELF64 LE x86-64 binary with `attenuate_rights_mask`
+        let code: &[u8] = &[
+            0x48, 0x89, 0xf0, 0x48, 0xf7, 0xd7, 0x48, 0x85, 0xfe, 0xb9, 0x00, 0x00, 0x00, 0x00,
+            0x48, 0x0f, 0x45, 0xc1, 0xc3,
+        ];
+        let mut buf = vec![0u8; 64];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2;
+        buf[5] = 1;
+        buf[6] = 1;
+        buf[16..18].copy_from_slice(&3u16.to_le_bytes());
+        buf[18..20].copy_from_slice(&62u16.to_le_bytes());
+        buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        buf[58..60].copy_from_slice(&64u16.to_le_bytes());
+        buf[60..62].copy_from_slice(&5u16.to_le_bytes());
+        buf[62..64].copy_from_slice(&4u16.to_le_bytes());
+        let text_off = buf.len();
+        buf.extend_from_slice(code);
+        let mut strtab = vec![0u8];
+        let n_idx = strtab.len() as u32;
+        strtab.extend_from_slice(b"attenuate_rights_mask\0");
+        let str_off = buf.len();
+        buf.extend_from_slice(&strtab);
+        let mut symtab = vec![0u8; 24];
+        let mut s = [0u8; 24];
+        s[0..4].copy_from_slice(&n_idx.to_le_bytes());
+        s[4] = 0x12;
+        s[6..8].copy_from_slice(&1u16.to_le_bytes());
+        s[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+        s[16..24].copy_from_slice(&(code.len() as u64).to_le_bytes());
+        symtab.extend_from_slice(&s);
+        let sym_off = buf.len();
+        buf.extend_from_slice(&symtab);
+        let mut shstr = vec![0u8];
+        let nt = shstr.len() as u32;
+        shstr.extend_from_slice(b".text\0");
+        let ns = shstr.len() as u32;
+        shstr.extend_from_slice(b".symtab\0");
+        let nst = shstr.len() as u32;
+        shstr.extend_from_slice(b".strtab\0");
+        let nsh = shstr.len() as u32;
+        shstr.extend_from_slice(b".shstrtab\0");
+        let shstr_off = buf.len();
+        buf.extend_from_slice(&shstr);
+        let shoff = buf.len();
+        buf[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+        let mk_sh = |nm: u32, ty: u32, fl: u64, ad: u64, of: usize, sz: usize, lk: u32, es: u64| {
+            let mut h = [0u8; 64];
+            h[0..4].copy_from_slice(&nm.to_le_bytes());
+            h[4..8].copy_from_slice(&ty.to_le_bytes());
+            h[8..16].copy_from_slice(&fl.to_le_bytes());
+            h[16..24].copy_from_slice(&ad.to_le_bytes());
+            h[24..32].copy_from_slice(&(of as u64).to_le_bytes());
+            h[32..40].copy_from_slice(&(sz as u64).to_le_bytes());
+            h[40..44].copy_from_slice(&lk.to_le_bytes());
+            h[56..64].copy_from_slice(&es.to_le_bytes());
+            h
+        };
+        buf.extend_from_slice(&[0u8; 64]);
+        buf.extend_from_slice(&mk_sh(nt, 1, 0x6, 0x1000, text_off, code.len(), 0, 0));
+        buf.extend_from_slice(&mk_sh(ns, 2, 0, 0, sym_off, symtab.len(), 3, 24));
+        buf.extend_from_slice(&mk_sh(nst, 3, 0, 0, str_off, strtab.len(), 0, 0));
+        buf.extend_from_slice(&mk_sh(nsh, 3, 0, 0, shstr_off, shstr.len(), 0, 0));
+        std::fs::write(&elf_path, &buf).unwrap();
+
+        std::fs::write(
+            &spec_path,
+            "target = \"attenuate\"\nfunction = \"attenuate_rights_mask\"\nreturn_type = \"u64\"\nrequires = \"parent <= 255 && req <= 255\"\nensures = \"((req & (~parent)) != 0 ==> result == 0) && ((req & (~parent)) == 0 ==> result == req)\"\n[params]\nparent = \"u64\"\nreq = \"u64\"\n",
+        )
+        .unwrap();
+
+        let mock = MockRunner::new(
+            ["lean", "leanchecker"],
+            vec![
+                RunOutcome {
+                    status: RunStatus::ToolUnavailable,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    elapsed_ms: 0,
+                },
+                RunOutcome {
+                    status: RunStatus::Success,
+                    stdout: String::from(
+                        "'attenuate_rights_mask_v4_auto' depends on axioms: [propext, Lean.ofReduceBool, Lean.trustCompiler, Quot.sound]\n",
+                    ),
+                    stderr: String::new(),
+                    elapsed_ms: 8,
+                },
+                RunOutcome {
+                    status: RunStatus::Success,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    elapsed_ms: 3,
+                },
+                RunOutcome {
+                    status: RunStatus::Success,
+                    stdout: String::from("/opt/lean/lib\n"),
+                    stderr: String::new(),
+                    elapsed_ms: 1,
+                },
+                RunOutcome {
+                    status: RunStatus::Success,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    elapsed_ms: 2,
+                },
+            ],
+        );
+
+        let res = cmd_verify::execute_verify_with_runner_in_root(
+            &mock,
+            &cmd_verify::VerifyCliOpts {
+                entry: elf_path,
+                spec: spec_path,
+                binary: None,
+                residuals: None,
+                manual_lean: None,
+                lock: None,
+                pubkey: None,
+                lang: None,
+                function: None,
+                runner: String::from("local"),
+                strict_spec: true,
+                allow_partial: false,
+                v4_auto: true,
+                out: Some(rec_out.clone()),
+                json: true,
+            },
+            tmp.path(),
+        )
+        .unwrap();
+        assert_eq!(res.status, AdapterStatus::Proved, "raw={}", res.raw_output);
+        assert_eq!(res.assurance_level, "V4");
+        assert!(rec_out.is_file());
+        let loaded = cellproof_engine::freshness::load_receipt(&rec_out).unwrap();
+        assert_eq!(loaded.assurance_level, "V4");
+        assert_eq!(loaded.language, "lean4");
     }
 }

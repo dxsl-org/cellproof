@@ -135,6 +135,25 @@ cellproof agent install --target all
 
 ---
 
+## v0.8.0 – v0.10.0 Phases 6–8 — Hardened Gates, Spec Language v2, `.rodata` B2, Auto-`V4`, Parallel SARIF/JUnit `check`, Watch Mode & CellOS Reference Suite
+
+- **P0 Security Hardening of `cellproof gate` (`v0.8.0`, `cmd_gate.rs`):**
+  - Enforces **1-to-1 `spec.lock` -> `ProofReceipt` coverage** in both `cellproof gate stop` and `cellproof gate pre-commit` (`SpecCoverageGap` if any locked spec lacks a fresh receipt meeting `--require`).
+  - Adds lexical path normalization (`.agents/./specs`, `src/../.agents/specs`), recursive JSON/MultiEdit & `apply_patch` unified-diff header scanning without false-positiving on plain documentation content, and expanded shell mutation blocking (`git checkout/restore/reset/clean/apply`, `perl`, `ln`, `tar`, `unzip`, `rsync`).
+- **Specification Language v2 (`v0.8.0`, `vacuity_ast`, `qfbv_solver`, `source_qfbv`, `binary_verify`):**
+  - Supports **structs/tuples** (`{ rights: u64, badge: u64 }`, `(u64, u64)`, 2-register ABI struct return `rax:rdx`/`x0:x1`/`a0:a1`), **mutable references/pointers** (`&mut T`, `*mut T`, `old(x)` pre/post state), **fixed arrays/slices** (`&mut [u64; N]`, `arr[idx]`, `arr.len`), and **bounded quantifiers** (`forall(i, lo, hi, body)` / `exists(i, lo, hi, body)`).
+- **`.rodata` / `.rdata` / `__const` PC-Relative `B2` & Word-Level `BvSolver` Narrowing (`v0.8.0`):**
+  - `cellproof_core::binary::extract_readonly_sections` (`#![no_std]`) maps read-only sections across ELF64, PE32+, and Mach-O 64 into `SymMemory` (with write-protection traps) alongside `x86_64` RIP-relative, `aarch64` `ADR`/`ADRP`, and `riscv64` `AUIPC` decoding, plus word-level power-of-2 fast paths and `effective_unsigned_width` bit-width narrowing in `qfbv_solver.rs`.
+- **Zero-Manual-Proof Automated `V4` (`--v4-auto`), Parallel `check -j` + SARIF/JUnit & Modular Submodules (`v0.9.0`):**
+  - `cellproof verify --v4-auto` automatically synthesizes Lean 4 `bv_decide` theorems (`CellProofX86` / `CellProofArm64` / `CellProofRiscv64`) directly from `.spec.toml` + compiled binary and runs `lean --trust=0` + `#print axioms` + `leanchecker`.
+  - `cellproof check -j <N> --format <text|json|sarif|junit>` executes independent workspace targets in parallel (preserving deterministic output order) and emits SARIF 2.1.0 & JUnit XML CI reports.
+  - Split `binary_verify/` (`mod.rs`, `decoders.rs`, `sim.rs`, `tests.rs`) and `source_qfbv/` (`mod.rs`, `parser.rs`, `exec.rs`, `tests.rs`) into cohesive submodules.
+- **CellOS Reference Verification Suite & Continuous Watch Mode (`v0.10.0`):**
+  - Added self-contained 4-language [examples/cellos-reference/](examples/cellos-reference/README.md) (`cspace.rs`, `charge_journal.c`, `frame_guard.zig`, `policy_monty.py` + Ed25519-signed `spec.lock`).
+  - Added zero-dependency incremental `cellproof check --watch [--poll-ms 500] [--max-cycles N]`.
+
+---
+
 ## Licensing
 
 Dual-licensed under **Apache-2.0 OR MIT** ([LICENSE-APACHE](LICENSE-APACHE), [LICENSE-MIT](LICENSE-MIT)).

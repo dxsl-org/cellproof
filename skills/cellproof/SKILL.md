@@ -3,9 +3,9 @@ name: cellproof
 description: CLI-first formal verification, multi-format binary verification (ELF64 / PE32+ / Mach-O 64), hybrid cross-platform compiler, and universal Spec-Guard for Rust, Zig, C, C++, and Python (plus optional TypeScript).
 ---
 
-# CellProof v0.7 — Universal OS & AI Coding Agent Skill
+# CellProof v0.10 — Universal OS & AI Coding Agent Skill
 
-Use the single cross-platform `cellproof` binary during your implementation, compilation, PCE signing, draft spec inference, workspace `check`, and Auto-CEGIS self-repair loop across Linux, macOS, Windows, and CellOS (with built-in Zero-Prover offline `V2` source verification across all 6 languages supporting cross-file helpers + `match`/`switch` + `QF_ABV` arrays, and Zero-Z3 `V3` binary verification).
+Use the single cross-platform `cellproof` binary during your implementation, compilation, PCE signing, draft spec inference, parallel/watch workspace `check`, Zero-Manual-Proof `--v4-auto`, and Auto-CEGIS self-repair loop across Linux, macOS, Windows, and CellOS (with built-in Zero-Prover offline `V2` source verification across all 6 languages supporting Spec Language v2 structs/tuples/arrays/`old()`/`forall()` + cross-file helpers + `match`/`switch`, and Zero-Z3 `V3` binary verification with `.rodata` PC-relative lookup tables).
 
 ## Hard Rules (Non-Negotiable)
 1. **Spec-Guard:** NEVER edit files under `.agents/specs/**`, `.cellproof/**`, `.git/hooks/**`, `.claude/**`, `.omy/**`, `.opencode/**`, or `.cursor/**`. Specs are authored/approved and cryptographically signed by a human via `cellproof lock-spec --sign`.
@@ -16,10 +16,11 @@ Use the single cross-platform `cellproof` binary during your implementation, com
 4. **Independent Gate:** Your work is not done until `cellproof gate stop` and `cellproof gate pre-commit` pass against the committed `.cellproof/maintainer.pub`.
 
 ## CEGIS, PCE & Cross-Build Workflow
-1. **Fast Preflight (`< 1 ms`, zero solver) & Incremental Workspace Suite (`cellproof check`):**
+1. **Fast Preflight (`< 1 ms`, zero solver) & Parallel / Watch Workspace Suite (`cellproof check`):**
    ```bash
    cellproof scan --json <changed_files...>
-   cellproof check [--sign] [--force] --json
+   cellproof check [-j 4] [--format text|json|sarif|junit] [--sign] [--force]
+   cellproof check --watch --poll-ms 500
    ```
 2. **Structured Auto-CEGIS Diagnostics & Autonomous Repair Loop:**
    ```bash
@@ -35,7 +36,7 @@ Use the single cross-platform `cellproof` binary during your implementation, com
    cellproof infer-spec <entry_file> --json
    cellproof explain-spec .agents/specs/<target>.spec.toml
    ```
-4. **Verify Source (+ Optional Compiled Binary):**
+4. **Verify Source (+ Optional Compiled Binary / Zero-Manual-Proof `--v4-auto`):**
    ```bash
    cellproof verify <entry_file> \
      --spec .agents/specs/<target>.spec.toml \
@@ -43,6 +44,7 @@ Use the single cross-platform `cellproof` binary during your implementation, com
      --pubkey .cellproof/maintainer.pub \
      --strict-spec \
      [--binary dist/linux-x64/libtarget.so] \
+     [--v4-auto] \
      --out .agents/receipts/<target>.proof.json \
      --json
    ```

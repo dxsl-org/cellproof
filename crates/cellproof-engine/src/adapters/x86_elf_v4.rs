@@ -12,11 +12,13 @@ use std::collections::BTreeMap;
 use cellproof_core::anticheat::{
     audit_lean_axioms, scan_source, ScanOptions, DEFAULT_ALLOWED_LEAN_AXIOMS,
 };
-use cellproof_core::binary::{extract_binary_function, BinaryArch};
+use cellproof_core::binary::{extract_binary_function, BinaryArch, CallingAbi};
 use cellproof_core::receipt::{sha256_hex, ObligationRecord};
+use cellproof_core::vacuity_ast::{parse_predicate, BinaryOp, Expr, UnaryOp};
 
 use crate::adapters::{AdapterStatus, AdapterVerifyResult, VerifierAdapter, VerifyRequestContext};
 use crate::lean_replay::replay_module;
+use crate::mutation_sanity::{check_weak_spec, WeakSpecVerdict};
 use crate::runner::{CommandRunner, CommandSpec, RunStatus};
 use crate::vacuity_smt::check_non_vacuous_smt;
 
@@ -1330,6 +1332,317 @@ pub fn lift_riscv64_bytes_to_lean(code: &[u8]) -> Vec<String> {
         .collect()
 }
 
+fn is_signed_lean_ty(ty: &str) -> bool {
+    matches!(
+        ty.trim().to_ascii_lowercase().as_str(),
+        "i8" | "i16" | "i32" | "i64" | "isize" | "int"
+    )
+}
+
+/// Translate a `.spec.toml` contract `Expr` into a Lean 4 `BitVec 64` / `Bool` expression
+/// compatible with `Std.Tactic.BVDecide` (`bv_decide`) for Zero-Manual-Proof `V4` theorems.
+pub fn expr_to_lean_bv64(
+    expr: &Expr,
+    param_types: &BTreeMap<String, String>,
+    result_ident: &str,
+    signed_default: bool,
+) -> Result<String, String> {
+    match expr {
+        Expr::Int(v) => {
+            if *v < 0 {
+                Ok(format!("(-({} : BitVec 64))", v.unsigned_abs()))
+            } else {
+                Ok(format!("({v} : BitVec 64)"))
+            }
+        }
+        Expr::Bool(b) => Ok(String::from(if *b { "true" } else { "false" })),
+        Expr::Str(_) => Err(String::from("string literals unsupported in V4 bv_decide")),
+        Expr::Var(name) => {
+            if name == "result" {
+                Ok(String::from(result_ident))
+            } else if param_types.contains_key(name) {
+                Ok(name.clone())
+            } else {
+                Err(format!("unknown variable '{name}' in V4 contract"))
+            }
+        }
+        Expr::Unary(UnaryOp::Not, inner) => Ok(format!(
+            "(!({}))",
+            expr_to_lean_bv64(inner, param_types, result_ident, signed_default)?
+        )),
+        Expr::Unary(UnaryOp::Neg, inner) => Ok(format!(
+            "(-({}))",
+            expr_to_lean_bv64(inner, param_types, result_ident, signed_default)?
+        )),
+        Expr::Unary(UnaryOp::BitNot, inner) => Ok(format!(
+            "(~~~({}))",
+            expr_to_lean_bv64(inner, param_types, result_ident, signed_default)?
+        )),
+        Expr::Binary(op, l, r) => {
+            let ls = expr_to_lean_bv64(l, param_types, result_ident, signed_default)?;
+            let rs = expr_to_lean_bv64(r, param_types, result_ident, signed_default)?;
+            let signed = match (l.as_ref(), r.as_ref()) {
+                (Expr::Var(n), _) => param_types.get(n).is_some_and(|t| is_signed_lean_ty(t)),
+                (_, Expr::Var(n)) => param_types.get(n).is_some_and(|t| is_signed_lean_ty(t)),
+                _ => signed_default,
+            };
+            let s = match op {
+                BinaryOp::Implies => format!("((!({ls})) || ({rs}))"),
+                BinaryOp::Or => format!("(({ls}) || ({rs}))"),
+                BinaryOp::And => format!("(({ls}) && ({rs}))"),
+                BinaryOp::Eq => format!("(({ls}) == ({rs}))"),
+                BinaryOp::Ne => format!("(({ls}) != ({rs}))"),
+                BinaryOp::Lt => format!(
+                    "(BitVec.{} ({ls}) ({rs}))",
+                    if signed { "slt" } else { "ult" }
+                ),
+                BinaryOp::Le => format!(
+                    "(BitVec.{} ({ls}) ({rs}))",
+                    if signed { "sle" } else { "ule" }
+                ),
+                BinaryOp::Gt => format!(
+                    "(BitVec.{} ({rs}) ({ls}))",
+                    if signed { "slt" } else { "ult" }
+                ),
+                BinaryOp::Ge => format!(
+                    "(BitVec.{} ({rs}) ({ls}))",
+                    if signed { "sle" } else { "ule" }
+                ),
+                BinaryOp::Add => format!("(({ls}) + ({rs}))"),
+                BinaryOp::Sub => format!("(({ls}) - ({rs}))"),
+                BinaryOp::Mul => format!("(({ls}) * ({rs}))"),
+                BinaryOp::Div => {
+                    if signed {
+                        format!("(BitVec.sdiv ({ls}) ({rs}))")
+                    } else {
+                        format!("(({ls}) / ({rs}))")
+                    }
+                }
+                BinaryOp::Mod => {
+                    if signed {
+                        format!("(BitVec.srem ({ls}) ({rs}))")
+                    } else {
+                        format!("(({ls}) % ({rs}))")
+                    }
+                }
+                BinaryOp::BitAnd => format!("(({ls}) &&& ({rs}))"),
+                BinaryOp::BitOr => format!("(({ls}) ||| ({rs}))"),
+                BinaryOp::BitXor => format!("(({ls}) ^^^ ({rs}))"),
+                BinaryOp::Shl => format!("(({ls}) <<< ({rs}))"),
+                BinaryOp::Shr => {
+                    if signed {
+                        format!("(BitVec.sshiftRight ({ls}) ({rs}).toNat)")
+                    } else {
+                        format!("(({ls}) >>> ({rs}))")
+                    }
+                }
+            };
+            Ok(s)
+        }
+        Expr::Call(name, args) => match name.as_str() {
+            "min" if args.len() == 2 => {
+                let a = expr_to_lean_bv64(&args[0], param_types, result_ident, signed_default)?;
+                let b = expr_to_lean_bv64(&args[1], param_types, result_ident, signed_default)?;
+                let cmp = if signed_default { "sle" } else { "ule" };
+                Ok(format!(
+                    "(if BitVec.{cmp} ({a}) ({b}) then ({a}) else ({b}))"
+                ))
+            }
+            "max" if args.len() == 2 => {
+                let a = expr_to_lean_bv64(&args[0], param_types, result_ident, signed_default)?;
+                let b = expr_to_lean_bv64(&args[1], param_types, result_ident, signed_default)?;
+                let cmp = if signed_default { "sle" } else { "ule" };
+                Ok(format!(
+                    "(if BitVec.{cmp} ({b}) ({a}) then ({a}) else ({b}))"
+                ))
+            }
+            "abs" if args.len() == 1 => {
+                let a = expr_to_lean_bv64(&args[0], param_types, result_ident, signed_default)?;
+                Ok(format!(
+                    "(if BitVec.slt ({a}) 0#64 then (-({a})) else ({a}))"
+                ))
+            }
+            _ => Err(format!("builtin '{name}' unsupported in V4 auto synthesis")),
+        },
+    }
+}
+
+/// Automatically synthesize a complete, kernel-checkable Lean 4 `V4` driver (`bv_decide`)
+/// directly from a compiled binary (`ELF64` / `PE32+` / `Mach-O 64` across `x86_64`, `aarch64`,
+/// or `riscv64`) and a `.spec.toml` `ContractSpec` — zero manual `.lean` files required!
+///
+/// Returns `(driver_lean_source, theorem_name, arch_label, instruction_count)`.
+pub fn synthesize_auto_v4_lean_driver(
+    binary_bytes: &[u8],
+    ctx: &VerifyRequestContext,
+) -> Result<(String, String, String, usize), String> {
+    let (raw_name, arch, abi, code_bytes): (String, BinaryArch, CallingAbi, &[u8]) =
+        match extract_binary_function(binary_bytes, &ctx.function_name) {
+            Ok(f) => (f.raw_name, f.arch, f.abi, f.bytes),
+            Err(orig_err) => match extract_elf64_x86_symbol(binary_bytes, &ctx.function_name) {
+                Ok(s) => (
+                    s.raw_name,
+                    BinaryArch::X86_64,
+                    CallingAbi::SysVAmd64,
+                    s.bytes,
+                ),
+                Err(_) => return Err(format!("V4 auto extract failed: {orig_err}")),
+            },
+        };
+    let (lean_pkg, state_ty, instr_ty, arch_label, lifted) = match arch {
+        BinaryArch::X86_64 => (
+            "CellProofX86",
+            "CellProofX86.MachineState",
+            "CellProofX86.Instr",
+            "x86-64",
+            lift_x86_64_bytes_to_lean(code_bytes),
+        ),
+        BinaryArch::Aarch64 => (
+            "CellProofArm64",
+            "CellProofArm64.ArmState",
+            "CellProofArm64.Instr",
+            "aarch64",
+            lift_aarch64_bytes_to_lean(code_bytes),
+        ),
+        BinaryArch::Riscv64 => (
+            "CellProofRiscv64",
+            "CellProofRiscv64.RvState",
+            "CellProofRiscv64.Instr",
+            "riscv64",
+            lift_riscv64_bytes_to_lean(code_bytes),
+        ),
+        other => {
+            return Err(format!(
+                "V4 auto requires x86_64, aarch64, or riscv64 binary (got {})",
+                other.as_str()
+            ));
+        }
+    };
+    if lifted.is_empty() {
+        return Err(String::from("V4 auto lifted instruction list is empty"));
+    }
+    if let Some(bad) = lifted.iter().find(|ins| ins.contains(".unsupported")) {
+        return Err(format!(
+            "V4 auto fail-closed: unmodeled machine instruction ({bad}) in {raw_name}"
+        ));
+    }
+
+    let ordered_params: Vec<String> = if !ctx.param_order.is_empty() {
+        ctx.param_order.clone()
+    } else {
+        ctx.contract.params.keys().cloned().collect()
+    };
+    let arity = ordered_params.len();
+    let fuel = lifted.len().saturating_mul(4).saturating_add(8);
+    let args_spaced = ordered_params.join(" ");
+
+    let run_call = match (abi, arity) {
+        (CallingAbi::SysVAmd64, 0) => {
+            format!("CellProofX86.runFrom extractedProg {fuel} (CellProofX86.entryState s0)")
+        }
+        (CallingAbi::SysVAmd64, 1) => {
+            format!("CellProofX86.runSysV1 extractedProg {fuel} s0 {args_spaced}")
+        }
+        (CallingAbi::SysVAmd64, 2) => {
+            format!("CellProofX86.runSysV2 extractedProg {fuel} s0 {args_spaced}")
+        }
+        (CallingAbi::SysVAmd64, 3) => {
+            format!("CellProofX86.runSysV3 extractedProg {fuel} s0 {args_spaced}")
+        }
+        (CallingAbi::SysVAmd64, 6) => {
+            format!("CellProofX86.runSysV6 extractedProg {fuel} s0 {args_spaced}")
+        }
+        (CallingAbi::Win64, 1) => {
+            format!("CellProofX86.runWin64_1 extractedProg {fuel} s0 {args_spaced}")
+        }
+        (CallingAbi::Win64, 2) => {
+            format!("CellProofX86.runWin64_2 extractedProg {fuel} s0 {args_spaced}")
+        }
+        (CallingAbi::Win64, 3) => {
+            format!("CellProofX86.runWin64_3 extractedProg {fuel} s0 {args_spaced}")
+        }
+        (CallingAbi::Win64, 4) => {
+            format!("CellProofX86.runWin64_4 extractedProg {fuel} s0 {args_spaced}")
+        }
+        (CallingAbi::Aapcs64, 1) => {
+            format!("CellProofArm64.runAapcs1 extractedProg {fuel} s0 {args_spaced}")
+        }
+        (CallingAbi::Aapcs64, 2) => {
+            format!("CellProofArm64.runAapcs2 extractedProg {fuel} s0 {args_spaced}")
+        }
+        (CallingAbi::Aapcs64, 3) => {
+            format!("CellProofArm64.runAapcs3 extractedProg {fuel} s0 {args_spaced}")
+        }
+        (CallingAbi::Aapcs64, 4) => {
+            format!("CellProofArm64.runAapcs4 extractedProg {fuel} s0 {args_spaced}")
+        }
+        (CallingAbi::Riscv64Lp64, 1) => {
+            format!("CellProofRiscv64.runLp64_1 extractedProg {fuel} s0 {args_spaced}")
+        }
+        (CallingAbi::Riscv64Lp64, 2) => {
+            format!("CellProofRiscv64.runLp64_2 extractedProg {fuel} s0 {args_spaced}")
+        }
+        (CallingAbi::Riscv64Lp64, 3) => {
+            format!("CellProofRiscv64.runLp64_3 extractedProg {fuel} s0 {args_spaced}")
+        }
+        (CallingAbi::Riscv64Lp64, 4) => {
+            format!("CellProofRiscv64.runLp64_4 extractedProg {fuel} s0 {args_spaced}")
+        }
+        (abi, n) => {
+            return Err(format!(
+                "V4 auto ABI runner for {} with {n} register param(s) is not yet modeled",
+                abi.as_str()
+            ));
+        }
+    };
+
+    let mut all_types = ctx.contract.params.clone();
+    all_types.insert(String::from("result"), ctx.return_type.clone());
+    let signed_ret = is_signed_lean_ty(&ctx.return_type);
+
+    let req_ast = parse_predicate(&ctx.contract.requires_expr)?;
+    let ens_ast = parse_predicate(&ctx.contract.ensures_expr)?;
+    let req_lean = expr_to_lean_bv64(&req_ast, &all_types, "__out.2", signed_ret)?;
+    let ens_lean = expr_to_lean_bv64(&ens_ast, &all_types, "__out.2", signed_ret)?;
+
+    let sanitized_fn: String = ctx
+        .function_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let theorem_name = ctx
+        .theorem_name
+        .clone()
+        .unwrap_or_else(|| format!("{sanitized_fn}_v4_auto"));
+
+    let param_binders = if ordered_params.is_empty() {
+        String::new()
+    } else {
+        format!(" ({args_spaced} : BitVec 64)")
+    };
+
+    let prog_def = format!(
+        "@[simp] def extractedProg : List {instr_ty} := [\n  {}\n]\n",
+        lifted.join(",\n  ")
+    );
+    let driver_src = format!(
+        "import Std.Tactic.BVDecide\nimport {lean_pkg}\n\n{prog_def}\ntheorem {theorem_name} (s0 : {state_ty}){param_binders} :\n    ({req_lean}) = true →\n    (let __out := {run_call}; __out.1 = true ∧ ({ens_lean}) = true) := by\n  simp\n  bv_decide\n\n#print axioms {theorem_name}\n"
+    );
+
+    Ok((
+        driver_src,
+        theorem_name,
+        String::from(arch_label),
+        lifted.len(),
+    ))
+}
+
 impl VerifierAdapter for X86ElfLeanV4Adapter {
     fn name(&self) -> &'static str {
         "x86-elf-lean4-v4"
@@ -1351,12 +1664,179 @@ impl VerifierAdapter for X86ElfLeanV4Adapter {
             return AdapterVerifyResult::blocked(
                 AdapterStatus::Failed,
                 "x86-elf-v4",
-                "cannot read ELF binary",
+                "cannot read binary artifact",
             );
         };
         let elf_sha = sha256_hex(&elf_bytes);
 
-        // Enforce strict separation of human-pinned v4_spec_file vs untrusted AI v4_proof_file
+        // Mode A: Zero-Manual-Proof Automated V4 (`--v4-auto`, Lean 4 `bv_decide` + `leanchecker`)
+        if ctx.v4_auto && ctx.v4_spec_path.is_none() && ctx.v4_proof_path.is_none() {
+            let vac = match check_non_vacuous_smt(runner, &ctx.contract, &ctx.limits) {
+                Ok(v) if v.satisfiable => v,
+                Ok(v) => {
+                    return AdapterVerifyResult::blocked(
+                        AdapterStatus::VacuousSpec,
+                        &v.engine,
+                        v.reason,
+                    );
+                }
+                Err(e) => {
+                    return AdapterVerifyResult::blocked(AdapterStatus::VacuousSpec, "vacuity", e);
+                }
+            };
+            let mut weak_warning = vac.weak_spec_warning.clone();
+            if let Ok(wv) = check_weak_spec(
+                runner,
+                &ctx.contract,
+                &ctx.return_type,
+                ctx.strict_spec,
+                &ctx.limits,
+            ) {
+                match wv {
+                    WeakSpecVerdict::WeakSpecRefused { detail, .. } => {
+                        return AdapterVerifyResult::blocked(
+                            AdapterStatus::WeakSpecRefused,
+                            "mutation-sanity",
+                            detail,
+                        );
+                    }
+                    WeakSpecVerdict::WeakSpecWarning { detail, .. } => weak_warning = Some(detail),
+                    WeakSpecVerdict::Strong => {}
+                }
+            }
+            let (driver_src, theorem_name, arch_label, instr_count) =
+                match synthesize_auto_v4_lean_driver(&elf_bytes, ctx) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return AdapterVerifyResult::blocked(
+                            AdapterStatus::SubsetRefused,
+                            "x86-elf-v4-auto",
+                            e,
+                        );
+                    }
+                };
+            let Ok(tmp) = tempfile::tempdir() else {
+                return AdapterVerifyResult::blocked(
+                    AdapterStatus::Failed,
+                    "x86-elf-v4-auto",
+                    "tempdir failed",
+                );
+            };
+            let driver = tmp.path().join("v4_auto_driver.lean");
+            if std::fs::write(&driver, &driver_src).is_err() {
+                return AdapterVerifyResult::blocked(
+                    AdapterStatus::Failed,
+                    "x86-elf-v4-auto",
+                    "write v4_auto_driver.lean failed",
+                );
+            }
+            let lean_cmd = if let Some(pkg) = &ctx.x86_lean_pkg_dir {
+                CommandSpec::new(
+                    "lake",
+                    ["env", "lean", "--trust=0", &driver.to_string_lossy()],
+                )
+                .with_cwd(pkg.clone())
+            } else {
+                CommandSpec::new("lean", ["--trust=0", &driver.to_string_lossy()])
+            };
+            let lean_out = runner.run(&lean_cmd, &ctx.limits);
+            let combined = format!("{}\n{}", lean_out.stdout, lean_out.stderr)
+                .trim()
+                .to_string();
+            match lean_out.status {
+                RunStatus::ToolUnavailable => {
+                    return AdapterVerifyResult::blocked(
+                        AdapterStatus::ToolUnavailable,
+                        "lean4",
+                        combined,
+                    );
+                }
+                RunStatus::Timeout => {
+                    return AdapterVerifyResult::blocked(
+                        AdapterStatus::Timeout,
+                        "x86-elf-v4-auto",
+                        combined,
+                    );
+                }
+                RunStatus::Success => {}
+                _ => {
+                    return AdapterVerifyResult::blocked(
+                        AdapterStatus::Failed,
+                        "x86-elf-v4-auto",
+                        combined,
+                    );
+                }
+            }
+            let ax = audit_lean_axioms(
+                &lean_out.stdout,
+                &[theorem_name.as_str()],
+                DEFAULT_ALLOWED_LEAN_AXIOMS,
+                "<lean-v4-auto>",
+            );
+            if !ax.passed {
+                return AdapterVerifyResult::blocked(
+                    AdapterStatus::AntiCheatBlocked,
+                    "lean4-axiom-auditor",
+                    ax.violations
+                        .iter()
+                        .map(|v| format!("[{}] {}", v.rule_id, v.message))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+            }
+            let replay = replay_module(
+                runner,
+                &driver,
+                &ctx.limits,
+                ctx.x86_lean_pkg_dir.as_deref(),
+            );
+            if !replay.ok {
+                return AdapterVerifyResult::blocked(
+                    AdapterStatus::AntiCheatBlocked,
+                    "leanchecker",
+                    format!(
+                        "leanchecker replay failed ({:?}): {}",
+                        replay.status, replay.message
+                    ),
+                );
+            }
+            return AdapterVerifyResult {
+                status: AdapterStatus::Proved,
+                assurance_level: String::from("V4"),
+                obligations: vec![
+                    ObligationRecord {
+                        detail: format!("witness={:?}", vac.witness),
+                        elapsed_ms: 1,
+                        function: ctx.function_name.clone(),
+                        kind: String::from("vacuity_sat"),
+                        obligation_id: format!("{}::vacuity_sat", ctx.function_name),
+                        solver: vac.engine,
+                        status: String::from("Proved"),
+                    },
+                    ObligationRecord {
+                        detail: format!(
+                            "auto-synthesized V4 bv_decide over {instr_count} {arch_label} instructions"
+                        ),
+                        elapsed_ms: lean_out.elapsed_ms + replay.elapsed_ms,
+                        function: ctx.function_name.clone(),
+                        kind: String::from("binary_equiv"),
+                        obligation_id: format!("{}::{theorem_name}", ctx.function_name),
+                        solver: String::from("lean4-bv_decide+leanchecker"),
+                        status: String::from("Proved"),
+                    },
+                ],
+                counterexamples: Vec::new(),
+                subset_findings: Vec::new(),
+                verifier_tool: format!("cellproof-{arch_label}-lean4-auto"),
+                verifier_version: String::from("lean4-trust0"),
+                artifact_path: Some(ctx.entry_file.to_string_lossy().replace('\\', "/")),
+                artifact_sha256: Some(elf_sha),
+                raw_output: combined,
+                weak_spec_warning: weak_warning,
+            };
+        }
+
+        // Mode B: Split human-pinned v4_spec_file vs untrusted AI v4_proof_file
         let (Some(spec_path), Some(expected_spec_sha), Some(proof_path), Some(theorem_name)) = (
             &ctx.v4_spec_path,
             &ctx.v4_spec_sha256,
@@ -1759,5 +2239,111 @@ mod tests {
         // RISC-V `ecall` (0x00000073) must fail closed via `.unsupported`
         let rv_bad = lift_riscv64_bytes_to_lean(&0x0000_0073u32.to_le_bytes());
         assert!(rv_bad.iter().any(|s| s.starts_with(".unsupported")));
+    }
+
+    #[test]
+    fn v4_auto_synthesizes_bv_decide_driver_and_proves_v4_with_leanchecker() {
+        use crate::runner::{MockRunner, RunOutcome, RunnerLimits};
+        use cellproof_core::vacuity_ast::ContractSpec;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let elf_path = tmp.path().join("attenuate.elf");
+        let bytes = [
+            0x48, 0x89, 0xf0, 0x48, 0xf7, 0xd7, 0x48, 0x85, 0xfe, 0xb9, 0x00, 0x00, 0x00, 0x00,
+            0x48, 0x0f, 0x45, 0xc1, 0xc3,
+        ];
+        let elf = build_minimal_elf64_with_sym("attenuate_rights_mask", &bytes);
+        std::fs::write(&elf_path, &elf).unwrap();
+
+        let ctx = VerifyRequestContext {
+            language: String::from("x86-elf-v4"),
+            entry_file: elf_path,
+            function_name: String::from("attenuate_rights_mask"),
+            contract: ContractSpec {
+                function: String::from("attenuate_rights_mask"),
+                params: BTreeMap::from([
+                    (String::from("parent"), String::from("u64")),
+                    (String::from("req"), String::from("u64")),
+                ]),
+                requires_expr: String::from("parent <= 255 && req <= 255"),
+                ensures_expr: String::from(
+                    "((req & (~parent)) != 0 ==> result == 0) && ((req & (~parent)) == 0 ==> result == req)",
+                ),
+            },
+            param_order: vec![String::from("parent"), String::from("req")],
+            return_type: String::from("u64"),
+            strict_spec: true,
+            unwind: 16,
+            lean_model_path: None,
+            theorem_name: None,
+            v4_spec_path: None,
+            v4_spec_sha256: None,
+            v4_proof_path: None,
+            v4_auto: true,
+            x86_lean_pkg_dir: None,
+            binary_artifact: None,
+            limits: RunnerLimits::default(),
+        };
+
+        // 1. Verify synthesized Lean 4 `bv_decide` driver structure
+        let (driver, thm, arch, count) = synthesize_auto_v4_lean_driver(&elf, &ctx).unwrap();
+        assert_eq!(thm, "attenuate_rights_mask_v4_auto");
+        assert_eq!(arch, "x86-64");
+        assert_eq!(count, 6);
+        assert!(driver.contains("import Std.Tactic.BVDecide"));
+        assert!(driver.contains("import CellProofX86"));
+        assert!(driver.contains("CellProofX86.runSysV2 extractedProg"));
+        assert!(driver.contains("bv_decide"));
+        assert!(driver.contains("#print axioms attenuate_rights_mask_v4_auto"));
+
+        // 2. Full V4 adapter execution with MockRunner simulating clean `lean --trust=0` + `leanchecker`
+        //    (vacuity & WeakSpec resolve offline via cellproof-qfbv-cdcl without invoking z3)
+        let mock = MockRunner::new(
+            ["lean", "leanchecker"],
+            vec![
+                // z3 vacuity -> ToolUnavailable (falls back to built-in cellproof-qfbv-cdcl)
+                RunOutcome {
+                    status: RunStatus::ToolUnavailable,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    elapsed_ms: 0,
+                },
+                // lean --trust=0 driver -> clean axioms
+                RunOutcome {
+                    status: RunStatus::Success,
+                    stdout: String::from(
+                        "'attenuate_rights_mask_v4_auto' depends on axioms: [propext, Lean.ofReduceBool, Lean.trustCompiler, Quot.sound]\n",
+                    ),
+                    stderr: String::new(),
+                    elapsed_ms: 12,
+                },
+                // lean --trust=0 -o olean driver -> Success
+                RunOutcome {
+                    status: RunStatus::Success,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    elapsed_ms: 4,
+                },
+                // lean --print-libdir
+                RunOutcome {
+                    status: RunStatus::Success,
+                    stdout: String::from("/opt/lean/lib\n"),
+                    stderr: String::new(),
+                    elapsed_ms: 1,
+                },
+                // leanchecker -> Success
+                RunOutcome {
+                    status: RunStatus::Success,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    elapsed_ms: 3,
+                },
+            ],
+        );
+
+        let res = X86ElfLeanV4Adapter.verify(&mock, &ctx);
+        assert_eq!(res.status, AdapterStatus::Proved, "raw={}", res.raw_output);
+        assert_eq!(res.assurance_level, "V4");
+        assert_eq!(res.verifier_tool, "cellproof-x86-64-lean4-auto");
     }
 }

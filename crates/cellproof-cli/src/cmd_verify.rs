@@ -10,8 +10,9 @@ use cellproof_core::binary::{is_compiled_binary_language, looks_like_binary};
 use cellproof_core::receipt::ProofReceipt;
 use cellproof_core::subsets::{extract_function_param_order, extract_toml_params_key_order};
 use cellproof_core::vacuity_ast::ContractSpec;
+use cellproof_engine::adapters::x86_elf_v4::X86ElfLeanV4Adapter;
 use cellproof_engine::adapters::{
-    AdapterRegistry, AdapterStatus, AdapterVerifyResult, VerifyRequestContext,
+    AdapterRegistry, AdapterStatus, AdapterVerifyResult, VerifierAdapter, VerifyRequestContext,
 };
 use cellproof_engine::binary_verify::verify_binary_b2_smt;
 use cellproof_engine::freshness::{compute_closure_digest, discover_source_closure, sha256_file};
@@ -45,6 +46,8 @@ pub struct SpecFunctionDoc {
     pub v4_spec: Option<PathBuf>,
     pub v4_spec_sha256: Option<String>,
     pub v4_proof: Option<PathBuf>,
+    #[serde(default)]
+    pub v4_auto: bool,
     #[serde(default = "default_unwind")]
     pub unwind: u32,
 }
@@ -74,6 +77,8 @@ pub struct SpecTomlDoc {
     pub v4_spec: Option<PathBuf>,
     pub v4_spec_sha256: Option<String>,
     pub v4_proof: Option<PathBuf>,
+    #[serde(default)]
+    pub v4_auto: bool,
     #[serde(default = "default_unwind")]
     pub unwind: u32,
     #[serde(default)]
@@ -199,6 +204,7 @@ impl SpecTomlDoc {
             v4_spec: self.v4_spec.clone(),
             v4_spec_sha256: self.v4_spec_sha256.clone(),
             v4_proof: self.v4_proof.clone(),
+            v4_auto: self.v4_auto,
             unwind: self.unwind,
         }])
     }
@@ -223,6 +229,36 @@ pub fn load_spec_toml(path: &Path) -> Result<SpecTomlDoc, String> {
         }
     }
     Ok(doc)
+}
+
+fn map_known_receipt_lang(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "rust" | "rs" | "rust-kani" | "kani" => Some("rust"),
+        "c" => Some("c"),
+        "cpp" | "c++" => Some("cpp"),
+        "zig" => Some("zig"),
+        "python" | "py" => Some("python"),
+        "lean4" | "lean" => Some("lean4"),
+        "typescript" | "ts" => Some("typescript"),
+        "binary" => Some("binary"),
+        _ => None,
+    }
+}
+
+fn canonical_receipt_language(dispatch_lang: &str, spec_lang: Option<&str>) -> String {
+    if let Some(known) = map_known_receipt_lang(dispatch_lang) {
+        if known != "binary" {
+            return String::from(known);
+        }
+    }
+    if let Some(sl) = spec_lang.and_then(map_known_receipt_lang) {
+        return String::from(sl);
+    }
+    match dispatch_lang.trim().to_ascii_lowercase().as_str() {
+        "x86-elf-v4" | "arm64-v4" | "riscv64-elf-v4" | "v4" => String::from("lean4"),
+        "binary" | "bin" | "pe64" | "macho64" | "elf64" | "elf64-b2" => String::from("binary"),
+        other => other.to_string(),
+    }
 }
 
 fn resolve_companion_path(raw: Option<PathBuf>, spec_path: &Path) -> Option<PathBuf> {
@@ -252,6 +288,7 @@ pub struct VerifyCliOpts {
     pub runner: String,
     pub strict_spec: bool,
     pub allow_partial: bool,
+    pub v4_auto: bool,
     pub out: Option<PathBuf>,
     pub json: bool,
 }
@@ -292,12 +329,13 @@ pub fn execute_verify_with_runner_in_root(
     let entry_is_binary = std::fs::read(&opts.entry)
         .map(|b| looks_like_binary(&b))
         .unwrap_or(false);
+    let effective_v4_auto = opts.v4_auto || spec_doc.v4_auto;
     let lang = opts
         .lang
         .clone()
         .or_else(|| {
             if entry_is_binary {
-                if spec_doc.v4_spec.is_some() {
+                if spec_doc.v4_spec.is_some() || effective_v4_auto {
                     Some(String::from("x86-elf-v4"))
                 } else {
                     Some(String::from("binary"))
@@ -350,6 +388,7 @@ pub fn execute_verify_with_runner_in_root(
             ensures_expr: fspec.ensures.clone(),
         };
 
+        let fn_v4_auto = effective_v4_auto || fspec.v4_auto;
         let ctx = VerifyRequestContext {
             language: lang.clone(),
             entry_file: opts.entry.clone(),
@@ -364,6 +403,7 @@ pub fn execute_verify_with_runner_in_root(
             v4_spec_path: fspec.v4_spec.clone(),
             v4_spec_sha256: fspec.v4_spec_sha256.clone(),
             v4_proof_path: fspec.v4_proof.clone(),
+            v4_auto: fn_v4_auto,
             x86_lean_pkg_dir: None,
             binary_artifact: opts.binary.clone(),
             limits: RunnerLimits::default(),
@@ -441,16 +481,24 @@ pub fn execute_verify_with_runner_in_root(
 
         if let Some(bin_path) = &opts.binary {
             if res.status == AdapterStatus::Proved {
-                let bin_res = verify_binary_b2_smt(
-                    runner,
-                    bin_path,
-                    &contract,
-                    &effective_param_order,
-                    &fspec.return_type,
-                    opts.strict_spec,
-                    None,
-                    &ctx.limits,
-                );
+                let bin_res = if fn_v4_auto {
+                    let mut v4_ctx = ctx.clone();
+                    v4_ctx.language = String::from("x86-elf-v4");
+                    v4_ctx.entry_file = bin_path.clone();
+                    v4_ctx.v4_auto = true;
+                    X86ElfLeanV4Adapter.verify(runner, &v4_ctx)
+                } else {
+                    verify_binary_b2_smt(
+                        runner,
+                        bin_path,
+                        &contract,
+                        &effective_param_order,
+                        &fspec.return_type,
+                        opts.strict_spec,
+                        None,
+                        &ctx.limits,
+                    )
+                };
                 if bin_res.status != AdapterStatus::Proved {
                     return Ok(bin_res);
                 }
@@ -463,7 +511,9 @@ pub fn execute_verify_with_runner_in_root(
                         res.obligations.push(ob);
                     }
                 }
-                if bin_res.assurance_level == "V3" && res.assurance_level != "V4" {
+                if bin_res.assurance_level == "V4" {
+                    res.assurance_level = String::from("V4");
+                } else if bin_res.assurance_level == "V3" && res.assurance_level != "V4" {
                     res.assurance_level = String::from("V3");
                 }
                 res.artifact_path = bin_res.artifact_path;
@@ -541,12 +591,13 @@ pub fn execute_verify_with_runner_in_root(
             } else {
                 ((proved_count as f64 / total_count as f64) * 1_000_000.0).round() / 1_000_000.0
             };
+            let receipt_language = canonical_receipt_language(&lang, spec_doc.language.as_deref());
             let receipt = ProofReceipt {
                 anticheat_passed: true,
                 artifact_path: res.artifact_path.clone(),
                 artifact_sha256: res.artifact_sha256.clone(),
                 assurance_level: res.assurance_level.clone(),
-                language: lang.to_ascii_lowercase(),
+                language: receipt_language,
                 obligations: res.obligations.clone(),
                 proved_count,
                 residual_assumptions: Vec::new(),

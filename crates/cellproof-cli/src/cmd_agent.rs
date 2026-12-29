@@ -12,24 +12,24 @@ name: cellproof
 description: CLI-first formal verification, multi-format binary inspection (PE/ELF/Mach-O), and hybrid cross-platform compilation for Rust, Zig, C, C++, and Python (plus optional TypeScript).
 ---
 
-# CellProof v0.7 — Universal OS & AI Coding Agent Skill
+# CellProof v0.10 — Universal OS & AI Coding Agent Skill
 
-Use the single `cellproof` binary across Linux, macOS, Windows, and CellOS (with built-in Zero-Prover offline `V2` source symbolic verifier across all 6 languages supporting cross-file helpers + `match`/`switch` + `QF_ABV` arrays, automated `infer-spec` contract mining, Zero-Z3 `V3` binary verifier, `CellProofRiscv64`/`Arm64`/`X86` `V4` Lean 4 lifters, `CPRF` v2 Ed25519 PCE signing, Zero-LLVM Toolchain Pack Manager, Auto-CEGIS, and incremental `cellproof check`).
+Use the single `cellproof` binary across Linux, macOS, Windows, and CellOS (with built-in Zero-Prover offline `V2` source symbolic verifier across all 6 languages supporting Spec Language v2 structs/tuples/`&mut`/`old()`/`forall()` + cross-file helpers + `match`/`switch` + `QF_ABV` arrays, automated `infer-spec` contract mining, Zero-Z3 `V3` binary verifier with `.rodata` PC-relative lookup tables, Zero-Manual-Proof `--v4-auto` across `CellProofRiscv64`/`Arm64`/`X86`, `CPRF` v2 Ed25519 PCE signing, Zero-LLVM Toolchain Pack Manager, Auto-CEGIS, and parallel/watch `cellproof check`).
 
 ## Hard Rules (Non-Negotiable)
 1. **Spec-Guard:** NEVER edit `.agents/specs/**`, `.cellproof/**`, `.git/hooks/**`, `.claude/**`, `.omy/**`, `.opencode/**`, or `.cursor/**`. Specs are signed by a human via `cellproof lock-spec --sign`.
 2. **Zero Cheating:** NEVER insert `sorry`, `admit`, `axiom`, `verifier::admit`, `verifier::external_body`, `kani::assume(false)`, `__ESBMC_assume(0)`, `# crosshair: off`, or `@setRuntimeSafety(false)`.
 3. **Source + Binary Scope:**
-   - **Rust, Zig, C, C++:** Verify source AND compiled binaries (`B1` PE/ELF/Mach-O + `B2` Zero-Z3 SMT `QF_BV + CDCL` V3 + `V4` Lean 4) + embedded `CPRF` v1/v2 proof notes.
+   - **Rust, Zig, C, C++:** Verify source AND compiled binaries (`B1` PE/ELF/Mach-O + `B2` Zero-Z3 SMT `QF_BV + CDCL` V3 + `V4` Lean 4 / `--v4-auto`) + embedded `CPRF` v1/v2 proof notes.
    - **Python (and optional TypeScript):** Source-verified only (no native binary compilation/inspection).
 
 ## Core Commands
 - Fast preflight (`< 1 ms`): `cellproof scan --json <files...>`
-- Workspace incremental check (`cellproof.toml` / `.agents/specs/*.spec.toml`): `cellproof check [--sign] [--force] --json`
+- Parallel / watch workspace check (`cellproof.toml` / `.agents/specs/*.spec.toml`): `cellproof check [-j 4] [--format text|json|sarif|junit] [--watch --poll-ms 500] [--sign] [--force]`
 - Draft contract inference for human review: `cellproof infer-spec <entry> --json` (human signs via `cellproof lock-spec --sign`)
 - Structured Auto-CEGIS repair packet: `cellproof cegis diagnose <entry> --spec <spec.toml> [--binary <bin>] --json`
 - Autonomous CEGIS repair loop: `cellproof cegis run <entry> --spec <spec.toml> --agent-cmd "<cmd>" --max-iters 5 --json`
-- Verify source (+ optional binary): `cellproof verify <entry> --spec <spec.toml> [--binary <bin>] --strict-spec --json`
+- Verify source (+ optional binary / `--v4-auto`): `cellproof verify <entry> --spec <spec.toml> [--binary <bin>] [--v4-auto] --strict-spec --json`
 - Cross-compile, verify & Ed25519-sign PCE: `cellproof build <entry> --all-platforms --spec <spec.toml> [--sign] --json`
 - Sign / verify `CPRF` v2 Proof-Carrying Executable (CellOS Loader gate): `cellproof sign-bin <bin>` / `cellproof verify-bin <bin> --pubkey .cellproof/maintainer.pub --require V3`
 - Portable Zero-LLVM toolchain pack: `cellproof toolchain install --zero-llvm [--dry-run | --bundle <tar.gz> --sha256 <hex>]`
@@ -59,7 +59,7 @@ const HAILY_HOOKS_JSON: &str = r#"{
 
 const OMY_HOOKS_JSON: &str = r#"{
   "agent": "omy",
-  "version": "0.7",
+  "version": "0.10",
   "hooks": {
     "pre_tool_use": {
       "command": ["cellproof", "gate", "pre-tool"],

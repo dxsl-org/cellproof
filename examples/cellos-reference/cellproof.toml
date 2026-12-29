@@ -1,0 +1,33 @@
+[workspace]
+name = "cellos-reference"
+require = "V2"
+receipts_dir = ".agents/receipts"
+strict_spec = true
+
+[[target]]
+name = "cspace"
+entry = "src/cspace.rs"
+spec = ".agents/specs/cspace.spec.toml"
+language = "rust"
+build = false
+
+[[target]]
+name = "charge_journal"
+entry = "src/charge_journal.c"
+spec = ".agents/specs/charge_journal.spec.toml"
+language = "c"
+build = false
+
+[[target]]
+name = "frame_guard"
+entry = "src/frame_guard.zig"
+spec = ".agents/specs/frame_guard.spec.toml"
+language = "zig"
+build = false
+
+[[target]]
+name = "policy_monty"
+entry = "src/policy_monty.py"
+spec = ".agents/specs/policy_monty.spec.toml"
+language = "python"
+build = false

@@ -4,7 +4,9 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Instant;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use cellproof_core::binary::{
     extract_binary_proof_note, is_compiled_binary_language, TargetTriple,
@@ -17,7 +19,9 @@ use cellproof_engine::compiler::{
     build_and_verify, ArtifactKind, BuildAndVerifyOpts, BuildMode, BuildRequest, CompilerBackend,
     FunctionVerifyTarget,
 };
-use cellproof_engine::freshness::{load_receipt, verify_receipt_freshness};
+use cellproof_engine::freshness::{
+    discover_source_closure, load_receipt, sha256_file, verify_receipt_freshness,
+};
 use cellproof_engine::runner::local::LocalSandboxedRunner;
 use cellproof_engine::runner::{CommandRunner, RunnerLimits};
 use ed25519_dalek::SigningKey;
@@ -53,6 +57,8 @@ pub struct ManifestTarget {
     pub out_dir: Option<PathBuf>,
     pub receipt: Option<PathBuf>,
     pub require: Option<String>,
+    #[serde(default)]
+    pub v4_auto: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -74,6 +80,11 @@ pub struct CheckCliOpts {
     pub passphrase_stdin: bool,
     pub allow_partial: bool,
     pub strict_spec: bool,
+    pub jobs: Option<usize>,
+    pub format: String,
+    pub watch: bool,
+    pub poll_ms: u64,
+    pub max_cycles: Option<usize>,
     pub json: bool,
 }
 
@@ -187,6 +198,7 @@ fn auto_discover_targets(root: &Path) -> Result<Vec<ManifestTarget>, String> {
             out_dir: None,
             receipt: None,
             require: None,
+            v4_auto: doc.v4_auto,
         });
     }
     if targets.is_empty() {
@@ -311,343 +323,70 @@ pub fn execute_check_with_runner(
                     .and_then(|p| read_trusted_pubkey(p).ok())
             });
 
-    let mut results = Vec::with_capacity(manifest.targets.len());
-    let mut proved_targets = 0usize;
-    let mut cached_targets = 0usize;
-    let mut failed_targets = 0usize;
+    let total_targets = manifest.targets.len();
+    let worker_count = opts
+        .jobs
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get().min(8))
+                .unwrap_or(4)
+        })
+        .max(1)
+        .min(total_targets.max(1));
 
-    for target in &manifest.targets {
-        let t_start = Instant::now();
-        let entry_path = resolve_under(root, &target.entry);
-        let spec_path = resolve_under(root, &target.spec);
-        let receipt_path = target
-            .receipt
-            .as_deref()
-            .map(|p| resolve_under(root, p))
-            .unwrap_or_else(|| receipts_dir.join(format!("{}.proof.json", target.name)));
-        let receipt_str = receipt_path.to_string_lossy().replace('\\', "/");
-        let target_req = target
-            .require
-            .clone()
-            .unwrap_or_else(|| default_require.clone());
-
-        let spec_doc = match load_spec_toml(&spec_path) {
-            Ok(d) => d,
-            Err(e) => {
-                failed_targets += 1;
-                results.push(CheckTargetResult {
-                    name: target.name.clone(),
-                    language: target.language.clone().unwrap_or_else(|| String::from("?")),
-                    ok: false,
-                    cached: false,
-                    assurance_level: String::from("V0"),
-                    receipt_path: receipt_str,
-                    artifact_path: None,
-                    pce_v2_signed: false,
-                    elapsed_ms: t_start.elapsed().as_millis() as u64,
-                    detail: e,
-                });
-                continue;
-            }
-        };
-
-        let lang = target
-            .language
-            .clone()
-            .or_else(|| spec_doc.language.clone())
-            .or_else(|| infer_language(&entry_path).map(String::from))
-            .unwrap_or_else(|| String::from("unknown"));
-
-        // 1. Incremental Merkle-freshness cache check (< 1 ms)
-        if !opts.force {
-            if let Some((lvl, art, pce_signed)) = check_cached_receipt(
-                &receipt_path,
-                root,
-                &target_req,
-                opts.allow_partial,
-                opts.sign && (target.build || !target.targets.is_empty()),
-                trusted_pk.as_ref(),
-            ) {
-                cached_targets += 1;
-                proved_targets += 1;
-                results.push(CheckTargetResult {
-                    name: target.name.clone(),
-                    language: lang,
-                    ok: true,
-                    cached: true,
-                    assurance_level: lvl,
-                    receipt_path: receipt_str,
-                    artifact_path: art,
-                    pce_v2_signed: pce_signed,
-                    elapsed_ms: t_start.elapsed().as_millis() as u64,
-                    detail: String::from("cache hit: Merkle source closure, spec & artifact fresh"),
-                });
-                continue;
-            }
-        }
-
-        // 2. Cache miss / stale / --force: run build+B2 or source verification
-        let should_build =
-            (target.build || !target.targets.is_empty()) && is_compiled_binary_language(&lang);
-
-        if should_build {
-            let fns = match spec_doc.resolved_functions(target.function.as_deref()) {
-                Ok(f) => f,
-                Err(e) => {
-                    failed_targets += 1;
-                    results.push(CheckTargetResult {
-                        name: target.name.clone(),
-                        language: lang,
-                        ok: false,
-                        cached: false,
-                        assurance_level: String::from("V0"),
-                        receipt_path: receipt_str,
-                        artifact_path: None,
-                        pce_v2_signed: false,
-                        elapsed_ms: t_start.elapsed().as_millis() as u64,
-                        detail: e,
-                    });
-                    continue;
-                }
-            };
-            let mut fn_iter = fns.into_iter();
-            let first = fn_iter.next();
-            let (contract, param_order, return_type) = match first {
-                Some(f) => (
-                    Some(ContractSpec {
-                        function: f.function,
-                        params: f.params,
-                        requires_expr: f.requires,
-                        ensures_expr: f.ensures,
-                    }),
-                    f.param_order,
-                    f.return_type,
-                ),
-                None => (None, Vec::new(), String::from("u64")),
-            };
-            let extra_contracts: Vec<FunctionVerifyTarget> = fn_iter
-                .map(|f| FunctionVerifyTarget {
-                    contract: ContractSpec {
-                        function: f.function,
-                        params: f.params,
-                        requires_expr: f.requires,
-                        ensures_expr: f.ensures,
-                    },
-                    param_order: f.param_order,
-                    return_type: f.return_type,
-                })
-                .collect();
-
-            let build_targets: Vec<TargetTriple> = if target.targets.is_empty() {
-                vec![TargetTriple::host_default()]
-            } else {
-                let mut ts = Vec::new();
-                for s in &target.targets {
-                    if let Ok(parsed) = TargetTriple::parse(s) {
-                        ts.push(parsed);
+    let results: Vec<CheckTargetResult> = if worker_count > 1 && total_targets > 1 {
+        let next_idx = AtomicUsize::new(0);
+        let slots: Mutex<Vec<Option<CheckTargetResult>>> = Mutex::new(vec![None; total_targets]);
+        let targets_ref = &manifest.targets;
+        let receipts_dir_ref = &receipts_dir;
+        let default_req_ref = default_require.as_str();
+        let trusted_pk_ref = trusted_pk.as_ref();
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= total_targets {
+                        break;
                     }
-                }
-                if ts.is_empty() {
-                    ts.push(TargetTriple::host_default());
-                }
-                ts
-            };
-            let mode = target
-                .mode
-                .as_deref()
-                .and_then(|m| BuildMode::parse(m).ok())
-                .unwrap_or(BuildMode::FastNative);
-            let out_dir = target
-                .out_dir
-                .as_deref()
-                .map(|p| resolve_under(root, p))
-                .unwrap_or_else(|| root.join("dist").join(&target.name));
-
-            let (mut rep, mut rec_opt) = build_and_verify(
-                runner,
-                &BuildAndVerifyOpts {
-                    build: BuildRequest {
-                        language: lang.clone(),
-                        entry_path: entry_path.clone(),
-                        targets: build_targets,
-                        kind: ArtifactKind::Auto,
-                        mode,
-                        backend: CompilerBackend::Auto,
-                        strict_zero_llvm: false,
-                        release: mode == BuildMode::MaxOpt,
-                        out_dir,
-                        limits: RunnerLimits::default(),
-                    },
-                    contract,
-                    param_order,
-                    return_type,
-                    extra_contracts,
-                    spec_path: Some(spec_path.clone()),
+                    let res = check_single_target(
+                        runner,
+                        &targets_ref[idx],
+                        root,
+                        receipts_dir_ref,
+                        default_req_ref,
+                        strict_spec,
+                        opts,
+                        signing_key,
+                        trusted_pk_ref,
+                    );
+                    slots.lock().unwrap()[idx] = Some(res);
+                });
+            }
+        });
+        slots.into_inner().unwrap().into_iter().flatten().collect()
+    } else {
+        manifest
+            .targets
+            .iter()
+            .map(|target| {
+                check_single_target(
+                    runner,
+                    target,
+                    root,
+                    &receipts_dir,
+                    &default_require,
                     strict_spec,
-                    verify_source: false,
-                    source_optional: true,
-                    verify_binary: true,
-                    embed_cprf: true,
-                    project_root: root.to_path_buf(),
-                },
-            );
-
-            let mut pce_signed = false;
-            if rep.ok {
-                if let Some(sk) = signing_key {
-                    for art in &mut rep.artifacts {
-                        let art_p = PathBuf::from(&art.artifact_path);
-                        if let Ok(bytes) = std::fs::read(&art_p) {
-                            if let Some(note_v1) = extract_binary_proof_note(&bytes) {
-                                if let Ok(summary) = unpack_elf_note(&note_v1) {
-                                    match sign_binary_pce_v2(&bytes, &summary, sk) {
-                                        Ok(signed) => {
-                                            if std::fs::write(&art_p, &signed).is_ok() {
-                                                resign_macho_adhoc_if_needed(&art_p, &signed);
-                                                let sha = sha256_hex(&signed);
-                                                art.artifact_sha256 = sha.clone();
-                                                if let Some(ref mut rec) = rec_opt {
-                                                    if rec.artifact_path.as_deref()
-                                                        == Some(art.artifact_path.as_str())
-                                                    {
-                                                        rec.artifact_sha256 = Some(sha);
-                                                    }
-                                                }
-                                                pce_signed = true;
-                                            }
-                                        }
-                                        Err(e) => {
-                                            rep.ok = false;
-                                            rep.errors.push(format!("CPRF v2 sign failed: {e}"));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            let level = rep
-                .artifacts
-                .first()
-                .map(|a| a.binary_assurance.clone())
-                .unwrap_or_else(|| String::from("V0"));
-            let req_ok =
-                assurance_code(&level).unwrap_or(0) >= assurance_code(&target_req).unwrap_or(0);
-            let ok = rep.ok && req_ok;
-
-            if ok {
-                if let Some(ref rec) = rec_opt {
-                    if let Ok(pretty) = rec.to_pretty_json() {
-                        if let Some(p) = receipt_path.parent() {
-                            let _ = std::fs::create_dir_all(p);
-                        }
-                        let _ = std::fs::write(&receipt_path, pretty);
-                    }
-                }
-                proved_targets += 1;
-            } else {
-                failed_targets += 1;
-            }
-            let detail = if ok {
-                format!(
-                    "built & verified {} artifact(s) ({level})",
-                    rep.artifacts.len()
+                    opts,
+                    signing_key,
+                    trusted_pk.as_ref(),
                 )
-            } else if !rep.errors.is_empty() {
-                rep.errors.join("; ")
-            } else {
-                format!("InsufficientAssurance: {level} < required {target_req}")
-            };
-            results.push(CheckTargetResult {
-                name: target.name.clone(),
-                language: lang,
-                ok,
-                cached: false,
-                assurance_level: level,
-                receipt_path: receipt_str,
-                artifact_path: rep.artifacts.first().map(|a| a.artifact_path.clone()),
-                pce_v2_signed: pce_signed,
-                elapsed_ms: t_start.elapsed().as_millis() as u64,
-                detail,
-            });
-        } else {
-            let vopts = VerifyCliOpts {
-                entry: entry_path,
-                spec: spec_path,
-                binary: None,
-                residuals: None,
-                manual_lean: None,
-                lock: None,
-                pubkey: None,
-                lang: Some(lang.clone()),
-                function: target.function.clone(),
-                runner: String::from("local"),
-                strict_spec,
-                allow_partial: opts.allow_partial,
-                out: Some(receipt_path.clone()),
-                json: true,
-            };
-            match execute_verify_with_runner_in_root(runner, &vopts, root) {
-                Ok(res) => {
-                    let admitted = res.status == AdapterStatus::Proved
-                        || (res.status == AdapterStatus::PartialVerified && opts.allow_partial);
-                    let req_ok = assurance_code(&res.assurance_level).unwrap_or(0)
-                        >= assurance_code(&target_req).unwrap_or(0);
-                    let ok = admitted && req_ok;
-                    if ok {
-                        proved_targets += 1;
-                    } else {
-                        failed_targets += 1;
-                    }
-                    let detail = if ok {
-                        format!(
-                            "verified via {} ({}, {} obligation(s))",
-                            res.verifier_tool,
-                            res.assurance_level,
-                            res.obligations.len()
-                        )
-                    } else if !admitted {
-                        format!("{:?}: {}", res.status, res.raw_output)
-                    } else {
-                        format!(
-                            "InsufficientAssurance: {} < required {target_req}",
-                            res.assurance_level
-                        )
-                    };
-                    results.push(CheckTargetResult {
-                        name: target.name.clone(),
-                        language: lang,
-                        ok,
-                        cached: false,
-                        assurance_level: res.assurance_level,
-                        receipt_path: receipt_str,
-                        artifact_path: res.artifact_path,
-                        pce_v2_signed: false,
-                        elapsed_ms: t_start.elapsed().as_millis() as u64,
-                        detail,
-                    });
-                }
-                Err(e) => {
-                    failed_targets += 1;
-                    results.push(CheckTargetResult {
-                        name: target.name.clone(),
-                        language: lang,
-                        ok: false,
-                        cached: false,
-                        assurance_level: String::from("V0"),
-                        receipt_path: receipt_str,
-                        artifact_path: None,
-                        pce_v2_signed: false,
-                        elapsed_ms: t_start.elapsed().as_millis() as u64,
-                        detail: e,
-                    });
-                }
-            }
-        }
-    }
+            })
+            .collect()
+    };
 
+    let proved_targets = results.iter().filter(|r| r.ok).count();
+    let cached_targets = results.iter().filter(|r| r.cached).count();
+    let failed_targets = results.iter().filter(|r| !r.ok).count();
     Ok(CheckSuiteReport {
         ok: failed_targets == 0 && !results.is_empty(),
         workspace_name: manifest.workspace.name,
@@ -661,34 +400,516 @@ pub fn execute_check_with_runner(
     })
 }
 
-pub fn run_check(opts: CheckCliOpts) -> ExitCode {
-    let runner = LocalSandboxedRunner::new();
-    match execute_check_with_runner(&runner, &opts, None) {
-        Ok(rep) => {
-            if opts.json {
-                println!("{}", serde_json::to_string_pretty(&rep).unwrap());
-            } else {
-                println!(
-                    "cellproof check: ok={} total={} proved={} cached={} failed={}",
-                    rep.ok,
-                    rep.total_targets,
-                    rep.proved_targets,
-                    rep.cached_targets,
-                    rep.failed_targets
-                );
-                for t in &rep.targets {
-                    println!(
-                        "  [{:<4}] {:<18} {:<10} {:<4} {:<7} ({} ms) {}",
-                        if t.ok { "OK" } else { "FAIL" },
-                        t.name,
-                        t.language,
-                        t.assurance_level,
-                        if t.cached { "cached" } else { "fresh" },
-                        t.elapsed_ms,
-                        t.detail
-                    );
+#[allow(clippy::too_many_arguments)]
+fn check_single_target(
+    runner: &dyn CommandRunner,
+    target: &ManifestTarget,
+    root: &Path,
+    receipts_dir: &Path,
+    default_require: &str,
+    strict_spec: bool,
+    opts: &CheckCliOpts,
+    signing_key: Option<&SigningKey>,
+    trusted_pk: Option<&[u8; 32]>,
+) -> CheckTargetResult {
+    let t_start = Instant::now();
+    let entry_path = resolve_under(root, &target.entry);
+    let spec_path = resolve_under(root, &target.spec);
+    let receipt_path = target
+        .receipt
+        .as_deref()
+        .map(|p| resolve_under(root, p))
+        .unwrap_or_else(|| receipts_dir.join(format!("{}.proof.json", target.name)));
+    let receipt_str = receipt_path.to_string_lossy().replace('\\', "/");
+    let target_req = target
+        .require
+        .clone()
+        .unwrap_or_else(|| String::from(default_require));
+
+    let spec_doc = match load_spec_toml(&spec_path) {
+        Ok(d) => d,
+        Err(e) => {
+            return CheckTargetResult {
+                name: target.name.clone(),
+                language: target.language.clone().unwrap_or_else(|| String::from("?")),
+                ok: false,
+                cached: false,
+                assurance_level: String::from("V0"),
+                receipt_path: receipt_str,
+                artifact_path: None,
+                pce_v2_signed: false,
+                elapsed_ms: t_start.elapsed().as_millis() as u64,
+                detail: e,
+            };
+        }
+    };
+
+    let lang = target
+        .language
+        .clone()
+        .or_else(|| spec_doc.language.clone())
+        .or_else(|| infer_language(&entry_path).map(String::from))
+        .unwrap_or_else(|| String::from("unknown"));
+
+    // 1. Incremental Merkle-freshness cache check (< 1 ms)
+    if !opts.force {
+        if let Some((lvl, art, pce_signed)) = check_cached_receipt(
+            &receipt_path,
+            root,
+            &target_req,
+            opts.allow_partial,
+            opts.sign && (target.build || !target.targets.is_empty()),
+            trusted_pk,
+        ) {
+            return CheckTargetResult {
+                name: target.name.clone(),
+                language: lang,
+                ok: true,
+                cached: true,
+                assurance_level: lvl,
+                receipt_path: receipt_str,
+                artifact_path: art,
+                pce_v2_signed: pce_signed,
+                elapsed_ms: t_start.elapsed().as_millis() as u64,
+                detail: String::from("cache hit: Merkle source closure, spec & artifact fresh"),
+            };
+        }
+    }
+
+    // 2. Cache miss / stale / --force: run build+B2 or source verification
+    let should_build =
+        (target.build || !target.targets.is_empty()) && is_compiled_binary_language(&lang);
+
+    if should_build {
+        let fns = match spec_doc.resolved_functions(target.function.as_deref()) {
+            Ok(f) => f,
+            Err(e) => {
+                return CheckTargetResult {
+                    name: target.name.clone(),
+                    language: lang,
+                    ok: false,
+                    cached: false,
+                    assurance_level: String::from("V0"),
+                    receipt_path: receipt_str,
+                    artifact_path: None,
+                    pce_v2_signed: false,
+                    elapsed_ms: t_start.elapsed().as_millis() as u64,
+                    detail: e,
+                };
+            }
+        };
+        let mut fn_iter = fns.into_iter();
+        let first = fn_iter.next();
+        let (contract, param_order, return_type) = match first {
+            Some(f) => (
+                Some(ContractSpec {
+                    function: f.function,
+                    params: f.params,
+                    requires_expr: f.requires,
+                    ensures_expr: f.ensures,
+                }),
+                f.param_order,
+                f.return_type,
+            ),
+            None => (None, Vec::new(), String::from("u64")),
+        };
+        let extra_contracts: Vec<FunctionVerifyTarget> = fn_iter
+            .map(|f| FunctionVerifyTarget {
+                contract: ContractSpec {
+                    function: f.function,
+                    params: f.params,
+                    requires_expr: f.requires,
+                    ensures_expr: f.ensures,
+                },
+                param_order: f.param_order,
+                return_type: f.return_type,
+            })
+            .collect();
+
+        let build_targets: Vec<TargetTriple> = if target.targets.is_empty() {
+            vec![TargetTriple::host_default()]
+        } else {
+            let mut ts = Vec::new();
+            for s in &target.targets {
+                if let Ok(parsed) = TargetTriple::parse(s) {
+                    ts.push(parsed);
                 }
             }
+            if ts.is_empty() {
+                ts.push(TargetTriple::host_default());
+            }
+            ts
+        };
+        let mode = target
+            .mode
+            .as_deref()
+            .and_then(|m| BuildMode::parse(m).ok())
+            .unwrap_or(BuildMode::FastNative);
+        let out_dir = target
+            .out_dir
+            .as_deref()
+            .map(|p| resolve_under(root, p))
+            .unwrap_or_else(|| root.join("dist").join(&target.name));
+
+        let (mut rep, mut rec_opt) = build_and_verify(
+            runner,
+            &BuildAndVerifyOpts {
+                build: BuildRequest {
+                    language: lang.clone(),
+                    entry_path: entry_path.clone(),
+                    targets: build_targets,
+                    kind: ArtifactKind::Auto,
+                    mode,
+                    backend: CompilerBackend::Auto,
+                    strict_zero_llvm: false,
+                    release: mode == BuildMode::MaxOpt,
+                    out_dir,
+                    limits: RunnerLimits::default(),
+                },
+                contract,
+                param_order,
+                return_type,
+                extra_contracts,
+                spec_path: Some(spec_path.clone()),
+                strict_spec,
+                verify_source: false,
+                source_optional: true,
+                verify_binary: true,
+                embed_cprf: true,
+                project_root: root.to_path_buf(),
+            },
+        );
+
+        let mut pce_signed = false;
+        if rep.ok {
+            if let Some(sk) = signing_key {
+                for art in &mut rep.artifacts {
+                    let art_p = PathBuf::from(&art.artifact_path);
+                    if let Ok(bytes) = std::fs::read(&art_p) {
+                        if let Some(note_v1) = extract_binary_proof_note(&bytes) {
+                            if let Ok(summary) = unpack_elf_note(&note_v1) {
+                                match sign_binary_pce_v2(&bytes, &summary, sk) {
+                                    Ok(signed) => {
+                                        if std::fs::write(&art_p, &signed).is_ok() {
+                                            resign_macho_adhoc_if_needed(&art_p, &signed);
+                                            let sha = sha256_hex(&signed);
+                                            art.artifact_sha256 = sha.clone();
+                                            if let Some(ref mut rec) = rec_opt {
+                                                if rec.artifact_path.as_deref()
+                                                    == Some(art.artifact_path.as_str())
+                                                {
+                                                    rec.artifact_sha256 = Some(sha);
+                                                }
+                                            }
+                                            pce_signed = true;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        rep.ok = false;
+                                        rep.errors.push(format!("CPRF v2 sign failed: {e}"));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let level = rep
+            .artifacts
+            .first()
+            .map(|a| a.binary_assurance.clone())
+            .unwrap_or_else(|| String::from("V0"));
+        let req_ok =
+            assurance_code(&level).unwrap_or(0) >= assurance_code(&target_req).unwrap_or(0);
+        let ok = rep.ok && req_ok;
+
+        if ok {
+            if let Some(ref rec) = rec_opt {
+                if let Ok(pretty) = rec.to_pretty_json() {
+                    if let Some(p) = receipt_path.parent() {
+                        let _ = std::fs::create_dir_all(p);
+                    }
+                    let _ = std::fs::write(&receipt_path, pretty);
+                }
+            }
+        }
+        let detail = if ok {
+            format!(
+                "built & verified {} artifact(s) ({level})",
+                rep.artifacts.len()
+            )
+        } else if !rep.errors.is_empty() {
+            rep.errors.join("; ")
+        } else {
+            format!("InsufficientAssurance: {level} < required {target_req}")
+        };
+        CheckTargetResult {
+            name: target.name.clone(),
+            language: lang,
+            ok,
+            cached: false,
+            assurance_level: level,
+            receipt_path: receipt_str,
+            artifact_path: rep.artifacts.first().map(|a| a.artifact_path.clone()),
+            pce_v2_signed: pce_signed,
+            elapsed_ms: t_start.elapsed().as_millis() as u64,
+            detail,
+        }
+    } else {
+        let vopts = VerifyCliOpts {
+            entry: entry_path,
+            spec: spec_path,
+            binary: None,
+            residuals: None,
+            manual_lean: None,
+            lock: None,
+            pubkey: None,
+            lang: Some(lang.clone()),
+            function: target.function.clone(),
+            runner: String::from("local"),
+            strict_spec,
+            allow_partial: opts.allow_partial,
+            v4_auto: target.v4_auto,
+            out: Some(receipt_path.clone()),
+            json: true,
+        };
+        match execute_verify_with_runner_in_root(runner, &vopts, root) {
+            Ok(res) => {
+                let admitted = res.status == AdapterStatus::Proved
+                    || (res.status == AdapterStatus::PartialVerified && opts.allow_partial);
+                let req_ok = assurance_code(&res.assurance_level).unwrap_or(0)
+                    >= assurance_code(&target_req).unwrap_or(0);
+                let ok = admitted && req_ok;
+                let detail = if ok {
+                    format!(
+                        "verified via {} ({}, {} obligation(s))",
+                        res.verifier_tool,
+                        res.assurance_level,
+                        res.obligations.len()
+                    )
+                } else if !admitted {
+                    format!("{:?}: {}", res.status, res.raw_output)
+                } else {
+                    format!(
+                        "InsufficientAssurance: {} < required {target_req}",
+                        res.assurance_level
+                    )
+                };
+                CheckTargetResult {
+                    name: target.name.clone(),
+                    language: lang,
+                    ok,
+                    cached: false,
+                    assurance_level: res.assurance_level,
+                    receipt_path: receipt_str,
+                    artifact_path: res.artifact_path,
+                    pce_v2_signed: false,
+                    elapsed_ms: t_start.elapsed().as_millis() as u64,
+                    detail,
+                }
+            }
+            Err(e) => CheckTargetResult {
+                name: target.name.clone(),
+                language: lang,
+                ok: false,
+                cached: false,
+                assurance_level: String::from("V0"),
+                receipt_path: receipt_str,
+                artifact_path: None,
+                pce_v2_signed: false,
+                elapsed_ms: t_start.elapsed().as_millis() as u64,
+                detail: e,
+            },
+        }
+    }
+}
+
+/// Render a `CheckSuiteReport` as SARIF 2.1.0 JSON for GitHub Code Scanning & IDE diagnostics.
+pub fn render_check_sarif(rep: &CheckSuiteReport) -> String {
+    let mut results = Vec::new();
+    for t in &rep.targets {
+        if !t.ok {
+            results.push(serde_json::json!({
+                "ruleId": "cellproof/verification-failed",
+                "level": "error",
+                "message": { "text": format!("Target '{}' ({}) failed: {}", t.name, t.language, t.detail) },
+                "locations": [{
+                    "physicalLocation": {
+                        "artifactLocation": { "uri": t.receipt_path }
+                    }
+                }]
+            }));
+        } else {
+            results.push(serde_json::json!({
+                "ruleId": "cellproof/verified",
+                "level": "note",
+                "message": { "text": format!("Target '{}' ({}) verified at {} ({})", t.name, t.language, t.assurance_level, t.detail) },
+                "locations": [{
+                    "physicalLocation": {
+                        "artifactLocation": { "uri": t.receipt_path }
+                    }
+                }]
+            }));
+        }
+    }
+    let sarif = serde_json::json!({
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {
+                "driver": {
+                    "name": "cellproof",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "informationUri": "https://github.com/dxsl-org/cellproof",
+                    "rules": [
+                        {
+                            "id": "cellproof/verification-failed",
+                            "shortDescription": { "text": "Formal verification target failed or returned counterexample" }
+                        },
+                        {
+                            "id": "cellproof/verified",
+                            "shortDescription": { "text": "Formal verification target mathematically proved" }
+                        }
+                    ]
+                }
+            },
+            "results": results
+        }]
+    });
+    serde_json::to_string_pretty(&sarif).unwrap()
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// Render a `CheckSuiteReport` as JUnit XML for CI pipelines.
+pub fn render_check_junit(rep: &CheckSuiteReport) -> String {
+    let suite_name = rep
+        .workspace_name
+        .as_deref()
+        .unwrap_or("cellproof-workspace");
+    let total_ms: u64 = rep.targets.iter().map(|t| t.elapsed_ms).sum();
+    let mut out = String::new();
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    out.push_str(&format!(
+        "<testsuites tests=\"{}\" failures=\"{}\" time=\"{:.3}\">\n",
+        rep.total_targets,
+        rep.failed_targets,
+        total_ms as f64 / 1000.0
+    ));
+    out.push_str(&format!(
+        "  <testsuite name=\"{}\" tests=\"{}\" failures=\"{}\" time=\"{:.3}\">\n",
+        xml_escape(suite_name),
+        rep.total_targets,
+        rep.failed_targets,
+        total_ms as f64 / 1000.0
+    ));
+    for t in &rep.targets {
+        out.push_str(&format!(
+            "    <testcase classname=\"cellproof.{}\" name=\"{}\" time=\"{:.3}\"",
+            xml_escape(&t.language),
+            xml_escape(&t.name),
+            t.elapsed_ms as f64 / 1000.0
+        ));
+        if t.ok {
+            out.push_str("/>\n");
+        } else {
+            out.push_str(">\n");
+            out.push_str(&format!(
+                "      <failure message=\"{}\">{}</failure>\n",
+                xml_escape(&format!("Verification failed ({})", t.assurance_level)),
+                xml_escape(&t.detail)
+            ));
+            out.push_str("    </testcase>\n");
+        }
+    }
+    out.push_str("  </testsuite>\n</testsuites>\n");
+    out
+}
+
+/// Compute a deterministic Merkle fingerprint across `cellproof.toml` and every target's spec +
+/// source closure for zero-dependency incremental `--watch` mode.
+pub fn compute_workspace_watch_fingerprint(
+    root: &Path,
+    manifest_override: Option<&Path>,
+) -> String {
+    let mut acc = String::new();
+    let manifest_path = manifest_override
+        .map(|p| resolve_under(root, p))
+        .unwrap_or_else(|| root.join("cellproof.toml"));
+    if let Ok(h) = sha256_file(&manifest_path) {
+        acc.push_str(&format!("manifest:{h}\n"));
+    }
+    let targets: Vec<ManifestTarget> = if manifest_path.is_file() {
+        std::fs::read_to_string(&manifest_path)
+            .ok()
+            .and_then(|t| toml::from_str::<CellProofManifest>(&t).ok())
+            .map(|m| m.targets)
+            .unwrap_or_default()
+    } else {
+        auto_discover_targets(root).unwrap_or_default()
+    };
+    for t in &targets {
+        let sp = resolve_under(root, &t.spec);
+        let sh = sha256_file(&sp).unwrap_or_else(|_| String::from("missing"));
+        acc.push_str(&format!("spec:{}:{sh}\n", t.name));
+        let ep = resolve_under(root, &t.entry);
+        let files = discover_source_closure(&ep).unwrap_or_else(|_| vec![ep]);
+        for f in files {
+            let fh = sha256_file(&f).unwrap_or_else(|_| String::from("missing"));
+            acc.push_str(&format!("src:{}:{fh}\n", f.display()));
+        }
+    }
+    sha256_hex(acc.as_bytes())
+}
+
+fn print_check_report(rep: &CheckSuiteReport, opts: &CheckCliOpts) {
+    let fmt = if opts.json && opts.format == "text" {
+        "json"
+    } else {
+        opts.format.as_str()
+    };
+    match fmt {
+        "json" => println!("{}", serde_json::to_string_pretty(rep).unwrap()),
+        "sarif" => println!("{}", render_check_sarif(rep)),
+        "junit" => print!("{}", render_check_junit(rep)),
+        _ => {
+            println!(
+                "cellproof check: ok={} total={} proved={} cached={} failed={}",
+                rep.ok,
+                rep.total_targets,
+                rep.proved_targets,
+                rep.cached_targets,
+                rep.failed_targets
+            );
+            for t in &rep.targets {
+                println!(
+                    "  [{:<4}] {:<18} {:<10} {:<4} {:<7} ({} ms) {}",
+                    if t.ok { "OK" } else { "FAIL" },
+                    t.name,
+                    t.language,
+                    t.assurance_level,
+                    if t.cached { "cached" } else { "fresh" },
+                    t.elapsed_ms,
+                    t.detail
+                );
+            }
+        }
+    }
+}
+
+pub fn run_check(opts: CheckCliOpts) -> ExitCode {
+    let runner = LocalSandboxedRunner::new();
+    let run_once = |o: &CheckCliOpts| match execute_check_with_runner(&runner, o, None) {
+        Ok(rep) => {
+            print_check_report(&rep, o);
             if rep.ok {
                 ExitCode::SUCCESS
             } else {
@@ -696,7 +917,7 @@ pub fn run_check(opts: CheckCliOpts) -> ExitCode {
             }
         }
         Err(err) => {
-            if opts.json {
+            if o.json || o.format == "json" {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({ "ok": false, "error": err }))
@@ -706,6 +927,29 @@ pub fn run_check(opts: CheckCliOpts) -> ExitCode {
                 eprintln!("cellproof check: {err}");
             }
             ExitCode::from(1)
+        }
+    };
+
+    let mut last_code = run_once(&opts);
+    if !opts.watch {
+        return last_code;
+    }
+
+    let mut prev_fp = compute_workspace_watch_fingerprint(&opts.root, opts.manifest.as_deref());
+    let poll = Duration::from_millis(opts.poll_ms.max(50));
+    let mut cycles = 1usize;
+    loop {
+        if let Some(max_c) = opts.max_cycles {
+            if cycles >= max_c {
+                return last_code;
+            }
+        }
+        std::thread::sleep(poll);
+        cycles += 1;
+        let cur_fp = compute_workspace_watch_fingerprint(&opts.root, opts.manifest.as_deref());
+        if cur_fp != prev_fp {
+            prev_fp = cur_fp;
+            last_code = run_once(&opts);
         }
     }
 }

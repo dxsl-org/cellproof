@@ -1,0 +1,11 @@
+target = "charge_journal"
+language = "c"
+entry = "src/charge_journal.c"
+function = "debit_quota"
+return_type = "u64"
+requires = "balance <= 10000 && amount <= 10000"
+ensures = "((amount > old(balance)) ==> (result == 0 && balance == old(balance))) && ((amount <= old(balance)) ==> (result == 1 && balance == old(balance) - amount))"
+
+[params]
+balance = "*mut u64"
+amount = "u64"

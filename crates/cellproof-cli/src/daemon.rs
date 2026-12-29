@@ -707,6 +707,7 @@ pub fn handle_cpw1_frame_with_registry(
             v4_spec_path: None,
             v4_spec_sha256: None,
             v4_proof_path: None,
+            v4_auto: false,
             x86_lean_pkg_dir: None,
             binary_artifact: None,
             limits: RunnerLimits {

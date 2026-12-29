@@ -1811,6 +1811,163 @@ pub fn extract_binary_function_by_addr<'a>(
     })
 }
 
+/// A read-only initialized section (`.rodata`, `.rdata`, `__TEXT,__const`, `.text`) mapped at
+/// its virtual address for PC-relative lookup-table and constant-pool verification in Layer B2.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadOnlySection<'a> {
+    pub name: String,
+    pub vaddr: u64,
+    pub bytes: &'a [u8],
+}
+
+/// Extract all read-only, allocated, initialized sections from an ELF64, PE32+, or Mach-O 64
+/// (including Universal Fat) binary in pure `no_std`.
+pub fn extract_readonly_sections<'a>(
+    data: &'a [u8],
+) -> Result<Vec<ReadOnlySection<'a>>, BinaryError> {
+    let (base, _) = strip_proof_trailer(data);
+    let slice = if base.len() >= 4 && base[0..4] == [0xca, 0xfe, 0xba, 0xbe] {
+        unwrap_macho_slice(base)
+            .ok_or_else(|| BinaryError::new("MalformedMachO", "no 64-bit slice in Fat Mach-O"))?
+    } else {
+        base
+    };
+
+    let mut out = Vec::new();
+    // ELF64 LE
+    if slice.len() >= 64 && &slice[0..4] == b"\x7fELF" && slice[4] == 2 && slice[5] == 1 {
+        let e_shoff = read_u64_le(slice, 0x28).unwrap_or(0) as usize;
+        let e_shentsize = read_u16_le(slice, 0x3a).unwrap_or(0) as usize;
+        let e_shnum = read_u16_le(slice, 0x3c).unwrap_or(0) as usize;
+        let e_shstrndx = read_u16_le(slice, 0x3e).unwrap_or(0) as usize;
+        if e_shoff > 0 && e_shentsize >= 64 && e_shnum > 0 {
+            let shstrtab: &[u8] = if e_shstrndx < e_shnum {
+                let sh = e_shoff.saturating_add(e_shstrndx.saturating_mul(e_shentsize));
+                if sh + 64 <= slice.len() {
+                    let off = read_u64_le(slice, sh + 24).unwrap_or(0) as usize;
+                    let sz = read_u64_le(slice, sh + 32).unwrap_or(0) as usize;
+                    slice.get(off..off.saturating_add(sz)).unwrap_or(&[])
+                } else {
+                    &[]
+                }
+            } else {
+                &[]
+            };
+            for idx in 0..e_shnum {
+                let Some(h) = e_shoff.checked_add(idx.saturating_mul(e_shentsize)) else {
+                    break;
+                };
+                if h + 64 > slice.len() {
+                    break;
+                }
+                let sh_name = read_u32_le(slice, h).unwrap_or(0) as usize;
+                let sh_type = read_u32_le(slice, h + 4).unwrap_or(0);
+                let sh_flags = read_u64_le(slice, h + 8).unwrap_or(0);
+                let sh_addr = read_u64_le(slice, h + 16).unwrap_or(0);
+                let sh_offset = read_u64_le(slice, h + 24).unwrap_or(0) as usize;
+                let sh_size = read_u64_le(slice, h + 32).unwrap_or(0) as usize;
+                // SHT_PROGBITS (1), SHF_ALLOC (0x2), !SHF_WRITE (0x1)
+                if sh_type == 1 && (sh_flags & 0x2) != 0 && (sh_flags & 0x1) == 0 && sh_size > 0 {
+                    if let Some(end) = sh_offset.checked_add(sh_size) {
+                        if let Some(bytes) = slice.get(sh_offset..end) {
+                            let name = read_cstr(shstrtab, sh_name).unwrap_or_default();
+                            out.push(ReadOnlySection {
+                                name,
+                                vaddr: sh_addr,
+                                bytes,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(out);
+    }
+
+    // PE32+
+    if let Some((_, opt, opt_size, secs)) = parse_pe_headers(slice) {
+        let image_base = if opt_size >= 32 {
+            read_u64_le(slice, opt + 24).unwrap_or(0)
+        } else {
+            0
+        };
+        for s in secs {
+            let readable = (s.characteristics & 0x4000_0000) != 0;
+            let writable = (s.characteristics & 0x8000_0000) != 0;
+            if readable && !writable {
+                let start = s.raw_ptr as usize;
+                let len = (s.raw_size as usize).min(s.virtual_size.max(s.raw_size) as usize);
+                if len > 0 {
+                    if let Some(end) = start.checked_add(len) {
+                        if let Some(bytes) = slice.get(start..end) {
+                            out.push(ReadOnlySection {
+                                name: s.name,
+                                vaddr: image_base.wrapping_add(u64::from(s.virtual_addr)),
+                                bytes,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(out);
+    }
+
+    // Mach-O 64 LE
+    if slice.len() >= 32 && slice[0..4] == [0xcf, 0xfa, 0xed, 0xfe] {
+        let ncmds = read_u32_le(slice, 16).unwrap_or(0) as usize;
+        let mut off = 32usize;
+        for _ in 0..ncmds.min(1024) {
+            if off + 8 > slice.len() {
+                break;
+            }
+            let cmd = read_u32_le(slice, off).unwrap_or(0);
+            let cmdsize = read_u32_le(slice, off + 4).unwrap_or(0) as usize;
+            if cmdsize < 8 || off + cmdsize > slice.len() {
+                break;
+            }
+            if cmd == 0x19 && cmdsize >= 72 {
+                let segname = read_fixed_cstr(&slice[off + 8..off + 24]);
+                let initprot = read_u32_le(slice, off + 60).unwrap_or(0);
+                let is_ro_seg =
+                    segname == "__TEXT" || segname == "__DATA_CONST" || (initprot & 2) == 0;
+                if is_ro_seg {
+                    let nsects = read_u32_le(slice, off + 64).unwrap_or(0) as usize;
+                    let mut s_off = off + 72;
+                    for _ in 0..nsects.min(256) {
+                        if s_off + 80 > off + cmdsize {
+                            break;
+                        }
+                        let sectname = read_fixed_cstr(&slice[s_off..s_off + 16]);
+                        let addr = read_u64_le(slice, s_off + 32).unwrap_or(0);
+                        let size = read_u64_le(slice, s_off + 40).unwrap_or(0) as usize;
+                        let foff = read_u32_le(slice, s_off + 48).unwrap_or(0) as usize;
+                        if size > 0 {
+                            if let Some(end) = foff.checked_add(size) {
+                                if let Some(bytes) = slice.get(foff..end) {
+                                    out.push(ReadOnlySection {
+                                        name: format!("{segname},{sectname}"),
+                                        vaddr: addr,
+                                        bytes,
+                                    });
+                                }
+                            }
+                        }
+                        s_off += 80;
+                    }
+                }
+            }
+            off += cmdsize;
+        }
+        return Ok(out);
+    }
+
+    Err(BinaryError::new(
+        "UnsupportedBinaryFormat",
+        "unrecognized binary magic for extract_readonly_sections",
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

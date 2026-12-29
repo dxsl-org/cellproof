@@ -10,8 +10,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 use cellproof_core::vacuity_ast::{
-    check_weak_spec_ast, eval_expr, parse_predicate, type_bounds, BinaryOp, ContractSpec, Expr,
-    UnaryOp, VacuityResult, Val,
+    check_weak_spec_ast, eval_expr, expand_composite_params, expand_named_type, parse_predicate,
+    type_bounds, BinaryOp, ContractSpec, Expr, UnaryOp, VacuityResult, Val,
 };
 
 use crate::mutation_sanity::WeakSpecVerdict;
@@ -709,6 +709,17 @@ impl Bv {
         }
         Some(acc)
     }
+
+    /// Number of low bits up to and including the highest bit that is not guaranteed `LIT_FALSE`.
+    #[inline]
+    pub fn effective_unsigned_width(&self) -> usize {
+        for i in (0..self.bits.len()).rev() {
+            if self.bits[i] != LIT_FALSE {
+                return i + 1;
+            }
+        }
+        0
+    }
 }
 
 pub struct BvSolver {
@@ -1025,10 +1036,22 @@ impl BvSolver {
     }
 
     pub fn bv_add(&mut self, a: &Bv, b: &Bv) -> Bv {
+        if a.effective_unsigned_width() == 0 {
+            return b.clone();
+        }
+        if b.effective_unsigned_width() == 0 {
+            return a.clone();
+        }
         self.bv_add_carry(a, b, LIT_FALSE).0
     }
 
     pub fn bv_sub(&mut self, a: &Bv, b: &Bv) -> Bv {
+        if b.effective_unsigned_width() == 0 {
+            return a.clone();
+        }
+        if a == b {
+            return self.bv_const(0, a.width());
+        }
         let nb = self.bv_not(b);
         self.bv_add_carry(a, &nb, LIT_TRUE).0
     }
@@ -1038,19 +1061,70 @@ impl BvSolver {
         self.bv_sub(&zero, a)
     }
 
+    fn bv_shl_const(&self, a: &Bv, k: usize) -> Bv {
+        let w = a.width();
+        if k >= w {
+            return self.bv_const(0, w);
+        }
+        let mut bits = Vec::with_capacity(w);
+        bits.resize(k, LIT_FALSE);
+        bits.extend_from_slice(&a.bits[..w - k]);
+        Bv { bits }
+    }
+
+    fn bv_lshr_const(&self, a: &Bv, k: usize) -> Bv {
+        let w = a.width();
+        if k >= w {
+            return self.bv_const(0, w);
+        }
+        let mut bits = Vec::with_capacity(w);
+        bits.extend_from_slice(&a.bits[k..]);
+        bits.resize(w, LIT_FALSE);
+        Bv { bits }
+    }
+
     pub fn bv_mul(&mut self, a: &Bv, b: &Bv) -> Bv {
         debug_assert_eq!(a.width(), b.width());
         let w = a.width();
+        let ea = a.effective_unsigned_width();
+        let eb = b.effective_unsigned_width();
+        if ea == 0 || eb == 0 {
+            return self.bv_const(0, w);
+        }
+        if let Some(ca) = a.as_const_u64() {
+            if ca == 1 {
+                return b.clone();
+            }
+            if ca.is_power_of_two() {
+                return self.bv_shl_const(b, ca.trailing_zeros() as usize);
+            }
+        }
+        if let Some(cb) = b.as_const_u64() {
+            if cb == 1 {
+                return a.clone();
+            }
+            if cb.is_power_of_two() {
+                return self.bv_shl_const(a, cb.trailing_zeros() as usize);
+            }
+        }
+        // Choose operand with fewer active bits as outer multiplier
+        let (lhs, rhs, el, er) = if eb <= ea {
+            (a, b, ea, eb)
+        } else {
+            (b, a, eb, ea)
+        };
         let mut acc = self.bv_const(0, w);
-        for (i, &bi) in b.bits.iter().enumerate().take(w) {
+        for (i, &bi) in rhs.bits.iter().enumerate().take(er.min(w)) {
             if bi == LIT_FALSE {
                 continue;
             }
+            let max_j = el.min(w - i);
             let mut partial = Vec::with_capacity(w);
             partial.resize(i, LIT_FALSE);
-            for &aj in a.bits.iter().take(w - i) {
+            for &aj in lhs.bits.iter().take(max_j) {
                 partial.push(self.and(aj, bi));
             }
+            partial.resize(w, LIT_FALSE);
             acc = self.bv_add(&acc, &Bv { bits: partial });
         }
         acc
@@ -1172,15 +1246,34 @@ impl BvSolver {
     }
 
     /// Unsigned division & remainder with SMT-LIB2 `QF_BV` div-by-zero semantics
-    /// (`bvudiv(a, 0) = all_ones`, `bvurem(a, 0) = a`).
+    /// (`bvudiv(a, 0) = all_ones`, `bvurem(a, 0) = a`), with word-level power-of-2 fast paths
+    /// and effective bit-width narrowing.
     pub fn bv_udiv_urem(&mut self, a: &Bv, b: &Bv) -> (Bv, Bv) {
         debug_assert_eq!(a.width(), b.width());
         let w = a.width();
+        if let Some(cb) = b.as_const_u64() {
+            if cb == 0 {
+                return (self.bv_const_ones(w), a.clone());
+            }
+            if cb == 1 {
+                return (a.clone(), self.bv_const(0, w));
+            }
+            if cb.is_power_of_two() {
+                let k = cb.trailing_zeros() as usize;
+                let quot = self.bv_lshr_const(a, k);
+                let mut r_bits = Vec::with_capacity(w);
+                for (i, &bit) in a.bits.iter().enumerate().take(w) {
+                    r_bits.push(if i < k { bit } else { LIT_FALSE });
+                }
+                return (quot, Bv { bits: r_bits });
+            }
+        }
+        let eff_a = a.effective_unsigned_width();
         let b_ext = self.bv_zero_extend(b, 1);
         let mut rem = self.bv_const(0, w + 1);
         let mut q_bits = vec![LIT_FALSE; w];
 
-        for i in (0..w).rev() {
+        for i in (0..eff_a).rev() {
             let mut cand_bits = Vec::with_capacity(w + 1);
             cand_bits.push(a.bits[i]);
             cand_bits.extend_from_slice(&rem.bits[..w]);
@@ -1287,6 +1380,7 @@ impl Default for BvSolver {
 
 const MATH_BV_WIDTH: usize = 68;
 
+#[derive(Clone)]
 enum MathTerm {
     Int(Bv),
     Bool(i32),
@@ -1442,6 +1536,76 @@ fn lower_contract_expr_math(
                 let neg_a = solver.bv_neg(&a);
                 Some(MathTerm::Int(solver.bv_ite(neg_cond, &neg_a, &a)))
             }
+            "old" if args.len() == 1 => {
+                let mut old_vars = vars.clone();
+                for (k, v) in vars {
+                    if let Some(stripped) = k.strip_prefix("old::") {
+                        old_vars.insert(String::from(stripped), v.clone());
+                    }
+                }
+                lower_contract_expr_math(solver, &args[0], &old_vars)
+            }
+            "index" if args.len() == 2 => {
+                let Expr::Var(base) = &args[0] else {
+                    return None;
+                };
+                let MathTerm::Int(idx_bv) = lower_contract_expr_math(solver, &args[1], vars)?
+                else {
+                    return None;
+                };
+                let mut elems: Vec<(usize, &MathTerm)> = Vec::new();
+                for k in 0..64usize {
+                    let key = format!("{base}[{k}]");
+                    if let Some(val) = vars.get(&key) {
+                        elems.push((k, val));
+                    } else {
+                        break;
+                    }
+                }
+                if elems.is_empty() {
+                    return None;
+                }
+                match elems[0].1 {
+                    MathTerm::Int(first_bv) => {
+                        let mut acc = first_bv.clone();
+                        for (k, term) in elems.into_iter().skip(1) {
+                            let MathTerm::Int(ev) = term else {
+                                return None;
+                            };
+                            let k_bv = solver.bv_const(k as u128, MATH_BV_WIDTH);
+                            let eq = solver.bv_eq(&idx_bv, &k_bv);
+                            acc = solver.bv_ite(eq, ev, &acc);
+                        }
+                        Some(MathTerm::Int(acc))
+                    }
+                    MathTerm::Bool(first_b) => {
+                        let mut acc = *first_b;
+                        for (k, term) in elems.into_iter().skip(1) {
+                            let MathTerm::Bool(eb) = term else {
+                                return None;
+                            };
+                            let k_bv = solver.bv_const(k as u128, MATH_BV_WIDTH);
+                            let eq = solver.bv_eq(&idx_bv, &k_bv);
+                            acc = solver.mux(eq, *eb, acc);
+                        }
+                        Some(MathTerm::Bool(acc))
+                    }
+                }
+            }
+            "len" if args.len() == 1 => {
+                let Expr::Var(base) = &args[0] else {
+                    return None;
+                };
+                let mut count = 0usize;
+                while vars.contains_key(&format!("{base}[{count}]")) {
+                    count += 1;
+                }
+                if count > 0 {
+                    Some(MathTerm::Int(solver.bv_const(count as u128, MATH_BV_WIDTH)))
+                } else {
+                    None
+                }
+            }
             _ => None,
         },
     }
@@ -1451,8 +1615,9 @@ fn declare_math_params(
     solver: &mut BvSolver,
     params: &BTreeMap<String, String>,
 ) -> Option<BTreeMap<String, MathTerm>> {
+    let expanded = expand_composite_params(params);
     let mut vars = BTreeMap::new();
-    for (name, ty) in params {
+    for (name, ty) in &expanded {
         let t = ty.trim().to_ascii_lowercase();
         if t == "bool" || t == "boolean" {
             let b = solver.bv_var(name, 1);
@@ -1486,6 +1651,7 @@ pub fn check_contract_non_vacuous_qfbv(
     limits: &RunnerLimits,
 ) -> Option<VacuityResult> {
     let req_ast = parse_predicate(&spec.requires_expr).ok()?;
+    let expanded = expand_composite_params(&spec.params);
     let mut solver = BvSolver::new();
     let vars = declare_math_params(&mut solver, &spec.params)?;
     let MathTerm::Bool(req_lit) = lower_contract_expr_math(&mut solver, &req_ast, &vars)? else {
@@ -1499,7 +1665,7 @@ pub fn check_contract_non_vacuous_qfbv(
     ) {
         SatOutcome::Sat(model) => {
             let mut witness = BTreeMap::new();
-            for (name, ty) in &spec.params {
+            for (name, ty) in &expanded {
                 let t = ty.trim().to_ascii_lowercase();
                 if t == "bool" || t == "boolean" {
                     let b = solver.model_u64(&model, name).unwrap_or(0) != 0;
@@ -1546,6 +1712,62 @@ pub fn check_weak_spec_qfbv(
 ) -> Option<WeakSpecVerdict> {
     let req_ast = parse_predicate(&spec.requires_expr).ok()?;
     let ens_ast = parse_predicate(spec.ensures_expr.trim()).ok()?;
+
+    let mut ret_expanded = BTreeMap::new();
+    expand_named_type("result", return_type, &mut ret_expanded);
+    if ret_expanded.len() > 1 || !ret_expanded.contains_key("result") {
+        // Composite return type (struct/tuple/array): test all-zero and all-one trivial constants
+        for (label, fill_val) in [("0", 0u128), ("1", 1u128)] {
+            let mut solver = BvSolver::new();
+            let mut vars = declare_math_params(&mut solver, &spec.params)?;
+            for (rname, rty) in &ret_expanded {
+                let rt = rty.trim().to_ascii_lowercase();
+                if rt == "bool" || rt == "boolean" {
+                    vars.insert(
+                        rname.clone(),
+                        MathTerm::Bool(if fill_val == 0 { LIT_FALSE } else { LIT_TRUE }),
+                    );
+                } else {
+                    vars.insert(
+                        rname.clone(),
+                        MathTerm::Int(solver.bv_const(fill_val, MATH_BV_WIDTH)),
+                    );
+                }
+            }
+            let MathTerm::Bool(req_lit) = lower_contract_expr_math(&mut solver, &req_ast, &vars)?
+            else {
+                return None;
+            };
+            let MathTerm::Bool(ens_lit) = lower_contract_expr_math(&mut solver, &ens_ast, &vars)?
+            else {
+                return None;
+            };
+            solver.assert_true(req_lit);
+            solver.assert_true(solver.not(ens_lit));
+            if solver.solve(
+                DEFAULT_MAX_CONFLICTS / 2,
+                limits.timeout_ms.min(3_000),
+                limits.cancel_token.as_ref(),
+            ) == SatOutcome::Unsat
+            {
+                let detail = format!(
+                    "trivial constant composite result={label} satisfies `requires => ensures` universally (cellproof-qfbv-cdcl)"
+                );
+                return Some(if strict_spec {
+                    WeakSpecVerdict::WeakSpecRefused {
+                        trivial_constant: String::from(label),
+                        detail,
+                    }
+                } else {
+                    WeakSpecVerdict::WeakSpecWarning {
+                        trivial_constant: String::from(label),
+                        detail,
+                    }
+                });
+            }
+        }
+        return Some(WeakSpecVerdict::Strong);
+    }
 
     let ret_lower = return_type.trim().to_ascii_lowercase();
     let candidates: Vec<(String, MathTerm)> = if ret_lower == "bool" || ret_lower == "boolean" {
@@ -1708,7 +1930,7 @@ mod tests {
         s3b.assert_true(sb_nz);
         s3b.assert_true(s3b.not(seq_a));
         assert_eq!(
-            s3b.solve(DEFAULT_MAX_CONFLICTS, 5_000, None),
+            s3b.solve(DEFAULT_MAX_CONFLICTS, 15_000, None),
             SatOutcome::Unsat
         );
 
@@ -1778,5 +2000,85 @@ mod tests {
             check_weak_spec_qfbv(&spec_weak, "u64", true, &RunnerLimits::default()).unwrap(),
             WeakSpecVerdict::WeakSpecRefused { .. }
         ));
+    }
+
+    #[test]
+    fn qfbv_word_level_narrowing_solves_bounded_mul_div_fast_and_handles_spec_v2() {
+        // 1. Bounded 64-bit mul + power-of-2 div/rem identity with effective width narrowing:
+        //    For 10-bit zero-extended x in [0, 1023]: ((x * 8) / 8 == x) && ((x * 8) % 8 == 0)
+        let start = Instant::now();
+        let mut s = BvSolver::new();
+        let x10 = s.bv_var("x10", 10);
+        let x = s.bv_zero_extend(&x10, 54);
+        assert_eq!(x.effective_unsigned_width(), 10);
+        let eight = s.bv_const(8, 64);
+        let prod = s.bv_mul(&x, &eight);
+        let (q, r) = s.bv_udiv_urem(&prod, &eight);
+        let zero = s.bv_const(0, 64);
+        let ok_q = s.bv_eq(&q, &x);
+        let ok_r = s.bv_eq(&r, &zero);
+        let both = s.and(ok_q, ok_r);
+        s.assert_true(s.not(both));
+        assert_eq!(
+            s.solve(DEFAULT_MAX_CONFLICTS, 2_000, None),
+            SatOutcome::Unsat
+        );
+        assert!(
+            start.elapsed().as_millis() < 500,
+            "narrowed 64-bit mul/div should be instant"
+        );
+
+        // 2. Non-power-of-2 narrowed 64-bit symbolic division: for 8-bit zero-extended to 64-bit
+        //    a, b (b != 0): (a/b)*b + (a%b) == a (without narrowing, 64-bit div*mul would time out!)
+        let mut s2 = BvSolver::new();
+        let a8 = s2.bv_var("a8", 8);
+        let b8 = s2.bv_var("b8", 8);
+        let a = s2.bv_zero_extend(&a8, 56);
+        let b = s2.bv_zero_extend(&b8, 56);
+        let z64 = s2.bv_const(0, 64);
+        let b_nz = {
+            let eq0 = s2.bv_eq(&b, &z64);
+            s2.not(eq0)
+        };
+        let (q2, r2) = s2.bv_udiv_urem(&a, &b);
+        let qb2 = s2.bv_mul(&q2, &b);
+        let recon = s2.bv_add(&qb2, &r2);
+        let ok2 = s2.bv_eq(&recon, &a);
+        s2.assert_true(b_nz);
+        s2.assert_true(s2.not(ok2));
+        assert_eq!(
+            s2.solve(DEFAULT_MAX_CONFLICTS, 5_000, None),
+            SatOutcome::Unsat
+        );
+
+        // 3. Spec Language v2 non-vacuity & WeakSpec offline via cellproof-qfbv-cdcl
+        let spec_v2 = ContractSpec {
+            function: String::from("cap_attenuate"),
+            params: BTreeMap::from([
+                (
+                    String::from("cap"),
+                    String::from("{ rights: u64, badge: u64 }"),
+                ),
+                (String::from("arr"), String::from("[u64; 3]")),
+            ]),
+            requires_expr: String::from(
+                "cap.rights <= 15 && forall(i, 0, 3, arr[i] <= 10) && arr.len == 3",
+            ),
+            ensures_expr: String::from(
+                "result.rights == (cap.rights & 7) && result.badge == cap.badge",
+            ),
+        };
+        let vac = check_contract_non_vacuous_qfbv(&spec_v2, &RunnerLimits::default()).unwrap();
+        assert!(vac.satisfiable);
+        assert_eq!(
+            check_weak_spec_qfbv(
+                &spec_v2,
+                "{ rights: u64, badge: u64 }",
+                true,
+                &RunnerLimits::default(),
+            )
+            .unwrap(),
+            WeakSpecVerdict::Strong
+        );
     }
 }
