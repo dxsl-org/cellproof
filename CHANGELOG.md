@@ -3,6 +3,23 @@
 All notable changes to **CellProof** (`cellproof-core`, `cellproof-engine`, `cellproof`) are
 documented in this file.
 
+## [0.22.0] — Expanded Real-World TCB Dogfood Coverage (DWARF, Wire, Enums, `&mut self`, `&str` & Struct Fuzzing)
+
+### Binary/Wire/DWARF Parser Coverage & Soundness (`source_qfbv`, `bug_hunt`)
+- **Checked Range `.get(a..b)`, Bit-Level Endian Byte Ops & `T::try_from`:**
+  - Modeled Rust checked range subslicing (`slice.get(a..b)`, `.get(a..=b)`, `.get(a..)`, `.get(..b)`, `.get(..)` returning `Option<&[T]>` with zero false OOB traps), zero-gate bit-level `u16`/`u32`/`u64`/`i16`/`i32`/`i64` `from_le_bytes`/`from_be_bytes`/`to_le_bytes`/`to_be_bytes`, lossless/checked `u8..isize::try_from(x)` returning `Result`, and constant-length array types `[T; CONST_NAME]`.
+- **Closed C-Like Enums, Rich Local Structs (`Cursor<'a>`, `TargetTriple`), `&mut self` Propagation & Qualified Method Deduplication:**
+  - `collect_closed_enums` soundly distinguishes pure unit-variant enums (constraining parameters/`self` to exact legal discriminants and resolving `Self::Variant`) while excluding payload enums (such as `BinaryArch::Unknown(u32)`).
+  - Upgraded `collect_module_structs` for lifetime-parameterized structs (`struct Cursor<'a>`) with slice/array/enum/nested-struct fields, `Self { ... }` shorthand struct literals, and `&mut self` receiver write-back across helper method calls.
+  - Deduplicated qualified method names (`Type::method`) in `inspect_source_functions` so `cellproof hunt` analyzes each method once with clean qualified names.
+- **Control Flow & Pure `&str`/`&[u8]` Methods:**
+  - Added Rust `while let Some(v) = expr { ... }` / `Ok(v)` / `Err(e)` desugaring, tuple pattern matching `match (a, b) { (p1, _) => ... }`, and `.starts_with()`, `.ends_with()`, `.strip_prefix()`, `.strip_suffix()`, `.trim()`/`.trim_start()`/`.trim_end()`, `.to_ascii_lowercase()`/`.to_ascii_uppercase()`, and `.eq_ignore_ascii_case()`.
+- **Self-Dogfooding Bug Fixes Caught in `#![no_std]` DWARF Parser (`crates/cellproof-core/src/binary/dwarf.rs`):**
+  - Expanding dogfood coverage jumped unique `VerifiedSafe` functions from `34` -> **`66`** across all 83 production files (`17` -> **`44`** in `cellproof-core` alone, including `Cursor::read_uleb128` at 61,012 clauses + 168 RUP steps, `wire.rs` `from_wire`/`as_str`, `spec_guard`, `vacuity_ast`, `bundle_guard`), and caught 3 real latent `usize` addition overflows in `Cursor::read_u16` (line 41), `Cursor::read_u32` (line 47), and `Cursor::read_u64` (line 53). Fixed all 3 with `self.pos.checked_add(...)` and re-proved all 3 `VerifiedSafe` (`rup_checked=true`).
+  - Raised continuous CI self-dogfood gate in `hunt_self_dogfoods_cellproof_core_with_zero_false_positives` to `>= 40` unique `VerifiedSafe` functions in `cellproof-core`.
+- **Rust Local Struct & Fixed-Array Dynamic Fuzzing (`source_fuzz.rs`):**
+  - Upgraded `run_rust_fuzz` to auto-discover local `struct` definitions (`CapRights` in `cspace.rs`) and fixed arrays `[T; N]` / `&[T; N]` via `core::array::from_fn`, keeping `assurance_level` strictly capped at `V1`.
+
 ## [0.21.0] — Real-World Self-Dogfooding & Production Source-Layer Hardening
 
 ### Production Parser, Lexer & Soundness Upgrades (`source_qfbv`, `bug_hunt`)

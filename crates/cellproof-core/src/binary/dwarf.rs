@@ -38,20 +38,23 @@ impl<'a> Cursor<'a> {
     }
 
     fn read_u16(&mut self) -> Option<u16> {
-        let sl = self.data.get(self.pos..self.pos + 2)?;
-        self.pos += 2;
+        let end = self.pos.checked_add(2)?;
+        let sl = self.data.get(self.pos..end)?;
+        self.pos = end;
         Some(u16::from_le_bytes([sl[0], sl[1]]))
     }
 
     fn read_u32(&mut self) -> Option<u32> {
-        let sl = self.data.get(self.pos..self.pos + 4)?;
-        self.pos += 4;
+        let end = self.pos.checked_add(4)?;
+        let sl = self.data.get(self.pos..end)?;
+        self.pos = end;
         Some(u32::from_le_bytes([sl[0], sl[1], sl[2], sl[3]]))
     }
 
     fn read_u64(&mut self) -> Option<u64> {
-        let sl = self.data.get(self.pos..self.pos + 8)?;
-        self.pos += 8;
+        let end = self.pos.checked_add(8)?;
+        let sl = self.data.get(self.pos..end)?;
+        self.pos = end;
         Some(u64::from_le_bytes([
             sl[0], sl[1], sl[2], sl[3], sl[4], sl[5], sl[6], sl[7],
         ]))

@@ -557,8 +557,8 @@ pub fn unbounded_safe_loop(n: u64) -> u64 {
             "no file in cellproof-core should abort at module lexing"
         );
         assert!(
-            rep.verified_safe >= 15,
-            "expected >= 15 real production functions in cellproof-core proved VerifiedSafe, got {} (analyzed={})",
+            rep.verified_safe >= 40,
+            "expected >= 40 unique real production functions in cellproof-core proved VerifiedSafe, got {} (analyzed={})",
             rep.verified_safe,
             rep.functions_analyzed
         );

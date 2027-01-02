@@ -1,4 +1,4 @@
-# CellProof Security & Soundness Threat Model (`v0.21.0`)
+# CellProof Security & Soundness Threat Model (`v0.22.0`)
 
 This document defines CellProof's trust boundaries, attacker models, cryptographic invariants,
 and Trusted Computing Base (TCB) across all three tiers (`cellproof-core`, `cellproof-engine`,

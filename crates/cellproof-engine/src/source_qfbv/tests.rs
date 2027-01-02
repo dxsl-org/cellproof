@@ -1436,3 +1436,172 @@ pub fn unmodeled_param_must_not_become_u64(_h: &UnmodeledHolder) -> u64 {
         "expected fail-closed Err for unmodeled parameter type, got {r5:?}"
     );
 }
+
+#[test]
+fn v022_checked_range_get_endian_bytes_closed_enums_while_let_and_str_methods() {
+    use crate::source_qfbv::{hunt_function_safety_qfbv, HuntSafetyOutcome};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let rs_path = tmp.path().join("tcb_idioms.rs");
+    std::fs::write(
+        &rs_path,
+        r#"
+#[repr(u8)]
+pub enum FrameKind {
+    Submit = 1,
+    Cancel = 2,
+    Reply = 3,
+}
+
+impl FrameKind {
+    pub const fn from_wire(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Submit),
+            2 => Some(Self::Cancel),
+            3 => Some(Self::Reply),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Submit => "submit",
+            Self::Cancel => "cancel",
+            Self::Reply => "reply",
+        }
+    }
+}
+
+pub enum PayloadArch {
+    X86,
+    Unknown(u32),
+}
+
+impl PayloadArch {
+    pub fn tag(self) -> u8 {
+        match self {
+            PayloadArch::X86 => 1,
+            _ => 0,
+        }
+    }
+}
+
+pub struct Cursor<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    pub fn read_u16_safe(&mut self) -> Option<u16> {
+        let end = self.pos.checked_add(2)?;
+        let sl = self.data.get(self.pos..end)?;
+        self.pos = end;
+        Some(u16::from_le_bytes([sl[0], sl[1]]))
+    }
+
+    pub fn read_u16_buggy(&mut self) -> Option<u16> {
+        let sl = self.data.get(self.pos..self.pos + 2)?;
+        self.pos += 2;
+        Some(u16::from_le_bytes([sl[0], sl[1]]))
+    }
+
+    pub fn read_u8(&mut self) -> Option<u8> {
+        let b = *self.data.get(self.pos)?;
+        self.pos += 1;
+        Some(b)
+    }
+
+    pub fn count_nonzero(&mut self) -> u64 {
+        let mut n: u64 = 0;
+        while let Some(b) = self.read_u8() {
+            if b != 0 {
+                n = n.saturating_add(1);
+            }
+        }
+        n
+    }
+}
+
+pub fn classify_pair(a: u8, b: u8) -> u8 {
+    match (a, b) {
+        (0, _) => 0,
+        (1, 2) => 3,
+        _ => 9,
+    }
+}
+
+pub fn is_mut_ref_prefix(raw: &str) -> bool {
+    let t = raw.trim();
+    t.starts_with("&mut ") || t.eq_ignore_ascii_case("mut")
+}
+"#,
+    )
+    .unwrap();
+    let src = std::fs::read_to_string(&rs_path).unwrap();
+
+    // 1. Closed C-like enum `from_wire` & `as_str` (`Self::Variant`) prove VerifiedSafe
+    let r_fw = hunt_function_safety_qfbv(&rs_path, &src, "rust", "FrameKind::from_wire", 8, 4_000)
+        .unwrap();
+    assert!(
+        matches!(r_fw, HuntSafetyOutcome::VerifiedSafe { .. }),
+        "{r_fw:?}"
+    );
+    let r_as =
+        hunt_function_safety_qfbv(&rs_path, &src, "rust", "FrameKind::as_str", 8, 4_000).unwrap();
+    assert!(
+        matches!(r_as, HuntSafetyOutcome::VerifiedSafe { .. }),
+        "{r_as:?}"
+    );
+
+    // 2. Payload enum `PayloadArch` MUST NOT be falsely treated as a closed C-like enum!
+    let r_pa = hunt_function_safety_qfbv(&rs_path, &src, "rust", "PayloadArch::tag", 8, 4_000);
+    assert!(
+        r_pa.is_err(),
+        "payload enum must fail closed as unmodeled, got {r_pa:?}"
+    );
+
+    // 3. `Cursor::read_u16_safe` proves VerifiedSafe; `read_u16_buggy` catches `self.pos + 2` overflow!
+    let r_safe =
+        hunt_function_safety_qfbv(&rs_path, &src, "rust", "Cursor::read_u16_safe", 8, 4_000)
+            .unwrap();
+    assert!(
+        matches!(r_safe, HuntSafetyOutcome::VerifiedSafe { .. }),
+        "{r_safe:?}"
+    );
+
+    let r_bug =
+        hunt_function_safety_qfbv(&rs_path, &src, "rust", "Cursor::read_u16_buggy", 8, 4_000)
+            .unwrap();
+    assert!(
+        matches!(
+            r_bug,
+            HuntSafetyOutcome::BugFound {
+                ref bug_class,
+                ..
+            } if bug_class == "ArithmeticOverflow"
+        ),
+        "expected ArithmeticOverflow on self.pos + 2, got {r_bug:?}"
+    );
+
+    // 4. `while let Some(b) = self.read_u8()`, tuple `match (a, b)`, and `&str` trim/prefix/case
+    let r_wl = hunt_function_safety_qfbv(&rs_path, &src, "rust", "Cursor::count_nonzero", 9, 6_000)
+        .unwrap();
+    assert!(
+        matches!(r_wl, HuntSafetyOutcome::VerifiedSafe { .. }),
+        "{r_wl:?}"
+    );
+
+    let r_tp =
+        hunt_function_safety_qfbv(&rs_path, &src, "rust", "classify_pair", 8, 4_000).unwrap();
+    assert!(
+        matches!(r_tp, HuntSafetyOutcome::VerifiedSafe { .. }),
+        "{r_tp:?}"
+    );
+
+    let r_str =
+        hunt_function_safety_qfbv(&rs_path, &src, "rust", "is_mut_ref_prefix", 8, 6_000).unwrap();
+    assert!(
+        matches!(r_str, HuntSafetyOutcome::VerifiedSafe { .. }),
+        "{r_str:?}"
+    );
+}

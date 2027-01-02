@@ -1030,6 +1030,53 @@ int main(void) {{
     })
 }
 
+/// Discover simple local Rust `pub struct Name { [pub] f: ScalarTy, ... }` definitions so
+/// `cellproof fuzz` can automatically synthesize struct inputs (e.g. `CapRights` in `cspace.rs`).
+fn discover_rust_fuzz_structs(src: &str) -> BTreeMap<String, Vec<(String, String)>> {
+    let mut out = BTreeMap::new();
+    let lines: Vec<&str> = src.lines().collect();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let t = lines[i].trim();
+        let after = t
+            .strip_prefix("pub struct ")
+            .or_else(|| t.strip_prefix("struct "));
+        if let Some(rest) = after {
+            if let Some((nm_raw, _)) = rest.split_once('{') {
+                let sname = nm_raw.trim().to_string();
+                if !sname.is_empty() && !sname.contains('<') {
+                    let mut fields = Vec::new();
+                    let mut ok = true;
+                    i += 1;
+                    while i < lines.len() {
+                        let ft = lines[i].trim();
+                        if ft.starts_with('}') {
+                            break;
+                        }
+                        if ft.is_empty() || ft.starts_with("//") || ft.starts_with('#') {
+                            i += 1;
+                            continue;
+                        }
+                        let clean = ft.trim_start_matches("pub ").trim_end_matches(',').trim();
+                        if let Some((fnm, fty)) = clean.split_once(':') {
+                            fields.push((fnm.trim().to_string(), fty.trim().to_string()));
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if ok && !fields.is_empty() {
+                        out.insert(sname, fields);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 fn run_rust_fuzz(
     runner: &dyn CommandRunner,
     opts: &FuzzOptions,
@@ -1056,9 +1103,10 @@ fn run_rust_fuzz(
 
     let scratch = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
     let target_copy = scratch.path().join("target_mod.rs");
-    let src_bytes =
-        std::fs::read(&opts.entry).map_err(|e| format!("read {}: {e}", opts.entry.display()))?;
-    std::fs::write(&target_copy, src_bytes).map_err(|e| format!("copy Rust target: {e}"))?;
+    let src_text = std::fs::read_to_string(&opts.entry)
+        .map_err(|e| format!("read {}: {e}", opts.entry.display()))?;
+    let local_structs = discover_rust_fuzz_structs(&src_text);
+    std::fs::write(&target_copy, &src_text).map_err(|e| format!("copy Rust target: {e}"))?;
     let driver_rs = scratch.path().join("fuzz_driver.rs");
     let driver_bin = scratch.path().join(if cfg!(windows) {
         "fuzz_driver.exe"
@@ -1093,6 +1141,26 @@ fn run_rust_fuzz(
             ));
             call_args.push(format!("{pn}.clone()"));
             fmt_parts.push(format!("format!(\"{pn}={{:?}}\", {pn})"));
+        } else if (t.starts_with('[') || t.starts_with("&[")) && t.ends_with(']') && t.contains(';')
+        {
+            let is_ref = t.starts_with('&');
+            let inner = t
+                .trim_start_matches('&')
+                .trim_start_matches('[')
+                .trim_end_matches(']');
+            if let Some((elem_s, len_s)) = inner.split_once(';') {
+                let elem = elem_s.trim();
+                let n = len_s.trim();
+                gen_code.push_str(&format!(
+                    "        let {pn}: [{elem}; {n}] = core::array::from_fn(|_| cp_edge_or_rand(&mut st) as {elem});\n"
+                ));
+                if is_ref {
+                    call_args.push(format!("&{pn}"));
+                } else {
+                    call_args.push(pn.clone());
+                }
+                fmt_parts.push(format!("format!(\"{pn}={{:?}}\", {pn})"));
+            }
         } else if t.starts_with("&[") && t.ends_with(']') {
             let elem = t[2..t.len() - 1].trim();
             gen_code.push_str(&format!(
@@ -1100,6 +1168,33 @@ fn run_rust_fuzz(
             ));
             call_args.push(format!("&{pn}_vec"));
             fmt_parts.push(format!("format!(\"{pn}={{:?}}\", {pn}_vec)"));
+        } else if let Some((sname, fields, is_ref)) = {
+            let is_ref = t.starts_with('&');
+            let bare = t.trim_start_matches('&').trim_start_matches("mut ").trim();
+            local_structs
+                .get(bare)
+                .map(|fs| (bare.to_string(), fs.clone(), is_ref))
+        } {
+            let mut field_inits = Vec::new();
+            let mut field_fmts = Vec::new();
+            for (fnm, fty) in &fields {
+                if fty == "bool" {
+                    field_inits.push(format!("{fnm}: (cp_next(&mut st) & 1) != 0"));
+                } else {
+                    field_inits.push(format!("{fnm}: cp_edge_or_rand(&mut st) as {fty}"));
+                }
+                field_fmts.push(format!("format!(\"{pn}.{fnm}={{}}\", {pn}.{fnm})"));
+            }
+            gen_code.push_str(&format!(
+                "        let {pn} = target_mod::{sname} {{ {} }};\n",
+                field_inits.join(", ")
+            ));
+            if is_ref {
+                call_args.push(format!("&{pn}"));
+            } else {
+                call_args.push(pn.clone());
+            }
+            fmt_parts.extend(field_fmts);
         } else if t == "String" || t == "&str" {
             gen_code.push_str(&format!(
                 "        let {pn}_len = (cp_next(&mut st) % 17) as usize;\n        let {pn}_str: String = (0..{pn}_len).map(|_| (b'a' + (cp_next(&mut st) % 26) as u8) as char).collect();\n"
@@ -1903,5 +1998,48 @@ uint64_t sum_ok(const uint8_t *buf, size_t len) {
             rep_bad.counterexample.as_ref().unwrap().failure_kind,
             "RustPanic"
         );
+    }
+
+    #[test]
+    fn fuzz_supports_rust_local_structs_and_fixed_byte_arrays_at_v1() {
+        let runner = LocalSandboxedRunner::new();
+        if !runner.tool_available("rustc") {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let rs_file = tmp.path().join("cap_fuzz.rs");
+        std::fs::write(
+            &rs_file,
+            r#"pub struct CapRights {
+    pub rights: u64,
+    pub badge: u64,
+}
+
+pub fn mix_cap(cap: CapRights, hdr: [u8; 4]) -> u64 {
+    let tag = u32::from_le_bytes(hdr) as u64;
+    (cap.rights & tag) ^ cap.badge
+}
+"#,
+        )
+        .unwrap();
+        let rep = fuzz_source_target(
+            &runner,
+            &FuzzOptions {
+                entry: rs_file,
+                language: Some(String::from("rust")),
+                function: Some(String::from("mix_cap")),
+                contract: None,
+                param_order: Vec::new(),
+                return_type: None,
+                runs: 128,
+                seed: 0xce11_0022,
+                sanitizer: SanitizerMode::Auto,
+                limits: RunnerLimits::default(),
+            },
+        )
+        .unwrap();
+        assert!(rep.ok, "expected Rust struct+array fuzz to pass: {rep:?}");
+        assert_eq!(rep.assurance_level, "V1");
+        assert_eq!(rep.verdict, FuzzVerdict::DynamicPassed);
     }
 }

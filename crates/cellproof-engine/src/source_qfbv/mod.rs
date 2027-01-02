@@ -1042,6 +1042,7 @@ struct SourceFnDef {
     name: String,
     params: Vec<(String, Option<SymType>)>,
     param_specs: Vec<Option<String>>,
+    param_enum_domains: BTreeMap<String, Vec<i128>>,
     ret_type: Option<SymType>,
     ret_spec: Option<String>,
     start_line: u32,
@@ -1122,10 +1123,12 @@ enum Stmt {
 
 #[derive(Clone, Debug)]
 enum MatchPat {
+    Wild,
     Int(i128),
     Bool(bool),
     Range(i128, i128),
     Bytes(Vec<u8>),
+    Tuple(Vec<MatchPat>),
     Adt {
         kind: &'static str,
         bind: Option<String>,
@@ -1139,6 +1142,11 @@ enum SExpr {
     Bool(bool),
     ByteSliceLit(Vec<u8>),
     NullLit,
+    Range {
+        start: Option<Box<SExpr>>,
+        end: Option<Box<SExpr>>,
+        inclusive: bool,
+    },
     Var(String),
     Unary(&'static str, Box<SExpr>),
     Binary(&'static str, Box<SExpr>, Box<SExpr>),
@@ -1196,6 +1204,7 @@ struct Parser<'a> {
     pos: usize,
     lang: SourceLang,
     enums: BTreeMap<String, i128>,
+    closed_enums: BTreeMap<String, Vec<i128>>,
     structs: BTreeMap<String, String>,
     consts: BTreeMap<String, SExpr>,
     current_impl_type: Option<(String, Option<String>)>,
@@ -1318,14 +1327,21 @@ fn parse_closure_functions(
 ) -> Result<BTreeMap<String, SourceFnDef>, String> {
     let mut all_fns = BTreeMap::new();
     let mut all_enums = BTreeMap::new();
+    let mut all_closed_enums = BTreeMap::new();
     let mut all_structs = BTreeMap::new();
     let mut all_consts = BTreeMap::new();
     let entry_canon = std::fs::canonicalize(entry_file).ok();
 
     let (toks, tok_lines) = lex_source_code(src_text, lang)?;
     all_enums.extend(parser::collect_module_enums(&toks, lang));
-    all_structs.extend(parser::collect_module_structs(&toks, lang));
+    all_closed_enums.extend(parser::collect_closed_enums(&toks, lang));
     all_consts.extend(parser::collect_module_consts(&toks, lang));
+    all_structs.extend(parser::collect_module_structs(
+        &toks,
+        lang,
+        &all_closed_enums,
+        &all_consts,
+    ));
 
     let mut sib_lexed: Vec<(String, Vec<Tok>, Vec<u32>)> = Vec::new();
     if entry_file.is_file() {
@@ -1338,8 +1354,14 @@ fn parse_closure_functions(
                 if let Ok(sib_text) = std::fs::read_to_string(&f) {
                     if let Ok((sib_toks, sib_lines)) = lex_source_code(&sib_text, lang) {
                         all_enums.extend(parser::collect_module_enums(&sib_toks, lang));
-                        all_structs.extend(parser::collect_module_structs(&sib_toks, lang));
+                        all_closed_enums.extend(parser::collect_closed_enums(&sib_toks, lang));
                         all_consts.extend(parser::collect_module_consts(&sib_toks, lang));
+                        all_structs.extend(parser::collect_module_structs(
+                            &sib_toks,
+                            lang,
+                            &all_closed_enums,
+                            &all_consts,
+                        ));
                         let stem = f
                             .file_stem()
                             .and_then(|s| s.to_str())
@@ -1358,6 +1380,7 @@ fn parse_closure_functions(
             sib_lines,
             lang,
             all_enums.clone(),
+            all_closed_enums.clone(),
             all_structs.clone(),
             all_consts.clone(),
         );
@@ -1372,8 +1395,15 @@ fn parse_closure_functions(
         }
     }
 
-    let mut parser =
-        Parser::new_with_context(&toks, &tok_lines, lang, all_enums, all_structs, all_consts);
+    let mut parser = Parser::new_with_context(
+        &toks,
+        &tok_lines,
+        lang,
+        all_enums,
+        all_closed_enums,
+        all_structs,
+        all_consts,
+    );
     let entry_fns = parser.parse_module_functions()?;
     for (k, v) in entry_fns {
         all_fns.insert(k, v);
@@ -1595,6 +1625,14 @@ fn scan_stmt_features(
                     scan_expr(e, uses_loops, uses_div, uses_sub);
                 }
             }
+            SExpr::Range { start, end, .. } => {
+                if let Some(s) = start {
+                    scan_expr(s, uses_loops, uses_div, uses_sub);
+                }
+                if let Some(e) = end {
+                    scan_expr(e, uses_loops, uses_div, uses_sub);
+                }
+            }
             SExpr::ExplicitTrap(_) => {}
             SExpr::Match {
                 scrutinee,
@@ -1728,7 +1766,7 @@ pub(crate) fn inspect_source_functions(
     };
 
     let mut out = Vec::new();
-    for def in fns.into_values() {
+    for (map_key, def) in fns {
         let param_names: Vec<String> = def.params.iter().map(|(n, _)| n.clone()).collect();
         let params: Vec<(String, String)> = def
             .params
@@ -1759,7 +1797,7 @@ pub(crate) fn inspect_source_functions(
             &mut uses_sub,
         );
         out.push(SourceFnSummary {
-            name: def.name,
+            name: map_key,
             params,
             return_type,
             exact_ensures_hint,
@@ -2444,6 +2482,37 @@ pub(crate) fn hunt_function_safety_qfbv(
             &mut param_meta,
         )?;
         init_vars.insert(pname.clone(), sym_val);
+    }
+
+    // Constrain closed C-like enum parameters / receiver to their exact legal discriminants.
+    for (path_key, discs) in &target_fn.param_enum_domains {
+        if discs.is_empty() {
+            continue;
+        }
+        let mut parts = path_key.split('.');
+        if let Some(root_name) = parts.next() {
+            let mut cur = init_vars.get(root_name);
+            for seg in parts {
+                cur = match cur {
+                    Some(SymVal::Struct(m)) => m.get(seg),
+                    _ => None,
+                };
+            }
+            if let Some(SymVal::Int { bv, ty }) = cur {
+                let mask = if ty.width >= 128 {
+                    u128::MAX
+                } else {
+                    (1u128 << ty.width) - 1
+                };
+                let mut valid = LIT_FALSE;
+                for &d in discs {
+                    let c = solver.bv_const((d as u128) & mask, ty.width);
+                    let eq = solver.bv_eq(bv, &c);
+                    valid = solver.or(valid, eq);
+                }
+                extra_preconds.push(valid);
+            }
+        }
     }
 
     let mut env = ExecEnv {

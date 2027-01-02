@@ -34,6 +34,10 @@ fn expr_may_return(expr: &SExpr) -> bool {
                 || start.as_deref().is_some_and(expr_may_return)
                 || end.as_deref().is_some_and(expr_may_return)
         }
+        SExpr::Range { start, end, .. } => {
+            start.as_deref().is_some_and(expr_may_return)
+                || end.as_deref().is_some_and(expr_may_return)
+        }
         SExpr::ExplicitTrap(_) => false,
         SExpr::FieldAccess { base, .. } => expr_may_return(base),
         SExpr::StructLit(fields) => fields.iter().any(|(_, e)| expr_may_return(e)),
@@ -158,6 +162,14 @@ fn collect_assigned_vars_expr(expr: &SExpr, out: &mut BTreeSet<String>) {
             base, start, end, ..
         } => {
             collect_assigned_vars_expr(base, out);
+            if let Some(s) = start {
+                collect_assigned_vars_expr(s, out);
+            }
+            if let Some(e) = end {
+                collect_assigned_vars_expr(e, out);
+            }
+        }
+        SExpr::Range { start, end, .. } => {
             if let Some(s) = start {
                 collect_assigned_vars_expr(s, out);
             }
@@ -874,6 +886,19 @@ impl<'a> SymExec<'a> {
         bind_out: &mut Option<(String, SymVal)>,
     ) -> Result<i32, String> {
         match (scr_val, pat) {
+            (_, MatchPat::Wild) => Ok(LIT_TRUE),
+            (SymVal::Struct(fields), MatchPat::Tuple(subpats)) => {
+                let mut acc = LIT_TRUE;
+                for (idx, sp) in subpats.iter().enumerate() {
+                    let key = idx.to_string();
+                    let fv = fields
+                        .get(&key)
+                        .ok_or_else(|| format!("tuple scrutinee missing element .{idx}"))?;
+                    let m = self.match_single_pat(fv, sp, bind_out)?;
+                    acc = self.solver.and(acc, m);
+                }
+                Ok(acc)
+            }
             (SymVal::Bool(b), MatchPat::Bool(pb)) => Ok(if *pb { *b } else { -*b }),
             (SymVal::Slice { .. } | SymVal::Array(_), MatchPat::Bytes(bs)) => {
                 let u8_ty = SymType::fixed(8, false);
@@ -1084,6 +1109,9 @@ impl<'a> SymExec<'a> {
                     len_bv: self.solver.bv_const(bs.len() as u128, 64),
                 })
             }
+            SExpr::Range { .. } => Err(String::from(
+                "standalone range expressions are only supported inside slice.get(...)",
+            )),
             SExpr::Var(name) => env
                 .vars
                 .get(name)
@@ -1911,6 +1939,99 @@ impl<'a> SymExec<'a> {
                             return Ok(SymVal::Struct(m));
                         }
                         ("get", 1) => {
+                            if let SExpr::Range {
+                                start,
+                                end,
+                                inclusive,
+                            } = &args[0]
+                            {
+                                let start_bv = if let Some(se) = start {
+                                    let sv =
+                                        self.eval_expr(se, env, path, Some(len_ty), call_depth)?;
+                                    let SymVal::Int { bv, ty } = sv else {
+                                        return Err(String::from("slice range start must be int"));
+                                    };
+                                    let SymVal::Int { bv: casted, .. } =
+                                        self.cast_val(&SymVal::Int { bv, ty }, len_ty)?
+                                    else {
+                                        unreachable!()
+                                    };
+                                    casted
+                                } else {
+                                    self.solver.bv_const(0, len_ty.width)
+                                };
+                                let mut inc_ok = LIT_TRUE;
+                                let end_bv = if let Some(ee) = end {
+                                    let ev =
+                                        self.eval_expr(ee, env, path, Some(len_ty), call_depth)?;
+                                    let SymVal::Int { bv, ty } = ev else {
+                                        return Err(String::from("slice range end must be int"));
+                                    };
+                                    let SymVal::Int { bv: mut casted, .. } =
+                                        self.cast_val(&SymVal::Int { bv, ty }, len_ty)?
+                                    else {
+                                        unreachable!()
+                                    };
+                                    if *inclusive {
+                                        let max_v = self.solver.bv_const(
+                                            if len_ty.width >= 64 {
+                                                u64::MAX as u128
+                                            } else {
+                                                (1u128 << len_ty.width) - 1
+                                            },
+                                            len_ty.width,
+                                        );
+                                        let is_max = self.solver.bv_eq(&casted, &max_v);
+                                        inc_ok = -is_max;
+                                        let one = self.solver.bv_const(1, len_ty.width);
+                                        casted = self.solver.bv_add(&casted, &one);
+                                    }
+                                    casted
+                                } else {
+                                    len_bv.clone()
+                                };
+                                let start_le_end = if len_ty.signed {
+                                    self.solver.bv_sle(&start_bv, &end_bv)
+                                } else {
+                                    self.solver.bv_ule(&start_bv, &end_bv)
+                                };
+                                let end_le_len = if len_ty.signed {
+                                    self.solver.bv_sle(&end_bv, &len_bv)
+                                } else {
+                                    self.solver.bv_ule(&end_bv, &len_bv)
+                                };
+                                let bounds_ok = self.solver.and(start_le_end, end_le_len);
+                                let ok_lit = self.solver.and(inc_ok, bounds_ok);
+                                let raw_len = self.solver.bv_sub(&end_bv, &start_bv);
+                                let zero_len = self.solver.bv_const(0, len_ty.width);
+                                let new_len = self.solver.bv_ite(ok_lit, &raw_len, &zero_len);
+                                let cap = elems.len();
+                                let mut new_elems = Vec::with_capacity(cap);
+                                if cap > 0 {
+                                    for k in 0..cap {
+                                        let k_bv = self.solver.bv_const(k as u128, len_ty.width);
+                                        let src_idx = self.solver.bv_add(&start_bv, &k_bv);
+                                        let mut acc = elems[0].clone();
+                                        for (j, elem) in elems.iter().enumerate().skip(1) {
+                                            let j_bv =
+                                                self.solver.bv_const(j as u128, len_ty.width);
+                                            let is_j = self.solver.bv_eq(&src_idx, &j_bv);
+                                            acc = self.mux_val(is_j, elem, &acc)?;
+                                        }
+                                        new_elems.push(acc);
+                                    }
+                                }
+                                let mut m = BTreeMap::new();
+                                m.insert(String::from("is_some"), SymVal::Bool(ok_lit));
+                                m.insert(
+                                    String::from("value"),
+                                    SymVal::Slice {
+                                        elems: new_elems,
+                                        len_bv: new_len,
+                                    },
+                                );
+                                return Ok(SymVal::Struct(m));
+                            }
                             if elems.is_empty() {
                                 return Ok(make_option_none());
                             }
@@ -1947,6 +2068,269 @@ impl<'a> SymExec<'a> {
                             let mut m = BTreeMap::new();
                             m.insert(String::from("is_some"), SymVal::Bool(lt_len));
                             m.insert(String::from("value"), acc);
+                            return Ok(SymVal::Struct(m));
+                        }
+                        ("to_ascii_lowercase" | "to_ascii_uppercase", 0) => {
+                            let lower = method == "to_ascii_lowercase";
+                            let mut out_elems = Vec::with_capacity(elems.len());
+                            for el in elems {
+                                let SymVal::Int { bv, ty } = el else {
+                                    return Err(format!(
+                                        "slice.{method}() requires u8 byte elements"
+                                    ));
+                                };
+                                let lo_c = self.solver.bv_const(
+                                    u128::from(if lower { b'A' } else { b'a' }),
+                                    ty.width,
+                                );
+                                let hi_c = self.solver.bv_const(
+                                    u128::from(if lower { b'Z' } else { b'z' }),
+                                    ty.width,
+                                );
+                                let ge = self.solver.bv_ule(&lo_c, &bv);
+                                let le = self.solver.bv_ule(&bv, &hi_c);
+                                let in_r = self.solver.and(ge, le);
+                                let d = self.solver.bv_const(32, ty.width);
+                                let mapped = if lower {
+                                    self.solver.bv_add(&bv, &d)
+                                } else {
+                                    self.solver.bv_sub(&bv, &d)
+                                };
+                                out_elems.push(SymVal::Int {
+                                    bv: self.solver.bv_ite(in_r, &mapped, &bv),
+                                    ty,
+                                });
+                            }
+                            return Ok(SymVal::Slice {
+                                elems: out_elems,
+                                len_bv,
+                            });
+                        }
+                        ("trim_start" | "trim_end" | "trim", 0) => {
+                            let is_ws = |solver: &mut BvSolver, bv: &Bv| -> i32 {
+                                let mut acc = LIT_FALSE;
+                                for ws in [b' ', b'\t', b'\n', 0x0c, b'\r'] {
+                                    let c = solver.bv_const(u128::from(ws), bv.width());
+                                    let eq = solver.bv_eq(bv, &c);
+                                    acc = solver.or(acc, eq);
+                                }
+                                acc
+                            };
+                            let cap = elems.len();
+                            for el in &elems {
+                                if !matches!(el, SymVal::Int { .. }) {
+                                    return Err(format!("slice.{method}() requires byte slice"));
+                                }
+                            }
+                            let mut cur_start = self.solver.bv_const(0, len_ty.width);
+                            let mut cur_end = len_bv.clone();
+                            let one = self.solver.bv_const(1, len_ty.width);
+                            if method == "trim_start" || method == "trim" {
+                                let mut still = LIT_TRUE;
+                                for (k, el) in elems.iter().enumerate() {
+                                    let SymVal::Int { bv, .. } = el else {
+                                        unreachable!()
+                                    };
+                                    let k_bv = self.solver.bv_const(k as u128, len_ty.width);
+                                    let in_b = self.solver.bv_ult(&k_bv, &cur_end);
+                                    let ws = is_ws(self.solver, bv);
+                                    let in_ws = self.solver.and(in_b, ws);
+                                    let step = self.solver.and(still, in_ws);
+                                    still = step;
+                                    let next_s = self.solver.bv_add(&cur_start, &one);
+                                    cur_start = self.solver.bv_ite(step, &next_s, &cur_start);
+                                }
+                            }
+                            if method == "trim_end" || method == "trim" {
+                                for _ in 0..cap {
+                                    let non_empty = self.solver.bv_ult(&cur_start, &cur_end);
+                                    let last_idx = self.solver.bv_sub(&cur_end, &one);
+                                    let mut last_bv = match &elems[0] {
+                                        SymVal::Int { bv, .. } => bv.clone(),
+                                        _ => unreachable!(),
+                                    };
+                                    for (j, el) in elems.iter().enumerate().skip(1) {
+                                        let SymVal::Int { bv, .. } = el else {
+                                            unreachable!()
+                                        };
+                                        let j_bv = self.solver.bv_const(j as u128, len_ty.width);
+                                        let is_j = self.solver.bv_eq(&last_idx, &j_bv);
+                                        last_bv = self.solver.bv_ite(is_j, bv, &last_bv);
+                                    }
+                                    let ws = is_ws(self.solver, &last_bv);
+                                    let step = self.solver.and(non_empty, ws);
+                                    cur_end = self.solver.bv_ite(step, &last_idx, &cur_end);
+                                }
+                            }
+                            let new_len = self.solver.bv_sub(&cur_end, &cur_start);
+                            let mut new_elems = Vec::with_capacity(cap);
+                            if cap > 0 {
+                                for k in 0..cap {
+                                    let k_bv = self.solver.bv_const(k as u128, len_ty.width);
+                                    let src_idx = self.solver.bv_add(&cur_start, &k_bv);
+                                    let mut acc = elems[0].clone();
+                                    for (j, el) in elems.iter().enumerate().skip(1) {
+                                        let j_bv = self.solver.bv_const(j as u128, len_ty.width);
+                                        let is_j = self.solver.bv_eq(&src_idx, &j_bv);
+                                        acc = self.mux_val(is_j, el, &acc)?;
+                                    }
+                                    new_elems.push(acc);
+                                }
+                            }
+                            return Ok(SymVal::Slice {
+                                elems: new_elems,
+                                len_bv: new_len,
+                            });
+                        }
+                        ("eq_ignore_ascii_case", 1) => {
+                            let rhs_v = self.eval_expr(&args[0], env, path, None, call_depth)?;
+                            let lower_slice =
+                                |solver: &mut BvSolver, v: &SymVal| -> Result<SymVal, String> {
+                                    let (els, lb) = match v {
+                                        SymVal::Array(e) => {
+                                            (e.as_slice(), solver.bv_const(e.len() as u128, 64))
+                                        }
+                                        SymVal::Slice {
+                                            elems: e,
+                                            len_bv: l,
+                                        } => (e.as_slice(), l.clone()),
+                                        _ => {
+                                            return Err(String::from(
+                                                "eq_ignore_ascii_case requires slice",
+                                            ))
+                                        }
+                                    };
+                                    let mut out = Vec::with_capacity(els.len());
+                                    for el in els {
+                                        let SymVal::Int { bv, ty } = el else {
+                                            return Err(String::from(
+                                                "eq_ignore_ascii_case requires u8",
+                                            ));
+                                        };
+                                        let ca = solver.bv_const(u128::from(b'A'), ty.width);
+                                        let cz = solver.bv_const(u128::from(b'Z'), ty.width);
+                                        let ge_a = solver.bv_ule(&ca, bv);
+                                        let le_z = solver.bv_ule(bv, &cz);
+                                        let is_up = solver.and(ge_a, le_z);
+                                        let d = solver.bv_const(32, ty.width);
+                                        let lo = solver.bv_add(bv, &d);
+                                        out.push(SymVal::Int {
+                                            bv: solver.bv_ite(is_up, &lo, bv),
+                                            ty: *ty,
+                                        });
+                                    }
+                                    Ok(SymVal::Slice {
+                                        elems: out,
+                                        len_bv: lb,
+                                    })
+                                };
+                            let l_lo = lower_slice(self.solver, &SymVal::Slice { elems, len_bv })?;
+                            let r_lo = lower_slice(self.solver, &rhs_v)?;
+                            return Ok(SymVal::Bool(self.eval_slice_eq(&l_lo, &r_lo)?));
+                        }
+                        ("starts_with" | "ends_with" | "strip_prefix" | "strip_suffix", 1) => {
+                            let needle_v = self.eval_expr(&args[0], env, path, None, call_depth)?;
+                            let (n_elems, n_len) = match needle_v {
+                                SymVal::Array(e) => {
+                                    let lb = self.solver.bv_const(e.len() as u128, len_ty.width);
+                                    (e, lb)
+                                }
+                                SymVal::Slice {
+                                    elems: e,
+                                    len_bv: l,
+                                } => {
+                                    let lb = if l.width() == len_ty.width {
+                                        l
+                                    } else if l.width() < len_ty.width {
+                                        self.solver.bv_zero_extend(&l, len_ty.width - l.width())
+                                    } else {
+                                        self.solver.bv_extract(&l, len_ty.width - 1, 0)
+                                    };
+                                    (e, lb)
+                                }
+                                _ => {
+                                    return Err(format!(
+                                        "slice.{method}() requires slice/string argument"
+                                    ));
+                                }
+                            };
+                            if n_elems.len() > elems.len() {
+                                return Err(format!(
+                                    "slice.{method}() needle length ({}) exceeds symbolic slice max_len ({})",
+                                    n_elems.len(),
+                                    elems.len()
+                                ));
+                            }
+                            let is_prefix = method == "starts_with" || method == "strip_prefix";
+                            let len_ok = self.solver.bv_ule(&n_len, &len_bv);
+                            let mut matched = len_ok;
+                            let base_off = if is_prefix {
+                                self.solver.bv_const(0, len_ty.width)
+                            } else {
+                                self.solver.bv_sub(&len_bv, &n_len)
+                            };
+                            for (k, nel) in n_elems.iter().enumerate() {
+                                let SymVal::Int { bv: nbv, .. } = nel else {
+                                    return Err(format!("slice.{method}() requires scalar bytes"));
+                                };
+                                let k_bv = self.solver.bv_const(k as u128, len_ty.width);
+                                let active_k = self.solver.bv_ult(&k_bv, &n_len);
+                                let idx = self.solver.bv_add(&base_off, &k_bv);
+                                let mut h_bv = match &elems[0] {
+                                    SymVal::Int { bv, .. } => bv.clone(),
+                                    _ => {
+                                        return Err(format!(
+                                            "slice.{method}() requires scalar bytes"
+                                        ))
+                                    }
+                                };
+                                for (j, hel) in elems.iter().enumerate().skip(1) {
+                                    let SymVal::Int { bv, .. } = hel else {
+                                        return Err(format!(
+                                            "slice.{method}() requires scalar bytes"
+                                        ));
+                                    };
+                                    let j_bv = self.solver.bv_const(j as u128, len_ty.width);
+                                    let is_j = self.solver.bv_eq(&idx, &j_bv);
+                                    h_bv = self.solver.bv_ite(is_j, bv, &h_bv);
+                                }
+                                let eq = self.solver.bv_eq(&h_bv, nbv);
+                                let imp = self.solver.or(-active_k, eq);
+                                matched = self.solver.and(matched, imp);
+                            }
+                            if method == "starts_with" || method == "ends_with" {
+                                return Ok(SymVal::Bool(matched));
+                            }
+                            let rem_len = self.solver.bv_sub(&len_bv, &n_len);
+                            let zero_l = self.solver.bv_const(0, len_ty.width);
+                            let out_len = self.solver.bv_ite(matched, &rem_len, &zero_l);
+                            let cap = elems.len();
+                            let out_elems = if is_prefix && cap > 0 {
+                                let mut shifted = Vec::with_capacity(cap);
+                                for k in 0..cap {
+                                    let k_bv = self.solver.bv_const(k as u128, len_ty.width);
+                                    let src_idx = self.solver.bv_add(&n_len, &k_bv);
+                                    let mut acc = elems[0].clone();
+                                    for (j, el) in elems.iter().enumerate().skip(1) {
+                                        let j_bv = self.solver.bv_const(j as u128, len_ty.width);
+                                        let is_j = self.solver.bv_eq(&src_idx, &j_bv);
+                                        acc = self.mux_val(is_j, el, &acc)?;
+                                    }
+                                    shifted.push(acc);
+                                }
+                                shifted
+                            } else {
+                                elems
+                            };
+                            let mut m = BTreeMap::new();
+                            m.insert(String::from("is_some"), SymVal::Bool(matched));
+                            m.insert(
+                                String::from("value"),
+                                SymVal::Slice {
+                                    elems: out_elems,
+                                    len_bv: out_len,
+                                },
+                            );
                             return Ok(SymVal::Struct(m));
                         }
                         _ => return Err(format!("unsupported array/slice method '.{method}'")),
@@ -1994,6 +2378,25 @@ impl<'a> SymExec<'a> {
                             );
                             self.active_calls.pop();
                             body_res?;
+                            // Propagate `&mut self` mutations back to caller receiver variable
+                            if let SExpr::Var(recv_var) = recv.as_ref() {
+                                if helper
+                                    .param_specs
+                                    .first()
+                                    .and_then(|s| s.as_deref())
+                                    .is_some_and(is_mutable_param_type)
+                                {
+                                    if let Some(updated_self) =
+                                        child_env.vars.get(&helper.params[0].0)
+                                    {
+                                        if let Some(prev_self) = env.vars.get(recv_var).cloned() {
+                                            let merged =
+                                                self.mux_val(live, updated_self, &prev_self)?;
+                                            env.vars.insert(recv_var.clone(), merged);
+                                        }
+                                    }
+                                }
+                            }
                             let ret = child_env.ret_val.ok_or_else(|| {
                                 format!("method '{method}' did not return a value")
                             })?;
@@ -2227,6 +2630,34 @@ impl<'a> SymExec<'a> {
                                 bv: self.solver.bv_ite(is_lo, &uppered, &a),
                                 ty,
                             })
+                        }
+                        "to_le_bytes" | "to_be_bytes" => {
+                            if ty.width % 8 != 0 || ty.math_unbounded {
+                                return Err(format!("method '.{method}' requires fixed integer"));
+                            }
+                            let nbytes = ty.width / 8;
+                            let u8_ty = SymType::fixed(8, false);
+                            let mut out = Vec::with_capacity(nbytes);
+                            if method == "to_le_bytes" {
+                                for b in 0..nbytes {
+                                    out.push(SymVal::Int {
+                                        bv: Bv {
+                                            bits: a.bits[b * 8..(b + 1) * 8].to_vec(),
+                                        },
+                                        ty: u8_ty,
+                                    });
+                                }
+                            } else {
+                                for b in (0..nbytes).rev() {
+                                    out.push(SymVal::Int {
+                                        bv: Bv {
+                                            bits: a.bits[b * 8..(b + 1) * 8].to_vec(),
+                                        },
+                                        ty: u8_ty,
+                                    });
+                                }
+                            }
+                            Ok(SymVal::Array(out))
                         }
                         other => Err(format!("unsupported 0-arg method '.{other}'")),
                     };
@@ -2649,6 +3080,93 @@ impl<'a> SymExec<'a> {
                             }
                             _ => Err(String::from("len() requires array or slice")),
                         };
+                    }
+                    (
+                        "u16::from_le_bytes" | "u16::from_be_bytes" | "u32::from_le_bytes"
+                        | "u32::from_be_bytes" | "u64::from_le_bytes" | "u64::from_be_bytes"
+                        | "i16::from_le_bytes" | "i16::from_be_bytes" | "i32::from_le_bytes"
+                        | "i32::from_be_bytes" | "i64::from_le_bytes" | "i64::from_be_bytes",
+                        1,
+                    ) => {
+                        let (ty_name, m_name) = name.split_once("::").unwrap();
+                        let target_ty = SymType::parse(ty_name, self.lang)
+                            .ok_or_else(|| format!("unsupported endian target '{ty_name}'"))?;
+                        let need = target_ty.width / 8;
+                        let av = self.eval_expr(&args[0], env, path, None, call_depth)?;
+                        let elems = match av {
+                            SymVal::Array(e) if e.len() == need => e,
+                            _ => {
+                                return Err(format!("{name}() requires fixed [u8; {need}] array"));
+                            }
+                        };
+                        let is_le = m_name == "from_le_bytes";
+                        let mut bits = Vec::with_capacity(target_ty.width);
+                        if is_le {
+                            for el in &elems {
+                                let SymVal::Int { bv, .. } = el else {
+                                    return Err(format!("{name}() requires u8 elements"));
+                                };
+                                if bv.width() < 8 {
+                                    return Err(format!("{name}() requires 8-bit bytes"));
+                                }
+                                bits.extend_from_slice(&bv.bits[..8]);
+                            }
+                        } else {
+                            for el in elems.iter().rev() {
+                                let SymVal::Int { bv, .. } = el else {
+                                    return Err(format!("{name}() requires u8 elements"));
+                                };
+                                if bv.width() < 8 {
+                                    return Err(format!("{name}() requires 8-bit bytes"));
+                                }
+                                bits.extend_from_slice(&bv.bits[..8]);
+                            }
+                        }
+                        return Ok(SymVal::Int {
+                            bv: Bv { bits },
+                            ty: target_ty,
+                        });
+                    }
+                    (
+                        "u8::try_from" | "u16::try_from" | "u32::try_from" | "u64::try_from"
+                        | "usize::try_from" | "i8::try_from" | "i16::try_from" | "i32::try_from"
+                        | "i64::try_from" | "isize::try_from",
+                        1,
+                    ) => {
+                        let target_name = name.split("::").next().unwrap_or("u64");
+                        let target_ty =
+                            SymType::parse(target_name, self.lang).ok_or_else(|| {
+                                format!("unsupported try_from target '{target_name}'")
+                            })?;
+                        let av = self.eval_expr(&args[0], env, path, None, call_depth)?;
+                        let SymVal::Int { bv, ty } = av else {
+                            return Err(format!("{name}() requires integer"));
+                        };
+                        let (lo_b, hi_b) = type_bounds(&target_name.to_ascii_lowercase())
+                            .ok_or_else(|| format!("no bounds for '{target_name}'"))?;
+                        let w = bv.width().max(target_ty.width) + 2;
+                        let wide_v = if ty.signed {
+                            self.solver.bv_sign_extend(&bv, w - bv.width())
+                        } else {
+                            self.solver.bv_zero_extend(&bv, w - bv.width())
+                        };
+                        let lo_c = self.solver.bv_const_i128(lo_b, w);
+                        let hi_c = self.solver.bv_const_i128(hi_b, w);
+                        let ge = self.solver.bv_sle(&lo_c, &wide_v);
+                        let le = self.solver.bv_sle(&wide_v, &hi_c);
+                        let fits = self.solver.and(ge, le);
+                        let casted = self.cast_val(&SymVal::Int { bv, ty }, target_ty)?;
+                        let mut m = BTreeMap::new();
+                        m.insert(String::from("is_ok"), SymVal::Bool(fits));
+                        m.insert(String::from("value"), casted);
+                        m.insert(
+                            String::from("err"),
+                            SymVal::Int {
+                                bv: self.solver.bv_const(1, 8),
+                                ty: SymType::fixed(8, false),
+                            },
+                        );
+                        return Ok(SymVal::Struct(m));
                     }
                     (
                         "u8::from" | "u16::from" | "u32::from" | "u64::from" | "usize::from"
