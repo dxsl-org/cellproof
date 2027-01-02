@@ -235,16 +235,6 @@ fn is_result_struct(v: &SymVal) -> bool {
     matches!(v, SymVal::Struct(m) if m.len() == 3 && m.contains_key("is_ok") && m.contains_key("value") && m.contains_key("err"))
 }
 
-fn is_none_sentinel(v: &SymVal) -> bool {
-    matches!(
-        v,
-        SymVal::Struct(m)
-            if m.len() == 2
-                && matches!(m.get("is_some"), Some(SymVal::Bool(b)) if *b == LIT_FALSE)
-                && matches!(m.get("value"), Some(SymVal::Uninit))
-    )
-}
-
 fn zero_symval_like(solver: &BvSolver, template: &SymVal) -> SymVal {
     match template {
         SymVal::Bool(_) => SymVal::Bool(LIT_FALSE),
@@ -1038,11 +1028,27 @@ fn lex_source_code(raw_src: &str, lang: SourceLang) -> Result<(Vec<Tok>, Vec<u32
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
+struct TaggedEnumInfo {
+    total_variants: usize,
+    unit_variants: BTreeMap<String, usize>,
+    payload_variants: BTreeMap<String, (usize, SymType)>,
+    payload_spec: String,
+    payload_ty: SymType,
+}
+
+#[derive(Clone, Debug)]
+enum ParamDomain {
+    ClosedDiscs(Vec<i128>),
+    TaggedCanonical { total: usize, unit_tags: Vec<usize> },
+}
+
+#[derive(Clone, Debug)]
 struct SourceFnDef {
     name: String,
     params: Vec<(String, Option<SymType>)>,
     param_specs: Vec<Option<String>>,
-    param_enum_domains: BTreeMap<String, Vec<i128>>,
+    param_domains: BTreeMap<String, ParamDomain>,
+    str_param_paths: Vec<String>,
     ret_type: Option<SymType>,
     ret_spec: Option<String>,
     start_line: u32,
@@ -1084,11 +1090,22 @@ enum Stmt {
         else_body: Vec<Stmt>,
     },
     IfLet {
-        kind: &'static str,
-        bind: Option<String>,
+        pat: MatchPat,
         scrutinee: SExpr,
         then_body: Vec<Stmt>,
         else_body: Vec<Stmt>,
+    },
+    LetElse {
+        pat: MatchPat,
+        scrutinee: SExpr,
+        else_body: Vec<Stmt>,
+    },
+    CopyFromSlice {
+        name: String,
+        start: Option<SExpr>,
+        end: Option<SExpr>,
+        inclusive: bool,
+        src: SExpr,
     },
     While {
         cond: SExpr,
@@ -1106,7 +1123,9 @@ enum Stmt {
         body: Vec<Stmt>,
     },
     ForEach {
+        idx_var: Option<String>,
         var: String,
+        skip: Option<SExpr>,
         iter: SExpr,
         body: Vec<Stmt>,
     },
@@ -1124,6 +1143,7 @@ enum Stmt {
 #[derive(Clone, Debug)]
 enum MatchPat {
     Wild,
+    Bind(String),
     Int(i128),
     Bool(bool),
     Range(i128, i128),
@@ -1134,12 +1154,17 @@ enum MatchPat {
         bind: Option<String>,
         subpat: Option<Box<MatchPat>>,
     },
+    TaggedEnum {
+        tag: usize,
+        subpat: Option<Box<MatchPat>>,
+    },
 }
 
 #[derive(Clone, Debug)]
 enum SExpr {
     Int(u128, Option<SymType>),
     Bool(bool),
+    SymbolicBool,
     ByteSliceLit(Vec<u8>),
     NullLit,
     Range {
@@ -1193,9 +1218,14 @@ enum SExpr {
     TupleLit(Vec<SExpr>),
     Match {
         scrutinee: Box<SExpr>,
-        arms: Vec<(Vec<MatchPat>, SExpr)>,
+        arms: Vec<(Vec<MatchPat>, Option<SExpr>, SExpr)>,
         default_arm: Option<Box<SExpr>>,
     },
+    Closure {
+        params: Vec<String>,
+        body: Box<SExpr>,
+    },
+    FnRef(String),
 }
 
 struct Parser<'a> {
@@ -1205,7 +1235,11 @@ struct Parser<'a> {
     lang: SourceLang,
     enums: BTreeMap<String, i128>,
     closed_enums: BTreeMap<String, Vec<i128>>,
+    tagged_enums: BTreeMap<String, TaggedEnumInfo>,
     structs: BTreeMap<String, String>,
+    tuple_structs: BTreeMap<String, usize>,
+    struct_domains: BTreeMap<String, Vec<(String, ParamDomain)>>,
+    struct_str_fields: BTreeMap<String, Vec<String>>,
     consts: BTreeMap<String, SExpr>,
     current_impl_type: Option<(String, Option<String>)>,
 }
@@ -1328,20 +1362,37 @@ fn parse_closure_functions(
     let mut all_fns = BTreeMap::new();
     let mut all_enums = BTreeMap::new();
     let mut all_closed_enums = BTreeMap::new();
+    let mut all_tagged_enums = BTreeMap::new();
     let mut all_structs = BTreeMap::new();
+    let mut all_tuple_structs = BTreeMap::new();
+    let mut all_struct_domains = BTreeMap::new();
+    let mut all_struct_str_fields = BTreeMap::new();
     let mut all_consts = BTreeMap::new();
     let entry_canon = std::fs::canonicalize(entry_file).ok();
 
     let (toks, tok_lines) = lex_source_code(src_text, lang)?;
     all_enums.extend(parser::collect_module_enums(&toks, lang));
     all_closed_enums.extend(parser::collect_closed_enums(&toks, lang));
+    all_tagged_enums.extend(parser::collect_tagged_enums(&toks, lang));
+    for (ename, info) in &all_tagged_enums {
+        all_structs.insert(
+            ename.clone(),
+            format!("{{ __tag: u8, __payload: {} }}", info.payload_spec),
+        );
+    }
     all_consts.extend(parser::collect_module_consts(&toks, lang));
-    all_structs.extend(parser::collect_module_structs(
+    let collected = parser::collect_module_structs(
         &toks,
         lang,
         &all_closed_enums,
+        &all_tagged_enums,
         &all_consts,
-    ));
+        &all_structs,
+    );
+    all_structs.extend(collected.structs);
+    all_tuple_structs.extend(collected.tuple_structs);
+    all_struct_domains.extend(collected.struct_domains);
+    all_struct_str_fields.extend(collected.struct_str_fields);
 
     let mut sib_lexed: Vec<(String, Vec<Tok>, Vec<u32>)> = Vec::new();
     if entry_file.is_file() {
@@ -1355,13 +1406,26 @@ fn parse_closure_functions(
                     if let Ok((sib_toks, sib_lines)) = lex_source_code(&sib_text, lang) {
                         all_enums.extend(parser::collect_module_enums(&sib_toks, lang));
                         all_closed_enums.extend(parser::collect_closed_enums(&sib_toks, lang));
+                        all_tagged_enums.extend(parser::collect_tagged_enums(&sib_toks, lang));
+                        for (ename, info) in &all_tagged_enums {
+                            all_structs.insert(
+                                ename.clone(),
+                                format!("{{ __tag: u8, __payload: {} }}", info.payload_spec),
+                            );
+                        }
                         all_consts.extend(parser::collect_module_consts(&sib_toks, lang));
-                        all_structs.extend(parser::collect_module_structs(
+                        let sib_col = parser::collect_module_structs(
                             &sib_toks,
                             lang,
                             &all_closed_enums,
+                            &all_tagged_enums,
                             &all_consts,
-                        ));
+                            &all_structs,
+                        );
+                        all_structs.extend(sib_col.structs);
+                        all_tuple_structs.extend(sib_col.tuple_structs);
+                        all_struct_domains.extend(sib_col.struct_domains);
+                        all_struct_str_fields.extend(sib_col.struct_str_fields);
                         let stem = f
                             .file_stem()
                             .and_then(|s| s.to_str())
@@ -1381,7 +1445,11 @@ fn parse_closure_functions(
             lang,
             all_enums.clone(),
             all_closed_enums.clone(),
+            all_tagged_enums.clone(),
             all_structs.clone(),
+            all_tuple_structs.clone(),
+            all_struct_domains.clone(),
+            all_struct_str_fields.clone(),
             all_consts.clone(),
         );
         if let Ok(sib_fns) = sib_parser.parse_module_functions() {
@@ -1401,7 +1469,11 @@ fn parse_closure_functions(
         lang,
         all_enums,
         all_closed_enums,
+        all_tagged_enums,
         all_structs,
+        all_tuple_structs,
+        all_struct_domains,
+        all_struct_str_fields,
         all_consts,
     );
     let entry_fns = parser.parse_module_functions()?;
@@ -1509,7 +1581,7 @@ fn stmts_to_ensures_hint(stmts: &[Stmt], params: &[String]) -> Option<String> {
                 let _ = sexpr_to_spec_str(scrutinee, params)?;
                 let mut clauses = Vec::new();
                 let mut negs = Vec::new();
-                for (pats, arm_e) in arms {
+                for (pats, _, arm_e) in arms {
                     let av = sexpr_to_spec_str(arm_e, params)?;
                     let pcond = Parser::pat_cond_expr(scrutinee, pats);
                     let pc_s = sexpr_to_spec_str(&pcond, params)?;
@@ -1640,7 +1712,10 @@ fn scan_stmt_features(
                 default_arm,
             } => {
                 scan_expr(scrutinee, uses_loops, uses_div, uses_sub);
-                for (_, ae) in arms {
+                for (_, guard, ae) in arms {
+                    if let Some(ge) = guard {
+                        scan_expr(ge, uses_loops, uses_div, uses_sub);
+                    }
                     scan_expr(ae, uses_loops, uses_div, uses_sub);
                 }
                 if let Some(de) = default_arm {
@@ -1660,11 +1735,16 @@ fn scan_stmt_features(
                     scan_expr(e, uses_loops, uses_div, uses_sub);
                 }
             }
+            SExpr::Closure { body, .. } => {
+                scan_expr(body, uses_loops, uses_div, uses_sub);
+            }
             SExpr::Int(_, _)
             | SExpr::Bool(_)
+            | SExpr::SymbolicBool
             | SExpr::ByteSliceLit(_)
             | SExpr::NullLit
-            | SExpr::Var(_) => {}
+            | SExpr::Var(_)
+            | SExpr::FnRef(_) => {}
         }
     }
     for s in stmts {
@@ -1693,8 +1773,13 @@ fn scan_stmt_features(
                 }
                 scan_stmt_features(body, uses_loops, uses_div, uses_sub);
             }
-            Stmt::ForEach { iter, body, .. } => {
+            Stmt::ForEach {
+                skip, iter, body, ..
+            } => {
                 *uses_loops = true;
+                if let Some(sk) = skip {
+                    scan_expr(sk, uses_loops, uses_div, uses_sub);
+                }
                 scan_expr(iter, uses_loops, uses_div, uses_sub);
                 scan_stmt_features(body, uses_loops, uses_div, uses_sub);
             }
@@ -1716,6 +1801,25 @@ fn scan_stmt_features(
                 scan_expr(scrutinee, uses_loops, uses_div, uses_sub);
                 scan_stmt_features(then_body, uses_loops, uses_div, uses_sub);
                 scan_stmt_features(else_body, uses_loops, uses_div, uses_sub);
+            }
+            Stmt::LetElse {
+                scrutinee,
+                else_body,
+                ..
+            } => {
+                scan_expr(scrutinee, uses_loops, uses_div, uses_sub);
+                scan_stmt_features(else_body, uses_loops, uses_div, uses_sub);
+            }
+            Stmt::CopyFromSlice {
+                start, end, src, ..
+            } => {
+                if let Some(s) = start {
+                    scan_expr(s, uses_loops, uses_div, uses_sub);
+                }
+                if let Some(e) = end {
+                    scan_expr(e, uses_loops, uses_div, uses_sub);
+                }
+                scan_expr(src, uses_loops, uses_div, uses_sub);
             }
             Stmt::Let { init, .. }
             | Stmt::LetTuple { init, .. }
@@ -2484,21 +2588,32 @@ pub(crate) fn hunt_function_safety_qfbv(
         init_vars.insert(pname.clone(), sym_val);
     }
 
-    // Constrain closed C-like enum parameters / receiver to their exact legal discriminants.
-    for (path_key, discs) in &target_fn.param_enum_domains {
-        if discs.is_empty() {
-            continue;
-        }
-        let mut parts = path_key.split('.');
-        if let Some(root_name) = parts.next() {
-            let mut cur = init_vars.get(root_name);
-            for seg in parts {
-                cur = match cur {
-                    Some(SymVal::Struct(m)) => m.get(seg),
-                    _ => None,
-                };
+    fn apply_domain_at_segments(
+        solver: &mut BvSolver,
+        cur: &SymVal,
+        segs: &[&str],
+        domain: &ParamDomain,
+        extra_preconds: &mut Vec<i32>,
+    ) {
+        if let Some((&head, rest)) = segs.split_first() {
+            if head == "*" {
+                match cur {
+                    SymVal::Slice { elems, .. } | SymVal::Array(elems) => {
+                        for el in elems {
+                            apply_domain_at_segments(solver, el, rest, domain, extra_preconds);
+                        }
+                    }
+                    _ => {}
+                }
+            } else if let SymVal::Struct(m) = cur {
+                if let Some(next) = m.get(head) {
+                    apply_domain_at_segments(solver, next, rest, domain, extra_preconds);
+                }
             }
-            if let Some(SymVal::Int { bv, ty }) = cur {
+            return;
+        }
+        match (cur, domain) {
+            (SymVal::Int { bv, ty }, ParamDomain::ClosedDiscs(discs)) if !discs.is_empty() => {
                 let mask = if ty.width >= 128 {
                     u128::MAX
                 } else {
@@ -2512,8 +2627,249 @@ pub(crate) fn hunt_function_safety_qfbv(
                 }
                 extra_preconds.push(valid);
             }
+            (SymVal::Struct(fields), ParamDomain::TaggedCanonical { total, unit_tags })
+                if *total > 0 =>
+            {
+                if let (
+                    Some(SymVal::Int { bv: tag_bv, .. }),
+                    Some(SymVal::Int { bv: pay_bv, .. }),
+                ) = (fields.get("__tag"), fields.get("__payload"))
+                {
+                    let tot_c = solver.bv_const(*total as u128, tag_bv.width());
+                    let tag_lt = solver.bv_ult(tag_bv, &tot_c);
+                    extra_preconds.push(tag_lt);
+                    let zero_p = solver.bv_const(0, pay_bv.width());
+                    let pay_zero = solver.bv_eq(pay_bv, &zero_p);
+                    for &ut in unit_tags {
+                        let ut_c = solver.bv_const(ut as u128, tag_bv.width());
+                        let is_ut = solver.bv_eq(tag_bv, &ut_c);
+                        let imp = solver.or(-is_ut, pay_zero);
+                        extra_preconds.push(imp);
+                    }
+                }
+            }
+            _ => {}
         }
     }
+
+    // Constrain closed C-like enum and canonical tagged-enum parameters / struct fields / slice elements.
+    for (path_key, domain) in &target_fn.param_domains {
+        let segs: Vec<&str> = path_key.split('.').collect();
+        if let Some((&root_name, rest)) = segs.split_first() {
+            if let Some(root_val) = init_vars.get(root_name) {
+                apply_domain_at_segments(&mut solver, root_val, rest, domain, &mut extra_preconds);
+            }
+        }
+    }
+
+    fn expr_uses_chars(
+        e: &SExpr,
+        fns: &BTreeMap<String, SourceFnDef>,
+        seen: &mut std::collections::BTreeSet<String>,
+    ) -> bool {
+        match e {
+            SExpr::MethodCall { recv, method, args } => {
+                if method == "chars" {
+                    return true;
+                }
+                if let Some(callee) = fns.get(method) {
+                    if seen.insert(method.clone()) && stmts_use_chars(&callee.body, fns, seen) {
+                        return true;
+                    }
+                }
+                expr_uses_chars(recv, fns, seen)
+                    || args.iter().any(|a| expr_uses_chars(a, fns, seen))
+            }
+            SExpr::Call { name, args } => {
+                if let Some(callee) = fns.get(name) {
+                    if seen.insert(name.clone()) && stmts_use_chars(&callee.body, fns, seen) {
+                        return true;
+                    }
+                }
+                args.iter().any(|a| expr_uses_chars(a, fns, seen))
+            }
+            SExpr::Unary(_, x)
+            | SExpr::Cast(x, _)
+            | SExpr::ArrayRepeat(x, _)
+            | SExpr::Try(x)
+            | SExpr::EarlyReturn(x)
+            | SExpr::FieldAccess { base: x, .. }
+            | SExpr::Closure { body: x, .. } => expr_uses_chars(x, fns, seen),
+            SExpr::Binary(_, l, r) | SExpr::Orelse(l, r) | SExpr::Index { base: l, index: r } => {
+                expr_uses_chars(l, fns, seen) || expr_uses_chars(r, fns, seen)
+            }
+            SExpr::Ternary {
+                cond,
+                then_e,
+                else_e,
+            } => {
+                expr_uses_chars(cond, fns, seen)
+                    || expr_uses_chars(then_e, fns, seen)
+                    || expr_uses_chars(else_e, fns, seen)
+            }
+            SExpr::Block { stmts, tail } => {
+                stmts_use_chars(stmts, fns, seen)
+                    || tail
+                        .as_deref()
+                        .is_some_and(|t| expr_uses_chars(t, fns, seen))
+            }
+            SExpr::Subslice {
+                base, start, end, ..
+            } => {
+                expr_uses_chars(base, fns, seen)
+                    || start
+                        .as_deref()
+                        .is_some_and(|s| expr_uses_chars(s, fns, seen))
+                    || end
+                        .as_deref()
+                        .is_some_and(|s| expr_uses_chars(s, fns, seen))
+            }
+            SExpr::Range { start, end, .. } => {
+                start
+                    .as_deref()
+                    .is_some_and(|s| expr_uses_chars(s, fns, seen))
+                    || end
+                        .as_deref()
+                        .is_some_and(|s| expr_uses_chars(s, fns, seen))
+            }
+            SExpr::ArrayLit(xs) | SExpr::TupleLit(xs) => {
+                xs.iter().any(|x| expr_uses_chars(x, fns, seen))
+            }
+            SExpr::StructLit(fs) => fs.iter().any(|(_, x)| expr_uses_chars(x, fns, seen)),
+            SExpr::Match {
+                scrutinee,
+                arms,
+                default_arm,
+            } => {
+                expr_uses_chars(scrutinee, fns, seen)
+                    || arms.iter().any(|(_, g, a)| {
+                        g.as_ref().is_some_and(|ge| expr_uses_chars(ge, fns, seen))
+                            || expr_uses_chars(a, fns, seen)
+                    })
+                    || default_arm
+                        .as_deref()
+                        .is_some_and(|d| expr_uses_chars(d, fns, seen))
+            }
+            _ => false,
+        }
+    }
+    fn stmts_use_chars(
+        stmts: &[Stmt],
+        fns: &BTreeMap<String, SourceFnDef>,
+        seen: &mut std::collections::BTreeSet<String>,
+    ) -> bool {
+        stmts.iter().any(|s| match s {
+            Stmt::Let { init, .. }
+            | Stmt::LetTuple { init, .. }
+            | Stmt::Assign { rhs: init, .. }
+            | Stmt::FieldAssign { rhs: init, .. }
+            | Stmt::Assert(init)
+            | Stmt::LoopInvariant(init)
+            | Stmt::LoopDecreases(init)
+            | Stmt::Expr(init)
+            | Stmt::Return(init)
+            | Stmt::TailExpr(init) => expr_uses_chars(init, fns, seen),
+            Stmt::IndexAssign { index, rhs, .. } => {
+                expr_uses_chars(index, fns, seen) || expr_uses_chars(rhs, fns, seen)
+            }
+            Stmt::CopyFromSlice {
+                start, end, src, ..
+            } => {
+                start
+                    .as_ref()
+                    .is_some_and(|x| expr_uses_chars(x, fns, seen))
+                    || end.as_ref().is_some_and(|x| expr_uses_chars(x, fns, seen))
+                    || expr_uses_chars(src, fns, seen)
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                expr_uses_chars(cond, fns, seen)
+                    || stmts_use_chars(then_body, fns, seen)
+                    || stmts_use_chars(else_body, fns, seen)
+            }
+            Stmt::IfLet {
+                scrutinee,
+                then_body,
+                else_body,
+                ..
+            } => {
+                expr_uses_chars(scrutinee, fns, seen)
+                    || stmts_use_chars(then_body, fns, seen)
+                    || stmts_use_chars(else_body, fns, seen)
+            }
+            Stmt::LetElse {
+                scrutinee,
+                else_body,
+                ..
+            } => expr_uses_chars(scrutinee, fns, seen) || stmts_use_chars(else_body, fns, seen),
+            Stmt::While { cond, body } => {
+                expr_uses_chars(cond, fns, seen) || stmts_use_chars(body, fns, seen)
+            }
+            Stmt::Loop { body } => stmts_use_chars(body, fns, seen),
+            Stmt::ForRange {
+                start,
+                end,
+                step,
+                body,
+                ..
+            } => {
+                expr_uses_chars(start, fns, seen)
+                    || expr_uses_chars(end, fns, seen)
+                    || step.as_ref().is_some_and(|x| expr_uses_chars(x, fns, seen))
+                    || stmts_use_chars(body, fns, seen)
+            }
+            Stmt::ForEach {
+                skip, iter, body, ..
+            } => {
+                skip.as_ref().is_some_and(|x| expr_uses_chars(x, fns, seen))
+                    || expr_uses_chars(iter, fns, seen)
+                    || stmts_use_chars(body, fns, seen)
+            }
+            Stmt::Line(_) | Stmt::Break | Stmt::Continue | Stmt::Noop => false,
+        })
+    }
+
+    // Demand-driven RFC-3629 UTF-8 precondition on `&str` inputs ONLY when `.chars()` is invoked
+    // (when `.chars()` is not used, unconstrained `[u8; <= 16]` is a faster, 100% sound over-approximation).
+    if !target_fn.str_param_paths.is_empty() {
+        let mut seen = std::collections::BTreeSet::new();
+        seen.insert(String::from(fn_name));
+        if stmts_use_chars(&target_fn.body, &fns, &mut seen) {
+            for str_path in &target_fn.str_param_paths {
+                let mut parts = str_path.split('.');
+                if let Some(root_name) = parts.next() {
+                    let mut cur = init_vars.get(root_name);
+                    for seg in parts {
+                        cur = match cur {
+                            Some(SymVal::Struct(m)) => m.get(seg),
+                            _ => None,
+                        };
+                    }
+                    if let Some(SymVal::Slice { elems, len_bv }) = cur {
+                        if let Ok(utf8_ok) = exec::eval_utf8_valid_lit(&mut solver, elems, len_bv) {
+                            extra_preconds.push(utf8_ok);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn max_symval_slice_cap(v: &SymVal) -> usize {
+        match v {
+            SymVal::Slice { elems, .. } => elems.len(),
+            SymVal::Struct(fields) => fields.values().map(max_symval_slice_cap).max().unwrap_or(0),
+            _ => 0,
+        }
+    }
+    let max_slice_cap = init_vars
+        .values()
+        .map(max_symval_slice_cap)
+        .max()
+        .unwrap_or(0);
 
     let mut env = ExecEnv {
         vars: init_vars,
@@ -2524,7 +2880,14 @@ pub(crate) fn hunt_function_safety_qfbv(
     };
 
     let empty_callees = BTreeMap::new();
-    let unwind = (unwind_limit as usize).clamp(1, MAX_SOURCE_UNROLL);
+    let min_slice_unwind = if max_slice_cap > 0 {
+        max_slice_cap + 1
+    } else {
+        0
+    };
+    let unwind = (unwind_limit as usize)
+        .max(min_slice_unwind)
+        .clamp(1, MAX_SOURCE_UNROLL);
     let (safety_fail, safety_sites, unwind_fail, envelope_overflow) = {
         let mut exec = SymExec {
             solver: &mut solver,
@@ -2560,7 +2923,7 @@ pub(crate) fn hunt_function_safety_qfbv(
         match solver.solve_with_assumptions(
             &[safety_fail],
             DEFAULT_MAX_CONFLICTS,
-            timeout_ms.min(8_000),
+            timeout_ms.min(10_000),
             None,
         ) {
             SatOutcome::Sat(model) => {
@@ -2628,7 +2991,7 @@ pub(crate) fn hunt_function_safety_qfbv(
                 match solver.solve_with_assumptions(
                     &[incomplete],
                     DEFAULT_MAX_CONFLICTS,
-                    timeout_ms.min(4_000),
+                    timeout_ms.min(6_000),
                     None,
                 ) {
                     SatOutcome::Unsat => {

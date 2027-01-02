@@ -436,16 +436,20 @@ pub struct ExtractedBinaryFunction<'a> {
 }
 
 fn read_u16_le(buf: &[u8], off: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(buf.get(off..off + 2)?.try_into().ok()?))
+    let end = off.checked_add(2)?;
+    Some(u16::from_le_bytes(buf.get(off..end)?.try_into().ok()?))
 }
 fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(buf.get(off..off + 4)?.try_into().ok()?))
+    let end = off.checked_add(4)?;
+    Some(u32::from_le_bytes(buf.get(off..end)?.try_into().ok()?))
 }
 fn read_u64_le(buf: &[u8], off: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(buf.get(off..off + 8)?.try_into().ok()?))
+    let end = off.checked_add(8)?;
+    Some(u64::from_le_bytes(buf.get(off..end)?.try_into().ok()?))
 }
 fn read_u32_be(buf: &[u8], off: usize) -> Option<u32> {
-    Some(u32::from_be_bytes(buf.get(off..off + 4)?.try_into().ok()?))
+    let end = off.checked_add(4)?;
+    Some(u32::from_be_bytes(buf.get(off..end)?.try_into().ok()?))
 }
 
 fn read_cstr(buf: &[u8], off: usize) -> Option<String> {

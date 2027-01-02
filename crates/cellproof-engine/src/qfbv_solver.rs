@@ -43,8 +43,7 @@ struct Lit(u32);
 impl Lit {
     #[inline]
     fn from_signed(s: i32) -> Self {
-        debug_assert!(s != 0);
-        let var = s.unsigned_abs() - 1;
+        let var = s.unsigned_abs().saturating_sub(1);
         let sign = u32::from(s < 0);
         Self((var << 1) | sign)
     }
@@ -76,7 +75,8 @@ impl Lit {
 
     #[inline]
     fn to_signed(self) -> i32 {
-        let v = (self.var() + 1) as i32;
+        let capped = self.var().min((i32::MAX as usize) - 1);
+        let v = (capped + 1) as i32;
         if self.is_neg() {
             -v
         } else {

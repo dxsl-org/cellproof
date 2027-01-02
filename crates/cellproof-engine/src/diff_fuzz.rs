@@ -56,19 +56,26 @@ impl SplitMix64 {
     }
 
     fn next_usize(&mut self, bound: usize) -> usize {
+        if bound == 0 {
+            return 0;
+        }
         (self.next_u64() as usize) % bound
     }
 
     fn next_edge_or_rand(&mut self, width: usize) -> u64 {
-        let mask = width_mask(width);
-        let sign_bit = 1u64 << (width - 1);
+        if width == 0 {
+            return 0;
+        }
+        let w = width.min(64);
+        let mask = width_mask(w);
+        let sign_bit = 1u64 << (w - 1);
         match self.next_usize(10) {
             0 => 0,
             1 => 1,
             2 => mask,
             3 => sign_bit,
             4 => sign_bit.wrapping_sub(1) & mask,
-            5 => (1u64 << (self.next_usize(width))) & mask,
+            5 => (1u64 << (self.next_usize(w))) & mask,
             _ => self.next_u64() & mask,
         }
     }
@@ -85,11 +92,18 @@ fn width_mask(width: usize) -> u64 {
 
 #[inline]
 fn sign_extend_to_i128(v: u64, width: usize) -> i128 {
-    let m = width_mask(width);
+    if width == 0 {
+        return 0;
+    }
+    let w = width.min(64);
+    if w == 64 {
+        return (v as i64) as i128;
+    }
+    let m = width_mask(w);
     let u = v & m;
-    let sign = 1u64 << (width - 1);
+    let sign = 1u64 << (w - 1);
     if (u & sign) != 0 {
-        (u as i128) - (1i128 << width)
+        (u as i128) - (1i128 << w)
     } else {
         u as i128
     }

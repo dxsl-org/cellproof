@@ -316,47 +316,241 @@ pub(super) fn collect_closed_enums(toks: &[Tok], lang: SourceLang) -> BTreeMap<S
     out
 }
 
+/// Collect Rust algebraic `enum`s where every variant is either a unit variant or a
+/// single-scalar tuple variant (`enum BinaryArch { X86_64, Aarch64, Riscv64, Unknown(u32) }`)
+/// and at least one variant carries a scalar payload.
+pub(super) fn collect_tagged_enums(
+    toks: &[Tok],
+    lang: SourceLang,
+) -> BTreeMap<String, TaggedEnumInfo> {
+    let mut out = BTreeMap::new();
+    if lang != SourceLang::Rust {
+        return out;
+    }
+    let n = toks.len();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < n {
+        match &toks[i] {
+            Tok::Sym("{") => {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            Tok::Sym("}") => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if depth > 0 {
+            i += 1;
+            continue;
+        }
+        if matches!(&toks[i], Tok::Ident(w) if w == "enum") {
+            let mut k = i + 1;
+            if let Some(Tok::Ident(ename)) = toks.get(k).cloned() {
+                k += 1;
+                if matches!(toks.get(k), Some(Tok::Sym("{"))) {
+                    k += 1;
+                    let mut unit_variants = BTreeMap::new();
+                    let mut payload_variants = BTreeMap::new();
+                    let mut total = 0usize;
+                    let mut ok = true;
+                    while k < n && !matches!(toks.get(k), Some(Tok::Sym("}"))) {
+                        if matches!(toks.get(k), Some(Tok::Sym("#")))
+                            && matches!(toks.get(k + 1), Some(Tok::Sym("[")))
+                        {
+                            k += 2;
+                            let mut bd = 1usize;
+                            while k < n && bd > 0 {
+                                match toks.get(k) {
+                                    Some(Tok::Sym("[")) => bd += 1,
+                                    Some(Tok::Sym("]")) => bd -= 1,
+                                    _ => {}
+                                }
+                                k += 1;
+                            }
+                            continue;
+                        }
+                        let Some(Tok::Ident(vname)) = toks.get(k).cloned() else {
+                            ok = false;
+                            break;
+                        };
+                        k += 1;
+                        if matches!(toks.get(k), Some(Tok::Sym("("))) {
+                            k += 1;
+                            let pty_opt = match toks.get(k) {
+                                Some(Tok::Ident(tw)) => SymType::parse(tw, lang)
+                                    .filter(|t| !t.is_bool && !t.math_unbounded),
+                                _ => None,
+                            };
+                            if let Some(pty) = pty_opt {
+                                k += 1;
+                                if matches!(toks.get(k), Some(Tok::Sym(","))) {
+                                    k += 1;
+                                }
+                                if matches!(toks.get(k), Some(Tok::Sym(")"))) {
+                                    k += 1;
+                                    payload_variants.insert(vname, (total, pty));
+                                    total += 1;
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        } else if matches!(toks.get(k), Some(Tok::Sym("{" | "="))) {
+                            ok = false;
+                            break;
+                        } else {
+                            unit_variants.insert(vname, total);
+                            total += 1;
+                        }
+                        if matches!(toks.get(k), Some(Tok::Sym(","))) {
+                            k += 1;
+                        }
+                    }
+                    if ok && !payload_variants.is_empty() && total <= 32 {
+                        let mut max_w = 0usize;
+                        let mut any_signed = false;
+                        let mut all_same = true;
+                        let mut first_ty: Option<SymType> = None;
+                        for (_, ty) in payload_variants.values() {
+                            max_w = max_w.max(ty.width);
+                            any_signed |= ty.signed;
+                            if let Some(ft) = first_ty {
+                                if ft != *ty {
+                                    all_same = false;
+                                }
+                            } else {
+                                first_ty = Some(*ty);
+                            }
+                        }
+                        let payload_ty = if all_same {
+                            first_ty.unwrap_or_else(|| SymType::fixed(64, false))
+                        } else {
+                            SymType::fixed(max_w.max(64), any_signed)
+                        };
+                        out.insert(
+                            ename,
+                            TaggedEnumInfo {
+                                total_variants: total,
+                                unit_variants,
+                                payload_variants,
+                                payload_spec: String::from(payload_ty.to_spec_str()),
+                                payload_ty,
+                            },
+                        );
+                    }
+                    i = k;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+pub(super) struct CollectedStructs {
+    pub structs: BTreeMap<String, String>,
+    pub tuple_structs: BTreeMap<String, usize>,
+    pub struct_domains: BTreeMap<String, Vec<(String, ParamDomain)>>,
+    pub struct_str_fields: BTreeMap<String, Vec<String>>,
+}
+
 /// Pre-scan top-level `struct` / `interface` definitions across Rust, Zig, C, C++, and TypeScript
-/// so `source_qfbv` and `cellproof hunt` automatically understand local struct parameter/return types.
+/// (including Rust tuple structs like `struct Lit(u32);`) so `source_qfbv` and `cellproof hunt`
+/// automatically understand local struct parameter/return types, enum field domains, and `&str` fields.
 pub(super) fn collect_module_structs(
     toks: &[Tok],
     lang: SourceLang,
     closed_enums: &BTreeMap<String, Vec<i128>>,
+    tagged_enums: &BTreeMap<String, TaggedEnumInfo>,
     consts: &BTreeMap<String, SExpr>,
-) -> BTreeMap<String, String> {
-    let mut structs = BTreeMap::new();
+    preexisting_structs: &BTreeMap<String, String>,
+) -> CollectedStructs {
+    let mut structs = preexisting_structs.clone();
+    let mut tuple_structs = BTreeMap::new();
+    let mut struct_domains: BTreeMap<String, Vec<(String, ParamDomain)>> = BTreeMap::new();
+    let mut struct_str_fields: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let n = toks.len();
     let mut i = 0usize;
     let mut depth = 0usize;
 
-    let parse_simple_field_ty = |toks: &[Tok],
-                                 pos: &mut usize,
-                                 known_structs: &BTreeMap<String, String>|
-     -> Option<String> {
-        let save = *pos;
-        if lang == SourceLang::Rust && matches!(toks.get(*pos), Some(Tok::Sym("&"))) {
-            *pos += 1;
-            if matches!(toks.get(*pos), Some(Tok::Lifetime(_))) {
+    let parse_simple_field_ty =
+        |toks: &[Tok],
+         pos: &mut usize,
+         known_structs: &BTreeMap<String, String>|
+         -> Option<(String, Option<ParamDomain>, bool, Option<String>)> {
+            let save = *pos;
+            if lang == SourceLang::Rust && matches!(toks.get(*pos), Some(Tok::Sym("&"))) {
                 *pos += 1;
+                if matches!(toks.get(*pos), Some(Tok::Lifetime(_))) {
+                    *pos += 1;
+                }
+                let is_mut = matches!(toks.get(*pos), Some(Tok::Ident(w)) if w == "mut");
+                if is_mut {
+                    *pos += 1;
+                }
+                if !is_mut && matches!(toks.get(*pos), Some(Tok::Ident(w)) if w == "str") {
+                    *pos += 1;
+                    return Some((String::from("[u8; <= 16]"), None, true, None));
+                }
+                if matches!(toks.get(*pos), Some(Tok::Sym("["))) {
+                    *pos += 1;
+                    if let Some(Tok::Ident(et)) = toks.get(*pos) {
+                        if let Some(ety) = SymType::parse(et, lang) {
+                            *pos += 1;
+                            if matches!(toks.get(*pos), Some(Tok::Sym("]"))) {
+                                *pos += 1;
+                                let pfx = if is_mut { "&mut " } else { "&" };
+                                return Some((
+                                    format!("{pfx}[{}]", ety.to_spec_str()),
+                                    None,
+                                    false,
+                                    None,
+                                ));
+                            }
+                            if matches!(toks.get(*pos), Some(Tok::Sym(";"))) {
+                                *pos += 1;
+                                let len_opt = match toks.get(*pos) {
+                                    Some(&Tok::Int(v, _)) => usize::try_from(v).ok(),
+                                    Some(Tok::Ident(cn)) => match consts.get(cn) {
+                                        Some(SExpr::Int(v, _)) => usize::try_from(*v).ok(),
+                                        _ => None,
+                                    },
+                                    _ => None,
+                                };
+                                if let Some(len) = len_opt.filter(|&l| l <= MAX_ARRAY_LEN) {
+                                    *pos += 1;
+                                    if matches!(toks.get(*pos), Some(Tok::Sym("]"))) {
+                                        *pos += 1;
+                                        let pfx = if is_mut { "&mut " } else { "&" };
+                                        return Some((
+                                            format!("{pfx}[{}; {len}]", ety.to_spec_str()),
+                                            None,
+                                            false,
+                                            None,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                *pos = save;
+                return None;
             }
-            let is_mut = matches!(toks.get(*pos), Some(Tok::Ident(w)) if w == "mut");
-            if is_mut {
-                *pos += 1;
-            }
-            if !is_mut && matches!(toks.get(*pos), Some(Tok::Ident(w)) if w == "str") {
-                *pos += 1;
-                return Some(String::from("[u8; <= 16]"));
-            }
-            if matches!(toks.get(*pos), Some(Tok::Sym("["))) {
+            if lang == SourceLang::Rust && matches!(toks.get(*pos), Some(Tok::Sym("["))) {
                 *pos += 1;
                 if let Some(Tok::Ident(et)) = toks.get(*pos) {
                     if let Some(ety) = SymType::parse(et, lang) {
                         *pos += 1;
-                        if matches!(toks.get(*pos), Some(Tok::Sym("]"))) {
-                            *pos += 1;
-                            let pfx = if is_mut { "&mut " } else { "&" };
-                            return Some(format!("{pfx}[{}]", ety.to_spec_str()));
-                        }
                         if matches!(toks.get(*pos), Some(Tok::Sym(";"))) {
                             *pos += 1;
                             let len_opt = match toks.get(*pos) {
@@ -371,108 +565,102 @@ pub(super) fn collect_module_structs(
                                 *pos += 1;
                                 if matches!(toks.get(*pos), Some(Tok::Sym("]"))) {
                                     *pos += 1;
-                                    let pfx = if is_mut { "&mut " } else { "&" };
-                                    return Some(format!("{pfx}[{}; {len}]", ety.to_spec_str()));
+                                    return Some((
+                                        format!("[{}; {len}]", ety.to_spec_str()),
+                                        None,
+                                        false,
+                                        None,
+                                    ));
                                 }
                             }
                         }
                     }
                 }
+                *pos = save;
+                return None;
             }
-            *pos = save;
-            return None;
-        }
-        if lang == SourceLang::Rust && matches!(toks.get(*pos), Some(Tok::Sym("["))) {
-            *pos += 1;
-            if let Some(Tok::Ident(et)) = toks.get(*pos) {
-                if let Some(ety) = SymType::parse(et, lang) {
+            if let Some(Tok::Ident(w)) = toks.get(*pos) {
+                if let Some(discs) = closed_enums.get(w) {
                     *pos += 1;
-                    if matches!(toks.get(*pos), Some(Tok::Sym(";"))) {
-                        *pos += 1;
-                        let len_opt = match toks.get(*pos) {
-                            Some(&Tok::Int(v, _)) => usize::try_from(v).ok(),
-                            Some(Tok::Ident(cn)) => match consts.get(cn) {
-                                Some(SExpr::Int(v, _)) => usize::try_from(*v).ok(),
-                                _ => None,
-                            },
-                            _ => None,
-                        };
-                        if let Some(len) = len_opt.filter(|&l| l <= MAX_ARRAY_LEN) {
-                            *pos += 1;
-                            if matches!(toks.get(*pos), Some(Tok::Sym("]"))) {
-                                *pos += 1;
-                                return Some(format!("[{}; {len}]", ety.to_spec_str()));
-                            }
-                        }
-                    }
+                    return Some((
+                        String::from("i64"),
+                        Some(ParamDomain::ClosedDiscs(discs.clone())),
+                        false,
+                        None,
+                    ));
+                }
+                if let Some(info) = tagged_enums.get(w) {
+                    *pos += 1;
+                    return Some((
+                        format!("{{ __tag: u8, __payload: {} }}", info.payload_spec),
+                        Some(ParamDomain::TaggedCanonical {
+                            total: info.total_variants,
+                            unit_tags: info.unit_variants.values().copied().collect(),
+                        }),
+                        false,
+                        None,
+                    ));
+                }
+                if let Some(st_spec) = known_structs.get(w) {
+                    let s_ref = w.clone();
+                    *pos += 1;
+                    return Some((st_spec.clone(), None, false, Some(s_ref)));
                 }
             }
-            *pos = save;
-            return None;
-        }
-        if let Some(Tok::Ident(w)) = toks.get(*pos) {
-            if closed_enums.contains_key(w) {
-                *pos += 1;
-                return Some(String::from("i64"));
+            let mut words = Vec::new();
+            while let Some(Tok::Ident(w)) = toks.get(*pos) {
+                if matches!(
+                    w.as_str(),
+                    "const"
+                        | "unsigned"
+                        | "signed"
+                        | "long"
+                        | "short"
+                        | "int"
+                        | "char"
+                        | "bool"
+                        | "boolean"
+                        | "bigint"
+                        | "SafeInt53"
+                        | "u8"
+                        | "u16"
+                        | "u32"
+                        | "u64"
+                        | "usize"
+                        | "i8"
+                        | "i16"
+                        | "i32"
+                        | "i64"
+                        | "isize"
+                        | "uint8_t"
+                        | "uint16_t"
+                        | "uint32_t"
+                        | "uint64_t"
+                        | "int8_t"
+                        | "int16_t"
+                        | "int32_t"
+                        | "int64_t"
+                        | "size_t"
+                        | "ssize_t"
+                        | "_Bool"
+                ) {
+                    words.push(w.as_str());
+                    *pos += 1;
+                } else {
+                    break;
+                }
             }
-            if let Some(st_spec) = known_structs.get(w) {
-                *pos += 1;
-                return Some(st_spec.clone());
+            if words.is_empty() {
+                *pos = save;
+                return None;
             }
-        }
-        let mut words = Vec::new();
-        while let Some(Tok::Ident(w)) = toks.get(*pos) {
-            if matches!(
-                w.as_str(),
-                "const"
-                    | "unsigned"
-                    | "signed"
-                    | "long"
-                    | "short"
-                    | "int"
-                    | "char"
-                    | "bool"
-                    | "boolean"
-                    | "bigint"
-                    | "SafeInt53"
-                    | "u8"
-                    | "u16"
-                    | "u32"
-                    | "u64"
-                    | "usize"
-                    | "i8"
-                    | "i16"
-                    | "i32"
-                    | "i64"
-                    | "isize"
-                    | "uint8_t"
-                    | "uint16_t"
-                    | "uint32_t"
-                    | "uint64_t"
-                    | "int8_t"
-                    | "int16_t"
-                    | "int32_t"
-                    | "int64_t"
-                    | "size_t"
-                    | "ssize_t"
-                    | "_Bool"
-            ) {
-                words.push(w.as_str());
-                *pos += 1;
-            } else {
-                break;
+            let joined = words.join(" ");
+            if lang == SourceLang::Rust && joined == "char" {
+                return Some((String::from("u32"), None, false, None));
             }
-        }
-        if words.is_empty() {
-            *pos = save;
-            return None;
-        }
-        let joined = words.join(" ");
-        if lang == SourceLang::Rust && joined == "char" {
-            return Some(String::from("u32"));
-        }
-        SymType::parse(&joined, lang).map(|t| String::from(t.to_spec_str()))
-    };
+            SymType::parse(&joined, lang)
+                .map(|t| (String::from(t.to_spec_str()), None, false, None))
+        };
 
     while i < n {
         match &toks[i] {
@@ -493,7 +681,7 @@ pub(super) fn collect_module_structs(
             continue;
         }
 
-        // Rust: `struct Name[<'a>] { [pub] f: T, ... }`
+        // Rust: `struct Name[<'a>] { [pub] f: T, ... }` OR tuple struct `struct Name[<'a>]([pub] T0, ...);`
         if lang == SourceLang::Rust && matches!(&toks[i], Tok::Ident(w) if w == "struct") {
             let mut k = i + 1;
             if let Some(Tok::Ident(sname)) = toks.get(k).cloned() {
@@ -515,9 +703,74 @@ pub(super) fn collect_module_structs(
                         k += 1;
                     }
                 }
+                if lifetimes_only && matches!(toks.get(k), Some(Tok::Sym("("))) {
+                    k += 1;
+                    let mut fields = Vec::new();
+                    let mut doms = Vec::new();
+                    let mut str_fs = Vec::new();
+                    let mut ok = true;
+                    let mut fidx = 0usize;
+                    while k < n && !matches!(toks.get(k), Some(Tok::Sym(")"))) {
+                        if matches!(toks.get(k), Some(Tok::Ident(w)) if w == "pub") {
+                            k += 1;
+                            if matches!(toks.get(k), Some(Tok::Sym("("))) {
+                                while k < n && !matches!(toks.get(k), Some(Tok::Sym(")"))) {
+                                    k += 1;
+                                }
+                                k += 1;
+                            }
+                        }
+                        if let Some((fty, fdom, is_str, nested_s)) =
+                            parse_simple_field_ty(toks, &mut k, &structs)
+                        {
+                            let fname = fidx.to_string();
+                            fields.push(format!("{fname}: {fty}"));
+                            if let Some(d) = fdom {
+                                doms.push((fname.clone(), d));
+                            }
+                            if is_str {
+                                str_fs.push(fname.clone());
+                            }
+                            if let Some(ns) = nested_s {
+                                if let Some(sub_d) = struct_domains.get(&ns) {
+                                    for (sp, sd) in sub_d {
+                                        doms.push((format!("{fname}.{sp}"), sd.clone()));
+                                    }
+                                }
+                                if let Some(sub_s) = struct_str_fields.get(&ns) {
+                                    for sp in sub_s {
+                                        str_fs.push(format!("{fname}.{sp}"));
+                                    }
+                                }
+                            }
+                            fidx += 1;
+                            if matches!(toks.get(k), Some(Tok::Sym(","))) {
+                                k += 1;
+                            }
+                            continue;
+                        }
+                        ok = false;
+                        break;
+                    }
+                    if ok && fidx > 0 && matches!(toks.get(k), Some(Tok::Sym(")"))) {
+                        k += 1;
+                        structs.insert(sname.clone(), format!("{{ {} }}", fields.join(", ")));
+                        tuple_structs.insert(sname.clone(), fidx);
+                        if !doms.is_empty() {
+                            struct_domains.insert(sname.clone(), doms);
+                        }
+                        if !str_fs.is_empty() {
+                            struct_str_fields.insert(sname, str_fs);
+                        }
+                    }
+                    i = k;
+                    continue;
+                }
                 if lifetimes_only && matches!(toks.get(k), Some(Tok::Sym("{"))) {
                     k += 1;
                     let mut fields = Vec::new();
+                    let mut doms = Vec::new();
+                    let mut str_fs = Vec::new();
                     let mut ok = true;
                     while k < n && !matches!(toks.get(k), Some(Tok::Sym("}"))) {
                         if matches!(toks.get(k), Some(Tok::Sym("#")))
@@ -548,8 +801,28 @@ pub(super) fn collect_module_structs(
                             k += 1;
                             if matches!(toks.get(k), Some(Tok::Sym(":"))) {
                                 k += 1;
-                                if let Some(fty) = parse_simple_field_ty(toks, &mut k, &structs) {
+                                if let Some((fty, fdom, is_str, nested_s)) =
+                                    parse_simple_field_ty(toks, &mut k, &structs)
+                                {
                                     fields.push(format!("{fname}: {fty}"));
+                                    if let Some(d) = fdom {
+                                        doms.push((fname.clone(), d));
+                                    }
+                                    if is_str {
+                                        str_fs.push(fname.clone());
+                                    }
+                                    if let Some(ns) = nested_s {
+                                        if let Some(sub_d) = struct_domains.get(&ns) {
+                                            for (sp, sd) in sub_d {
+                                                doms.push((format!("{fname}.{sp}"), sd.clone()));
+                                            }
+                                        }
+                                        if let Some(sub_s) = struct_str_fields.get(&ns) {
+                                            for sp in sub_s {
+                                                str_fs.push(format!("{fname}.{sp}"));
+                                            }
+                                        }
+                                    }
                                     if matches!(toks.get(k), Some(Tok::Sym(","))) {
                                         k += 1;
                                     }
@@ -561,7 +834,13 @@ pub(super) fn collect_module_structs(
                         break;
                     }
                     if ok && !fields.is_empty() {
-                        structs.insert(sname, format!("{{ {} }}", fields.join(", ")));
+                        structs.insert(sname.clone(), format!("{{ {} }}", fields.join(", ")));
+                        if !doms.is_empty() {
+                            struct_domains.insert(sname.clone(), doms);
+                        }
+                        if !str_fs.is_empty() {
+                            struct_str_fields.insert(sname, str_fs);
+                        }
                     }
                     i = k;
                     continue;
@@ -587,7 +866,9 @@ pub(super) fn collect_module_structs(
                         if let Some(Tok::Ident(fname)) = toks.get(k).cloned() {
                             if matches!(toks.get(k + 1), Some(Tok::Sym(":"))) {
                                 k += 2;
-                                if let Some(fty) = parse_simple_field_ty(toks, &mut k, &structs) {
+                                if let Some((fty, _, _, _)) =
+                                    parse_simple_field_ty(toks, &mut k, &structs)
+                                {
                                     fields.push(format!("{fname}: {fty}"));
                                 }
                                 while k < n && !matches!(toks.get(k), Some(Tok::Sym("," | "}"))) {
@@ -624,7 +905,7 @@ pub(super) fn collect_module_structs(
                 let mut fields = Vec::new();
                 let mut ok = true;
                 while k < n && !matches!(toks.get(k), Some(Tok::Sym("}"))) {
-                    if let Some(fty) = parse_simple_field_ty(toks, &mut k, &structs) {
+                    if let Some((fty, _, _, _)) = parse_simple_field_ty(toks, &mut k, &structs) {
                         if let Some(Tok::Ident(fname)) = toks.get(k).cloned() {
                             k += 1;
                             if matches!(toks.get(k), Some(Tok::Sym(";"))) {
@@ -676,7 +957,9 @@ pub(super) fn collect_module_structs(
                             k += 1;
                             if matches!(toks.get(k), Some(Tok::Sym(":"))) {
                                 k += 1;
-                                if let Some(fty) = parse_simple_field_ty(toks, &mut k, &structs) {
+                                if let Some((fty, _, _, _)) =
+                                    parse_simple_field_ty(toks, &mut k, &structs)
+                                {
                                     fields.push(format!("{fname}: {fty}"));
                                     if matches!(toks.get(k), Some(Tok::Sym(";" | ","))) {
                                         k += 1;
@@ -699,7 +982,12 @@ pub(super) fn collect_module_structs(
 
         i += 1;
     }
-    structs
+    CollectedStructs {
+        structs,
+        tuple_structs,
+        struct_domains,
+        struct_str_fields,
+    }
 }
 
 /// Pre-scan top-level integer/boolean `const` declarations (`pub const NOTE_SIZE: usize = 64;`,
@@ -710,7 +998,11 @@ pub(super) fn collect_module_consts(toks: &[Tok], lang: SourceLang) -> BTreeMap<
     let mut i = 0usize;
     let mut depth = 0usize;
 
-    let parse_const_atom = |toks: &[Tok], pos: &mut usize, lang: SourceLang| -> Option<i128> {
+    let parse_const_atom = |toks: &[Tok],
+                            pos: &mut usize,
+                            lang: SourceLang,
+                            consts: &BTreeMap<String, SExpr>|
+     -> Option<i128> {
         let neg = matches!(toks.get(*pos), Some(Tok::Sym("-")));
         if neg {
             *pos += 1;
@@ -736,9 +1028,34 @@ pub(super) fn collect_module_consts(toks: &[Tok], lang: SourceLang) -> BTreeMap<
                             }
                         }
                     }
+                    return None;
                 }
-                None
+                match consts.get(w) {
+                    Some(SExpr::Int(v, _)) => {
+                        *pos += 1;
+                        let iv = i128::try_from(*v).ok()?;
+                        Some(if neg { iv.checked_neg()? } else { iv })
+                    }
+                    Some(SExpr::Unary("-", inner)) => {
+                        if let SExpr::Int(v, _) = inner.as_ref() {
+                            *pos += 1;
+                            let iv = i128::try_from(*v).ok()?.checked_neg()?;
+                            Some(if neg { iv.checked_neg()? } else { iv })
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
             }
+            Some(Tok::Ident(w)) => match consts.get(w) {
+                Some(SExpr::Int(v, _)) => {
+                    *pos += 1;
+                    let iv = i128::try_from(*v).ok()?;
+                    Some(if neg { iv.checked_neg()? } else { iv })
+                }
+                _ => None,
+            },
             _ => None,
         }
     };
@@ -772,7 +1089,14 @@ pub(super) fn collect_module_consts(toks: &[Tok], lang: SourceLang) -> BTreeMap<
                     if let Some(Tok::Ident(tw)) = toks.get(k) {
                         ty_hint = SymType::parse(tw, lang);
                     }
-                    while k < n && !matches!(toks.get(k), Some(Tok::Sym("=" | ";"))) {
+                    let mut bd = 0usize;
+                    while k < n {
+                        match toks.get(k) {
+                            Some(Tok::Sym("[")) => bd += 1,
+                            Some(Tok::Sym("]")) => bd = bd.saturating_sub(1),
+                            Some(Tok::Sym("=" | ";")) if bd == 0 => break,
+                            _ => {}
+                        }
                         k += 1;
                     }
                 }
@@ -784,41 +1108,84 @@ pub(super) fn collect_module_consts(toks: &[Tok], lang: SourceLang) -> BTreeMap<
                             i = k + 2;
                             continue;
                         }
-                    } else if let Some(lhs) = parse_const_atom(toks, &mut k, lang) {
-                        let val_opt = if matches!(toks.get(k), Some(Tok::Sym(";"))) {
-                            Some(lhs)
-                        } else if let Some(&Tok::Sym(op)) = toks.get(k) {
-                            if matches!(op, "+" | "-" | "*" | "<<" | ">>" | "|") {
-                                k += 1;
-                                parse_const_atom(toks, &mut k, lang).and_then(|rhs| {
-                                    if !matches!(toks.get(k), Some(Tok::Sym(";"))) {
-                                        return None;
-                                    }
-                                    match op {
-                                        "+" => lhs.checked_add(rhs),
-                                        "-" => lhs.checked_sub(rhs),
-                                        "*" => lhs.checked_mul(rhs),
-                                        "<<" if (0..120).contains(&rhs) => {
-                                            lhs.checked_shl(rhs as u32)
-                                        }
-                                        ">>" if (0..120).contains(&rhs) => {
-                                            lhs.checked_shr(rhs as u32)
-                                        }
-                                        "|" => Some(lhs | rhs),
-                                        _ => None,
-                                    }
-                                })
-                            } else {
-                                None
+                    } else if matches!(toks.get(k), Some(Tok::Sym("*")))
+                        && matches!(toks.get(k + 1), Some(Tok::ByteStr(_)))
+                        && matches!(toks.get(k + 2), Some(Tok::Sym(";")))
+                    {
+                        if let Some(Tok::ByteStr(bs)) = toks.get(k + 1) {
+                            if bs.len() <= MAX_ARRAY_LEN {
+                                consts.insert(cname, SExpr::ByteSliceLit(bs.clone()));
                             }
-                        } else {
-                            None
-                        };
-                        if let Some(v) = val_opt {
-                            let expr = if v < 0 {
-                                SExpr::Unary("-", Box::new(SExpr::Int(v.unsigned_abs(), ty_hint)))
+                        }
+                        i = k + 3;
+                        continue;
+                    } else if matches!(toks.get(k), Some(Tok::ByteStr(_)))
+                        && matches!(toks.get(k + 1), Some(Tok::Sym(";")))
+                    {
+                        if let Some(Tok::ByteStr(bs)) = toks.get(k) {
+                            if bs.len() <= MAX_ARRAY_LEN {
+                                consts.insert(cname, SExpr::ByteSliceLit(bs.clone()));
+                            }
+                        }
+                        i = k + 2;
+                        continue;
+                    } else if matches!(toks.get(k), Some(Tok::Str(_)))
+                        && matches!(toks.get(k + 1), Some(Tok::Sym(";")))
+                    {
+                        if let Some(Tok::Str(s)) = toks.get(k) {
+                            if s.len() <= MAX_ARRAY_LEN {
+                                consts.insert(cname, SExpr::ByteSliceLit(s.as_bytes().to_vec()));
+                            }
+                        }
+                        i = k + 2;
+                        continue;
+                    } else if let Some(Tok::Ident(alias)) = toks.get(k) {
+                        if matches!(toks.get(k + 1), Some(Tok::Sym(";"))) {
+                            if let Some(prev_expr) = consts.get(alias).cloned() {
+                                consts.insert(cname, prev_expr);
+                                i = k + 2;
+                                continue;
+                            }
+                        }
+                    }
+                    if let Some(mut acc) = parse_const_atom(toks, &mut k, lang, &consts) {
+                        let mut ok_fold = true;
+                        while !matches!(toks.get(k), Some(Tok::Sym(";"))) {
+                            if let Some(&Tok::Sym(op)) = toks.get(k) {
+                                if matches!(op, "+" | "-" | "*" | "<<" | ">>" | "|" | "&" | "^") {
+                                    k += 1;
+                                    if let Some(rhs) = parse_const_atom(toks, &mut k, lang, &consts)
+                                    {
+                                        let next = match op {
+                                            "+" => acc.checked_add(rhs),
+                                            "-" => acc.checked_sub(rhs),
+                                            "*" => acc.checked_mul(rhs),
+                                            "<<" if (0..120).contains(&rhs) => {
+                                                acc.checked_shl(rhs as u32)
+                                            }
+                                            ">>" if (0..120).contains(&rhs) => {
+                                                acc.checked_shr(rhs as u32)
+                                            }
+                                            "|" => Some(acc | rhs),
+                                            "&" => Some(acc & rhs),
+                                            "^" => Some(acc ^ rhs),
+                                            _ => None,
+                                        };
+                                        if let Some(nv) = next {
+                                            acc = nv;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                            ok_fold = false;
+                            break;
+                        }
+                        if ok_fold && matches!(toks.get(k), Some(Tok::Sym(";"))) {
+                            let expr = if acc < 0 {
+                                SExpr::Unary("-", Box::new(SExpr::Int(acc.unsigned_abs(), ty_hint)))
                             } else {
-                                SExpr::Int(v as u128, ty_hint)
+                                SExpr::Int(acc as u128, ty_hint)
                             };
                             consts.insert(cname, expr);
                             i = k + 1;
@@ -833,12 +1200,43 @@ pub(super) fn collect_module_consts(toks: &[Tok], lang: SourceLang) -> BTreeMap<
     consts
 }
 
+/// Propagate known target array length `K` into `.try_into()` calls nested inside transparent
+/// `Option`/`Result` unwrappers (e.g. `u32::from_le_bytes(sl.try_into().ok()?)`, `let a: [u8; 8] = sl.try_into().unwrap();`).
+fn inject_try_into_len(expr: &mut SExpr, target_len: usize) {
+    match expr {
+        SExpr::Try(inner) => inject_try_into_len(inner, target_len),
+        SExpr::MethodCall { recv, method, args } => {
+            if method == "try_into" && args.is_empty() {
+                args.push(SExpr::Int(target_len as u128, None));
+            } else if matches!(method.as_str(), "ok" | "unwrap" | "expect") && args.is_empty() {
+                inject_try_into_len(recv, target_len);
+            }
+        }
+        _ => {}
+    }
+}
+
 impl<'a> Parser<'a> {
     pub(super) fn new(toks: &'a [Tok], tok_lines: &'a [u32], lang: SourceLang) -> Self {
         let enums = collect_module_enums(toks, lang);
         let closed_enums = collect_closed_enums(toks, lang);
+        let tagged_enums = collect_tagged_enums(toks, lang);
+        let mut pre_structs = BTreeMap::new();
+        for (ename, info) in &tagged_enums {
+            pre_structs.insert(
+                ename.clone(),
+                format!("{{ __tag: u8, __payload: {} }}", info.payload_spec),
+            );
+        }
         let consts = collect_module_consts(toks, lang);
-        let structs = collect_module_structs(toks, lang, &closed_enums, &consts);
+        let col = collect_module_structs(
+            toks,
+            lang,
+            &closed_enums,
+            &tagged_enums,
+            &consts,
+            &pre_structs,
+        );
         Self {
             toks,
             tok_lines,
@@ -846,19 +1244,28 @@ impl<'a> Parser<'a> {
             lang,
             enums,
             closed_enums,
-            structs,
+            tagged_enums,
+            structs: col.structs,
+            tuple_structs: col.tuple_structs,
+            struct_domains: col.struct_domains,
+            struct_str_fields: col.struct_str_fields,
             consts,
             current_impl_type: None,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new_with_context(
         toks: &'a [Tok],
         tok_lines: &'a [u32],
         lang: SourceLang,
         enums: BTreeMap<String, i128>,
         closed_enums: BTreeMap<String, Vec<i128>>,
+        tagged_enums: BTreeMap<String, TaggedEnumInfo>,
         structs: BTreeMap<String, String>,
+        tuple_structs: BTreeMap<String, usize>,
+        struct_domains: BTreeMap<String, Vec<(String, ParamDomain)>>,
+        struct_str_fields: BTreeMap<String, Vec<String>>,
         consts: BTreeMap<String, SExpr>,
     ) -> Self {
         Self {
@@ -868,7 +1275,11 @@ impl<'a> Parser<'a> {
             lang,
             enums,
             closed_enums,
+            tagged_enums,
             structs,
+            tuple_structs,
+            struct_domains,
+            struct_str_fields,
             consts,
             current_impl_type: None,
         }
@@ -1491,7 +1902,8 @@ impl<'a> Parser<'a> {
             name,
             params,
             param_specs,
-            param_enum_domains: BTreeMap::new(),
+            param_domains: BTreeMap::new(),
+            str_param_paths: Vec::new(),
             ret_type,
             ret_spec,
             start_line,
@@ -1515,7 +1927,41 @@ impl<'a> Parser<'a> {
         }
         let mut params = Vec::new();
         let mut param_specs = Vec::new();
-        let mut param_enum_domains: BTreeMap<String, Vec<i128>> = BTreeMap::new();
+        let mut param_domains: BTreeMap<String, ParamDomain> = BTreeMap::new();
+        let mut str_param_paths: Vec<String> = Vec::new();
+        let record_type_meta = |root_path: &str,
+                                type_nm: &str,
+                                closed_enums: &BTreeMap<String, Vec<i128>>,
+                                tagged_enums: &BTreeMap<String, TaggedEnumInfo>,
+                                struct_domains: &BTreeMap<String, Vec<(String, ParamDomain)>>,
+                                struct_str_fields: &BTreeMap<String, Vec<String>>,
+                                param_domains: &mut BTreeMap<String, ParamDomain>,
+                                str_param_paths: &mut Vec<String>| {
+            if let Some(discs) = closed_enums.get(type_nm) {
+                param_domains.insert(
+                    root_path.to_string(),
+                    ParamDomain::ClosedDiscs(discs.clone()),
+                );
+            } else if let Some(info) = tagged_enums.get(type_nm) {
+                param_domains.insert(
+                    root_path.to_string(),
+                    ParamDomain::TaggedCanonical {
+                        total: info.total_variants,
+                        unit_tags: info.unit_variants.values().copied().collect(),
+                    },
+                );
+            }
+            if let Some(sub_doms) = struct_domains.get(type_nm) {
+                for (fp, fd) in sub_doms {
+                    param_domains.insert(format!("{root_path}.{fp}"), fd.clone());
+                }
+            }
+            if let Some(sub_strs) = struct_str_fields.get(type_nm) {
+                for fp in sub_strs {
+                    str_param_paths.push(format!("{root_path}.{fp}"));
+                }
+            }
+        };
         while !self.eat_sym(")") {
             if self.pos >= self.toks.len() {
                 return Err(String::from("unterminated parameter list"));
@@ -1537,9 +1983,16 @@ impl<'a> Parser<'a> {
                         }
                     });
                     if let Some((ref impl_nm, _)) = self.current_impl_type {
-                        if let Some(discs) = self.closed_enums.get(impl_nm) {
-                            param_enum_domains.insert(String::from("self"), discs.clone());
-                        }
+                        record_type_meta(
+                            "self",
+                            impl_nm,
+                            &self.closed_enums,
+                            &self.tagged_enums,
+                            &self.struct_domains,
+                            &self.struct_str_fields,
+                            &mut param_domains,
+                            &mut str_param_paths,
+                        );
                     }
                     if s_spec.is_none() && unmodeled_sig.is_none() {
                         unmodeled_sig = Some(String::from(
@@ -1577,14 +2030,79 @@ impl<'a> Parser<'a> {
                 let _ = self.eat_sym(",");
                 continue;
             }
-            if let Some(Tok::Ident(tn)) = self.peek() {
-                if let Some(discs) = self.closed_enums.get(tn) {
-                    param_enum_domains.insert(pname.clone(), discs.clone());
-                } else if tn == "Self" {
-                    if let Some((ref impl_nm, _)) = self.current_impl_type {
-                        if let Some(discs) = self.closed_enums.get(impl_nm) {
-                            param_enum_domains.insert(pname.clone(), discs.clone());
+            if self.lang == SourceLang::Rust {
+                let mut pk = self.pos;
+                if matches!(self.toks.get(pk), Some(Tok::Sym("&"))) {
+                    pk += 1;
+                    if matches!(self.toks.get(pk), Some(Tok::Lifetime(_))) {
+                        pk += 1;
+                    }
+                    let is_mut_r = matches!(self.toks.get(pk), Some(Tok::Ident(w)) if w == "mut");
+                    if is_mut_r {
+                        pk += 1;
+                    }
+                    if !is_mut_r && matches!(self.toks.get(pk), Some(Tok::Ident(w)) if w == "str") {
+                        str_param_paths.push(pname.clone());
+                    }
+                }
+                if matches!(self.toks.get(pk), Some(Tok::Sym("["))) {
+                    if let Some(Tok::Ident(elem_tn)) = self.toks.get(pk + 1) {
+                        let resolved_elem = if elem_tn == "Self" {
+                            self.current_impl_type.as_ref().map(|(nm, _)| nm.as_str())
+                        } else {
+                            Some(elem_tn.as_str())
+                        };
+                        if let Some(etn) = resolved_elem {
+                            record_type_meta(
+                                &format!("{pname}.*"),
+                                etn,
+                                &self.closed_enums,
+                                &self.tagged_enums,
+                                &self.struct_domains,
+                                &self.struct_str_fields,
+                                &mut param_domains,
+                                &mut str_param_paths,
+                            );
                         }
+                    }
+                } else if let Some(Tok::Ident(tn)) = self.toks.get(pk) {
+                    if tn == "Option" && matches!(self.toks.get(pk + 1), Some(Tok::Sym("<"))) {
+                        if let Some(Tok::Ident(inner_tn)) = self.toks.get(pk + 2) {
+                            record_type_meta(
+                                &format!("{pname}.value"),
+                                inner_tn,
+                                &self.closed_enums,
+                                &self.tagged_enums,
+                                &self.struct_domains,
+                                &self.struct_str_fields,
+                                &mut param_domains,
+                                &mut str_param_paths,
+                            );
+                        }
+                    } else if tn == "Self" {
+                        if let Some((ref impl_nm, _)) = self.current_impl_type {
+                            record_type_meta(
+                                &pname,
+                                impl_nm,
+                                &self.closed_enums,
+                                &self.tagged_enums,
+                                &self.struct_domains,
+                                &self.struct_str_fields,
+                                &mut param_domains,
+                                &mut str_param_paths,
+                            );
+                        }
+                    } else {
+                        record_type_meta(
+                            &pname,
+                            tn,
+                            &self.closed_enums,
+                            &self.tagged_enums,
+                            &self.struct_domains,
+                            &self.struct_str_fields,
+                            &mut param_domains,
+                            &mut str_param_paths,
+                        );
                     }
                 }
             }
@@ -1657,7 +2175,8 @@ impl<'a> Parser<'a> {
                 name,
                 params,
                 param_specs,
-                param_enum_domains,
+                param_domains,
+                str_param_paths,
                 ret_type,
                 ret_spec,
                 start_line,
@@ -1670,7 +2189,8 @@ impl<'a> Parser<'a> {
                 name,
                 params,
                 param_specs,
-                param_enum_domains,
+                param_domains,
+                str_param_paths,
                 ret_type,
                 ret_spec,
                 start_line,
@@ -1683,7 +2203,8 @@ impl<'a> Parser<'a> {
                     name,
                     params,
                     param_specs,
-                    param_enum_domains,
+                    param_domains,
+                    str_param_paths,
                     ret_type,
                     ret_spec,
                     start_line,
@@ -1736,7 +2257,8 @@ impl<'a> Parser<'a> {
                 name,
                 params,
                 param_specs,
-                param_enum_domains: BTreeMap::new(),
+                param_domains: BTreeMap::new(),
+                str_param_paths: Vec::new(),
                 ret_type,
                 ret_spec,
                 start_line,
@@ -1749,7 +2271,8 @@ impl<'a> Parser<'a> {
                 name,
                 params,
                 param_specs,
-                param_enum_domains: BTreeMap::new(),
+                param_domains: BTreeMap::new(),
+                str_param_paths: Vec::new(),
                 ret_type,
                 ret_spec,
                 start_line,
@@ -1762,7 +2285,8 @@ impl<'a> Parser<'a> {
                     name,
                     params,
                     param_specs,
-                    param_enum_domains: BTreeMap::new(),
+                    param_domains: BTreeMap::new(),
+                    str_param_paths: Vec::new(),
                     ret_type,
                     ret_spec,
                     start_line,
@@ -1852,7 +2376,8 @@ impl<'a> Parser<'a> {
                 name,
                 params,
                 param_specs,
-                param_enum_domains: BTreeMap::new(),
+                param_domains: BTreeMap::new(),
+                str_param_paths: Vec::new(),
                 ret_type,
                 ret_spec,
                 start_line,
@@ -1865,7 +2390,8 @@ impl<'a> Parser<'a> {
                 name,
                 params,
                 param_specs,
-                param_enum_domains: BTreeMap::new(),
+                param_domains: BTreeMap::new(),
+                str_param_paths: Vec::new(),
                 ret_type,
                 ret_spec,
                 start_line,
@@ -1878,7 +2404,8 @@ impl<'a> Parser<'a> {
                     name,
                     params,
                     param_specs,
-                    param_enum_domains: BTreeMap::new(),
+                    param_domains: BTreeMap::new(),
+                    str_param_paths: Vec::new(),
                     ret_type,
                     ret_spec,
                     start_line,
@@ -2019,7 +2546,13 @@ impl<'a> Parser<'a> {
             self.expect_sym(":")?;
             self.skip_newlines();
             let body = self.parse_python_block()?;
-            return Ok(Stmt::ForEach { var, iter, body });
+            return Ok(Stmt::ForEach {
+                idx_var: None,
+                var,
+                skip: None,
+                iter,
+                body,
+            });
         }
 
         // Python tuple unpacking: `a, b = expr`
@@ -2234,16 +2767,63 @@ impl<'a> Parser<'a> {
                 if let Some(&disc) = self.enums.get(full) {
                     return Ok(Some(MatchPat::Int(disc)));
                 }
-                if ident == "Self" {
-                    if let Some((ref impl_nm, _)) = self.current_impl_type {
-                        let resolved = format!("{impl_nm}::{member}");
-                        if let Some(&disc) = self.enums.get(&resolved) {
-                            return Ok(Some(MatchPat::Int(disc)));
+                let resolved_enum_nm = if ident == "Self" {
+                    self.current_impl_type.as_ref().map(|(nm, _)| nm.as_str())
+                } else {
+                    Some(ident.as_str())
+                };
+                if let Some(enm) = resolved_enum_nm {
+                    if let Some(&disc) = self.enums.get(&format!("{enm}::{member}")) {
+                        return Ok(Some(MatchPat::Int(disc)));
+                    }
+                    if let Some(tinfo) = self.tagged_enums.get(enm).cloned() {
+                        if let Some(&utag) = tinfo.unit_variants.get(member) {
+                            return Ok(Some(MatchPat::TaggedEnum {
+                                tag: utag,
+                                subpat: None,
+                            }));
+                        }
+                        if let Some(&(ptag, _)) = tinfo.payload_variants.get(member) {
+                            self.expect_sym("(")?;
+                            let inner = self.parse_match_pattern()?;
+                            self.expect_sym(")")?;
+                            return Ok(Some(MatchPat::TaggedEnum {
+                                tag: ptag,
+                                subpat: inner.map(Box::new),
+                            }));
                         }
                     }
                 }
             } else if let Some(&disc) = self.enums.get(&ident) {
                 return Ok(Some(MatchPat::Int(disc)));
+            } else if qualified_variant.is_none() {
+                if let Some(cexpr) = self.consts.get(&ident) {
+                    match cexpr {
+                        SExpr::Int(v, _) => {
+                            if let Ok(iv) = i128::try_from(*v) {
+                                return Ok(Some(MatchPat::Int(iv)));
+                            }
+                        }
+                        SExpr::Unary("-", inner) => {
+                            if let SExpr::Int(v, _) = inner.as_ref() {
+                                if let Ok(iv) = i128::try_from(*v) {
+                                    if let Some(nv) = iv.checked_neg() {
+                                        return Ok(Some(MatchPat::Int(nv)));
+                                    }
+                                }
+                            }
+                        }
+                        SExpr::ByteSliceLit(bs) => {
+                            return Ok(Some(MatchPat::Bytes(bs.clone())));
+                        }
+                        _ => {}
+                    }
+                }
+                if self.lang == SourceLang::Rust
+                    && !matches!(self.peek(), Some(Tok::Sym("(" | "{" | "::")))
+                {
+                    return Ok(Some(MatchPat::Bind(ident)));
+                }
             }
             self.pos = save;
         }
@@ -2320,8 +2900,10 @@ impl<'a> Parser<'a> {
                 Box::new(scrutinee.clone()),
                 Box::new(SExpr::ByteSliceLit(bs.clone())),
             ),
-            MatchPat::Wild => SExpr::Bool(true),
-            MatchPat::Tuple(_) | MatchPat::Adt { .. } => SExpr::Bool(false),
+            MatchPat::Wild | MatchPat::Bind(_) => SExpr::Bool(true),
+            MatchPat::Tuple(_) | MatchPat::Adt { .. } | MatchPat::TaggedEnum { .. } => {
+                SExpr::Bool(false)
+            }
         });
         let first = iter.next().unwrap_or(SExpr::Bool(false));
         iter.fold(first, |acc, e| {
@@ -2464,7 +3046,11 @@ impl<'a> Parser<'a> {
                 continue;
             }
             stmts.push(Stmt::Line(self.cur_line()));
-            stmts.push(self.parse_brace_stmt()?);
+            let mut st = self.parse_brace_stmt()?;
+            if !matches!(self.peek(), None | Some(Tok::Sym("}"))) {
+                demote_stmt_tail(&mut st);
+            }
+            stmts.push(st);
         }
         Ok(stmts)
     }
@@ -2493,7 +3079,8 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::Continue);
         }
         if self.lang == SourceLang::Rust && self.eat_ident("loop") {
-            let body = self.parse_brace_block()?;
+            let mut body = self.parse_brace_block()?;
+            demote_tail_exprs(&mut body);
             return Ok(Stmt::Loop { body });
         }
         if self.lang == SourceLang::TypeScript && self.eat_ident("throw") {
@@ -2517,23 +3104,16 @@ impl<'a> Parser<'a> {
         }
         if self.eat_ident("while") {
             if self.lang == SourceLang::Rust && self.eat_ident("let") {
-                let Some(MatchPat::Adt {
-                    kind,
-                    bind,
-                    subpat: None,
-                }) = self.parse_match_pattern()?
-                else {
-                    return Err(String::from(
-                        "while let requires Some(v) / Ok(v) / Err(e) pattern",
-                    ));
+                let Some(pat) = self.parse_match_pattern()? else {
+                    return Err(String::from("while let requires a refutable pattern"));
                 };
                 self.expect_sym("=")?;
                 let scrutinee = self.parse_expr()?;
-                let body = self.parse_brace_block()?;
+                let mut body = self.parse_brace_block()?;
+                demote_tail_exprs(&mut body);
                 return Ok(Stmt::Loop {
                     body: vec![Stmt::IfLet {
-                        kind,
-                        bind,
+                        pat,
                         scrutinee,
                         then_body: body,
                         else_body: vec![Stmt::Break],
@@ -2548,13 +3128,16 @@ impl<'a> Parser<'a> {
             } else {
                 self.parse_expr()?
             };
-            let body = self.parse_brace_block()?;
+            let mut body = self.parse_brace_block()?;
+            demote_tail_exprs(&mut body);
             return Ok(Stmt::While { cond, body });
         }
         if self.eat_ident("for") {
             return self.parse_brace_for();
         }
-        if self.eat_ident("assert") {
+        if self.eat_ident("assert")
+            || (self.lang == SourceLang::Rust && self.eat_ident("debug_assert"))
+        {
             let _ = self.eat_sym("!");
             self.expect_sym("(")?;
             let c = self.parse_expr()?;
@@ -2574,6 +3157,34 @@ impl<'a> Parser<'a> {
             }
             let _ = self.eat_sym(";");
             return Ok(Stmt::Assert(c));
+        }
+        if self.lang == SourceLang::Rust
+            && (self.eat_ident("assert_eq") || self.eat_ident("debug_assert_eq"))
+        {
+            let _ = self.eat_sym("!");
+            self.expect_sym("(")?;
+            let lhs = self.parse_expr()?;
+            self.expect_sym(",")?;
+            let rhs = self.parse_expr()?;
+            if self.eat_sym(",") {
+                let mut depth = 1usize;
+                while depth > 0 {
+                    match self.bump() {
+                        Some(Tok::Sym("(")) => depth += 1,
+                        Some(Tok::Sym(")")) => depth -= 1,
+                        None => return Err(String::from("unterminated assert_eq!(...)")),
+                        _ => {}
+                    }
+                }
+            } else {
+                self.expect_sym(")")?;
+            }
+            let _ = self.eat_sym(";");
+            return Ok(Stmt::Assert(SExpr::Binary(
+                "==",
+                Box::new(lhs),
+                Box::new(rhs),
+            )));
         }
         if matches!(
             self.peek(),
@@ -2606,12 +3217,40 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::LoopDecreases(c));
         }
 
-        // Local declarations: `let (a, b) = e;`, `let [mut] x [: T | [T; N]] = e;`, `const/var x [: T] = e;`
+        // Local declarations: `let Some(v) = e else { ... };`, `let (a, b) = e;`,
+        // `let [mut] x [: T | [T; N]] = e;`, `const/var x [: T] = e;`
         if matches!(
             self.peek(),
             Some(Tok::Ident(kw)) if matches!(kw.as_str(), "let" | "var" | "const")
         ) {
+            let is_let = matches!(self.peek(), Some(Tok::Ident(kw)) if kw == "let");
             self.pos += 1;
+            // Rust `let Some(v) / Some((a, b)) / Ok(v) / Err(e) / None = scrutinee else { diverge };`
+            if self.lang == SourceLang::Rust
+                && is_let
+                && matches!(
+                    self.peek(),
+                    Some(Tok::Ident(w)) if matches!(w.as_str(), "Some" | "None" | "Ok" | "Err" | "Option" | "Result")
+                )
+            {
+                let save = self.pos;
+                if let Ok(Some(pat @ MatchPat::Adt { .. })) = self.parse_match_pattern() {
+                    if self.eat_sym("=") {
+                        let scrutinee = self.parse_expr()?;
+                        if self.eat_ident("else") {
+                            let mut else_body = self.parse_brace_block()?;
+                            demote_tail_exprs(&mut else_body);
+                            let _ = self.eat_sym(";");
+                            return Ok(Stmt::LetElse {
+                                pat,
+                                scrutinee,
+                                else_body,
+                            });
+                        }
+                    }
+                }
+                self.pos = save;
+            }
             // Tuple/array destructuring: `let (a, b) = expr;` / `const [a, b] = expr;`
             if self.eat_sym("(") || (self.lang == SourceLang::TypeScript && self.eat_sym("[")) {
                 let close = if matches!(
@@ -2635,10 +3274,22 @@ impl<'a> Parser<'a> {
             }
             let _ = self.eat_ident("mut");
             let name = self.expect_ident_name()?;
+            let mut target_arr_len: Option<usize> = None;
             let ty = if self.eat_sym(":") {
                 if matches!(self.peek(), Some(Tok::Sym("["))) {
                     self.pos += 1;
                     let elem_ty = self.parse_type_tokens();
+                    if self.eat_sym(";") {
+                        target_arr_len = match self.peek() {
+                            Some(&Tok::Int(v, _)) => usize::try_from(v).ok(),
+                            Some(Tok::Ident(cn)) => match self.consts.get(cn) {
+                                Some(SExpr::Int(v, _)) => usize::try_from(*v).ok(),
+                                _ => None,
+                            },
+                            _ => None,
+                        }
+                        .filter(|&l| l <= MAX_ARRAY_LEN);
+                    }
                     while !matches!(self.peek(), None | Some(Tok::Sym("]"))) {
                         self.pos += 1;
                     }
@@ -2655,7 +3306,10 @@ impl<'a> Parser<'a> {
                 None
             };
             self.expect_sym("=")?;
-            let init = self.parse_expr()?;
+            let mut init = self.parse_expr()?;
+            if let Some(arr_n) = target_arr_len {
+                inject_try_into_len(&mut init, arr_n);
+            }
             let _ = self.eat_sym(";");
             return Ok(Stmt::Let { name, ty, init });
         }
@@ -2727,10 +3381,81 @@ impl<'a> Parser<'a> {
         }
 
         // Field assignment `s.field = rhs;` / `s->field = rhs;`, Index assignment `arr[idx] = rhs;`,
+        // `arr[a..b].copy_from_slice(&src);` / `arr.copy_from_slice(&src);`,
         // or scalar assignment `x = e;` / `x += e;` / `x++`
         if let Some(Tok::Ident(name)) = self.peek().cloned() {
+            if self.lang == SourceLang::Rust
+                && matches!(self.peek_n(1), Some(Tok::Sym(".")))
+                && matches!(self.peek_n(2), Some(Tok::Ident(m)) if m == "copy_from_slice")
+                && matches!(self.peek_n(3), Some(Tok::Sym("(")))
+            {
+                self.pos += 4;
+                let src = self.parse_expr()?;
+                self.expect_sym(")")?;
+                let _ = self.eat_sym(";");
+                return Ok(Stmt::CopyFromSlice {
+                    name,
+                    start: None,
+                    end: None,
+                    inclusive: false,
+                    src,
+                });
+            }
+            if self.lang == SourceLang::Rust && matches!(self.peek_n(1), Some(Tok::Sym("["))) {
+                let save = self.pos;
+                self.pos += 2;
+                let parsed_range = if self.eat_sym("..=") {
+                    self.parse_expr().ok().map(|e| (None, Some(e), true))
+                } else if self.eat_sym("..") {
+                    if matches!(self.peek(), Some(Tok::Sym("]"))) {
+                        Some((None, None, false))
+                    } else {
+                        self.parse_expr().ok().map(|e| (None, Some(e), false))
+                    }
+                } else if let Ok(first) = self.parse_expr() {
+                    if self.eat_sym("..=") {
+                        self.parse_expr().ok().map(|e| (Some(first), Some(e), true))
+                    } else if self.eat_sym("..") {
+                        if matches!(self.peek(), Some(Tok::Sym("]"))) {
+                            Some((Some(first), None, false))
+                        } else {
+                            self.parse_expr()
+                                .ok()
+                                .map(|e| (Some(first), Some(e), false))
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((start, end, inclusive)) = parsed_range {
+                    if self.eat_sym("]")
+                        && self.eat_sym(".")
+                        && self.eat_ident("copy_from_slice")
+                        && self.eat_sym("(")
+                    {
+                        let src = self.parse_expr()?;
+                        self.expect_sym(")")?;
+                        let _ = self.eat_sym(";");
+                        return Ok(Stmt::CopyFromSlice {
+                            name,
+                            start,
+                            end,
+                            inclusive,
+                            src,
+                        });
+                    }
+                }
+                self.pos = save;
+            }
             if matches!(self.peek_n(1), Some(Tok::Sym("." | "->"))) {
-                if let Some(Tok::Ident(field)) = self.peek_n(2).cloned() {
+                let field_opt = match self.peek_n(2) {
+                    Some(Tok::Ident(f)) => Some(f.clone()),
+                    Some(&Tok::Int(idx, _)) => Some(idx.to_string()),
+                    _ => None,
+                };
+                if let Some(field) = field_opt {
                     if let Some(Tok::Sym(op)) = self.peek_n(3) {
                         let op = *op;
                         if op == "=" {
@@ -2827,17 +3552,14 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_brace_if(&mut self) -> Result<Stmt, String> {
-        // Rust `if let Some(v) / Ok(v) / Err(e) / None = scrutinee { ... } [else ...]`
+        // Rust `if let Pat = scrutinee { ... } [else ...]`
         if self.lang == SourceLang::Rust && self.eat_ident("let") {
-            let pat = self.parse_match_pattern()?;
-            let Some(MatchPat::Adt { kind, bind, .. }) = pat else {
-                return Err(String::from(
-                    "only Option/Result `if let` patterns are modeled in source_qfbv",
-                ));
+            let Some(pat) = self.parse_match_pattern()? else {
+                return Err(String::from("if let requires a refutable pattern"));
             };
             self.expect_sym("=")?;
             let scrutinee = self.parse_expr()?;
-            let then_body = self.parse_brace_block()?;
+            let mut then_body = self.parse_brace_block()?;
             let else_body = if self.eat_ident("else") {
                 if self.eat_ident("if") {
                     vec![self.parse_brace_if()?]
@@ -2847,9 +3569,11 @@ impl<'a> Parser<'a> {
             } else {
                 Vec::new()
             };
+            if else_body.is_empty() {
+                demote_tail_exprs(&mut then_body);
+            }
             return Ok(Stmt::IfLet {
-                kind,
-                bind,
+                pat,
                 scrutinee,
                 then_body,
                 else_body,
@@ -2867,7 +3591,7 @@ impl<'a> Parser<'a> {
         if self.lang == SourceLang::Zig && self.eat_sym("|") {
             let bind_name = self.expect_ident_name()?;
             self.expect_sym("|")?;
-            let then_body = if matches!(self.peek(), Some(Tok::Sym("{"))) {
+            let mut then_body = if matches!(self.peek(), Some(Tok::Sym("{"))) {
                 self.parse_brace_block()?
             } else {
                 vec![self.parse_brace_stmt()?]
@@ -2883,19 +3607,25 @@ impl<'a> Parser<'a> {
             } else {
                 Vec::new()
             };
+            if else_body.is_empty() {
+                demote_tail_exprs(&mut then_body);
+            }
             return Ok(Stmt::IfLet {
-                kind: "Some",
-                bind: if bind_name == "_" {
-                    None
-                } else {
-                    Some(bind_name)
+                pat: MatchPat::Adt {
+                    kind: "Some",
+                    bind: if bind_name == "_" {
+                        None
+                    } else {
+                        Some(bind_name)
+                    },
+                    subpat: None,
                 },
                 scrutinee: cond,
                 then_body,
                 else_body,
             });
         }
-        let then_body = if matches!(self.peek(), Some(Tok::Sym("{"))) {
+        let mut then_body = if matches!(self.peek(), Some(Tok::Sym("{"))) {
             self.parse_brace_block()?
         } else {
             vec![self.parse_brace_stmt()?]
@@ -2911,6 +3641,9 @@ impl<'a> Parser<'a> {
         } else {
             Vec::new()
         };
+        if else_body.is_empty() {
+            demote_tail_exprs(&mut then_body);
+        }
         Ok(Stmt::If {
             cond,
             then_body,
@@ -2920,14 +3653,30 @@ impl<'a> Parser<'a> {
 
     fn parse_brace_for(&mut self) -> Result<Stmt, String> {
         if self.lang == SourceLang::Rust {
-            let var = self.expect_ident_name()?;
+            let (idx_var, var) = if self.eat_sym("(") {
+                let _ = self.eat_sym("&");
+                let _ = self.eat_ident("mut");
+                let iv = self.expect_ident_name()?;
+                self.expect_sym(",")?;
+                let _ = self.eat_sym("&");
+                let _ = self.eat_ident("mut");
+                let ev = self.expect_ident_name()?;
+                let _ = self.eat_sym(",");
+                self.expect_sym(")")?;
+                (Some(iv), ev)
+            } else {
+                let _ = self.eat_sym("&");
+                let _ = self.eat_ident("mut");
+                (None, self.expect_ident_name()?)
+            };
             if !self.eat_ident("in") {
                 return Err(String::from("expected 'in' in Rust for-loop"));
             }
             let first = self.parse_expr()?;
-            if self.eat_sym("..=") {
+            if idx_var.is_none() && self.eat_sym("..=") {
                 let end = self.parse_expr()?;
-                let body = self.parse_brace_block()?;
+                let mut body = self.parse_brace_block()?;
+                demote_tail_exprs(&mut body);
                 return Ok(Stmt::ForRange {
                     var,
                     start: first,
@@ -2937,9 +3686,10 @@ impl<'a> Parser<'a> {
                     body,
                 });
             }
-            if self.eat_sym("..") {
+            if idx_var.is_none() && self.eat_sym("..") {
                 let end = self.parse_expr()?;
-                let body = self.parse_brace_block()?;
+                let mut body = self.parse_brace_block()?;
+                demote_tail_exprs(&mut body);
                 return Ok(Stmt::ForRange {
                     var,
                     start: first,
@@ -2949,10 +3699,37 @@ impl<'a> Parser<'a> {
                     body,
                 });
             }
-            let body = self.parse_brace_block()?;
+            let mut body = self.parse_brace_block()?;
+            demote_tail_exprs(&mut body);
+            // Unwrap `.iter().enumerate()[.skip(n)]` when looping with `(idx, elem)`
+            let mut iter_expr = first;
+            let mut skip_expr: Option<SExpr> = None;
+            if let SExpr::MethodCall { recv, method, args } = &iter_expr {
+                if method == "skip" && args.len() == 1 {
+                    skip_expr = Some(args[0].clone());
+                    iter_expr = *recv.clone();
+                }
+            }
+            if idx_var.is_some() {
+                if let SExpr::MethodCall { recv, method, args } = &iter_expr {
+                    if method == "enumerate" && args.is_empty() {
+                        iter_expr = *recv.clone();
+                    } else {
+                        return Err(String::from(
+                            "tuple for-loop requires `.enumerate()` iterator",
+                        ));
+                    }
+                } else {
+                    return Err(String::from(
+                        "tuple for-loop requires `.enumerate()` iterator",
+                    ));
+                }
+            }
             return Ok(Stmt::ForEach {
+                idx_var,
                 var,
-                iter: first,
+                skip: skip_expr,
+                iter: iter_expr,
                 body,
             });
         }
@@ -2964,8 +3741,15 @@ impl<'a> Parser<'a> {
             self.expect_sym("|")?;
             let var = self.expect_ident_name()?;
             self.expect_sym("|")?;
-            let body = self.parse_brace_block()?;
-            return Ok(Stmt::ForEach { var, iter, body });
+            let mut body = self.parse_brace_block()?;
+            demote_tail_exprs(&mut body);
+            return Ok(Stmt::ForEach {
+                idx_var: None,
+                var,
+                skip: None,
+                iter,
+                body,
+            });
         }
         // TypeScript `for (const x of arr) { ... }`
         if self.lang == SourceLang::TypeScript {
@@ -2977,8 +3761,15 @@ impl<'a> Parser<'a> {
                     if self.eat_ident("of") {
                         let iter = self.parse_expr()?;
                         self.expect_sym(")")?;
-                        let body = self.parse_brace_block()?;
-                        return Ok(Stmt::ForEach { var, iter, body });
+                        let mut body = self.parse_brace_block()?;
+                        demote_tail_exprs(&mut body);
+                        return Ok(Stmt::ForEach {
+                            idx_var: None,
+                            var,
+                            skip: None,
+                            iter,
+                            body,
+                        });
                     }
                 }
             }
@@ -3006,6 +3797,7 @@ impl<'a> Parser<'a> {
             st
         };
         let mut body = self.parse_brace_block()?;
+        demote_tail_exprs(&mut body);
         body.push(step_stmt);
         Ok(Stmt::If {
             cond: SExpr::Bool(true),
@@ -3487,17 +4279,91 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
+            let guard = if !is_zig && self.eat_ident("if") {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
             self.expect_sym("=>")?;
             let arm_expr = if matches!(self.peek(), Some(Tok::Sym("{"))) {
                 self.parse_block_expr()?
+            } else if !is_zig && self.eat_ident("return") {
+                let re = self.parse_expr()?;
+                SExpr::EarlyReturn(Box::new(re))
+            } else if !is_zig && self.eat_ident("break") {
+                SExpr::Block {
+                    stmts: vec![Stmt::Break],
+                    tail: None,
+                }
+            } else if !is_zig && self.eat_ident("continue") {
+                SExpr::Block {
+                    stmts: vec![Stmt::Continue],
+                    tail: None,
+                }
+            } else if !is_zig
+                && matches!(self.peek(), Some(Tok::Ident(_)))
+                && matches!(
+                    self.peek_n(1),
+                    Some(Tok::Sym(
+                        "=" | "+=" | "-=" | "*=" | "&=" | "|=" | "^=" | "<<=" | ">>="
+                    ))
+                )
+            {
+                let lhs = self.expect_ident_name()?;
+                let Some(&Tok::Sym(op)) = self.bump() else {
+                    unreachable!()
+                };
+                let rhs = self.parse_expr()?;
+                SExpr::Block {
+                    stmts: vec![Stmt::Assign {
+                        name: lhs,
+                        op: if op == "=" { None } else { Some(op) },
+                        rhs,
+                    }],
+                    tail: None,
+                }
+            } else if !is_zig
+                && matches!(self.peek(), Some(Tok::Ident(_)))
+                && matches!(self.peek_n(1), Some(Tok::Sym(".")))
+                && matches!(self.peek_n(2), Some(Tok::Ident(_) | Tok::Int(_, _)))
+                && matches!(
+                    self.peek_n(3),
+                    Some(Tok::Sym(
+                        "=" | "+=" | "-=" | "*=" | "&=" | "|=" | "^=" | "<<=" | ">>="
+                    ))
+                )
+            {
+                let lhs = self.expect_ident_name()?;
+                self.pos += 1;
+                let field = match self.bump() {
+                    Some(Tok::Ident(f)) => f.clone(),
+                    Some(&Tok::Int(idx, _)) => idx.to_string(),
+                    _ => unreachable!(),
+                };
+                let Some(&Tok::Sym(op)) = self.bump() else {
+                    unreachable!()
+                };
+                let rhs = self.parse_expr()?;
+                SExpr::Block {
+                    stmts: vec![Stmt::FieldAssign {
+                        name: lhs,
+                        field,
+                        op: if op == "=" { None } else { Some(op) },
+                        rhs,
+                    }],
+                    tail: None,
+                }
             } else {
                 self.parse_expr()?
             };
             let _ = self.eat_sym(",");
-            if is_wild {
+            if is_wild && guard.is_none() {
                 default_arm = Some(Box::new(arm_expr));
             } else {
-                arms.push((pats, arm_expr));
+                if is_wild {
+                    pats.push(MatchPat::Wild);
+                }
+                arms.push((pats, guard, arm_expr));
             }
         }
         Ok(SExpr::Match {
@@ -3541,7 +4407,56 @@ impl<'a> Parser<'a> {
             return Ok(SExpr::ByteSliceLit(bs));
         }
         if self.eat_sym("(") {
+            // Rust parenthesized ranges `(..b)` / `(..=b)` / `(a..b)` / `(a..=b)` / `(a..)`
+            if self.lang == SourceLang::Rust {
+                if self.eat_sym("..=") {
+                    let end = self.parse_expr()?;
+                    self.expect_sym(")")?;
+                    return Ok(SExpr::Range {
+                        start: None,
+                        end: Some(Box::new(end)),
+                        inclusive: true,
+                    });
+                }
+                if self.eat_sym("..") {
+                    let end = if self.eat_sym(")") {
+                        None
+                    } else {
+                        let e = self.parse_expr()?;
+                        self.expect_sym(")")?;
+                        Some(Box::new(e))
+                    };
+                    return Ok(SExpr::Range {
+                        start: None,
+                        end,
+                        inclusive: false,
+                    });
+                }
+            }
             let first = self.parse_expr()?;
+            if self.lang == SourceLang::Rust && self.eat_sym("..=") {
+                let end = self.parse_expr()?;
+                self.expect_sym(")")?;
+                return Ok(SExpr::Range {
+                    start: Some(Box::new(first)),
+                    end: Some(Box::new(end)),
+                    inclusive: true,
+                });
+            }
+            if self.lang == SourceLang::Rust && self.eat_sym("..") {
+                let end = if self.eat_sym(")") {
+                    None
+                } else {
+                    let e = self.parse_expr()?;
+                    self.expect_sym(")")?;
+                    Some(Box::new(e))
+                };
+                return Ok(SExpr::Range {
+                    start: Some(Box::new(first)),
+                    end,
+                    inclusive: false,
+                });
+            }
             if self.eat_sym(",") {
                 let mut elems = vec![first];
                 while !self.eat_sym(")") {
@@ -3552,6 +4467,50 @@ impl<'a> Parser<'a> {
             }
             self.expect_sym(")")?;
             return Ok(first);
+        }
+        // Rust inline closures `|| expr` and `|p1, p2| expr`
+        if self.lang == SourceLang::Rust && self.eat_sym("||") {
+            let body = if matches!(self.peek(), Some(Tok::Sym("{"))) {
+                self.parse_block_expr()?
+            } else {
+                self.parse_expr()?
+            };
+            return Ok(SExpr::Closure {
+                params: Vec::new(),
+                body: Box::new(body),
+            });
+        }
+        if self.lang == SourceLang::Rust && self.eat_sym("|") {
+            let mut params = Vec::new();
+            while !self.eat_sym("|") {
+                if self.pos >= self.toks.len() {
+                    return Err(String::from("unterminated Rust closure parameter list"));
+                }
+                while self.eat_sym("&&") || self.eat_sym("&") {}
+                let _ = self.eat_ident("mut");
+                let p = self.expect_ident_name()?;
+                if self.eat_sym(":") {
+                    while !matches!(self.peek(), None | Some(Tok::Sym("," | "|"))) {
+                        self.pos += 1;
+                    }
+                }
+                params.push(p);
+                let _ = self.eat_sym(",");
+            }
+            if self.eat_sym("->") {
+                while !matches!(self.peek(), None | Some(Tok::Sym("{"))) {
+                    self.pos += 1;
+                }
+            }
+            let body = if matches!(self.peek(), Some(Tok::Sym("{"))) {
+                self.parse_block_expr()?
+            } else {
+                self.parse_expr()?
+            };
+            return Ok(SExpr::Closure {
+                params,
+                body: Box::new(body),
+            });
         }
         // Zig inferred enum literal `.variant` (distinct from anonymous struct literal `.{ ... }`)
         if self.lang == SourceLang::Zig
@@ -3593,12 +4552,29 @@ impl<'a> Parser<'a> {
             }
             let first = self.parse_expr()?;
             if self.eat_sym(";") {
-                let Some(&Tok::Int(cnt, _)) = self.peek() else {
-                    return Err(String::from(
-                        "array repeat length must be an integer constant",
-                    ));
+                let cnt = match self.peek() {
+                    Some(&Tok::Int(v, _)) => {
+                        self.pos += 1;
+                        v
+                    }
+                    Some(Tok::Ident(cn)) => match self.consts.get(cn) {
+                        Some(SExpr::Int(v, _)) => {
+                            let val = *v;
+                            self.pos += 1;
+                            val
+                        }
+                        _ => {
+                            return Err(String::from(
+                                "array repeat length must be an integer constant",
+                            ));
+                        }
+                    },
+                    _ => {
+                        return Err(String::from(
+                            "array repeat length must be an integer constant",
+                        ));
+                    }
                 };
-                self.pos += 1;
                 self.expect_sym("]")?;
                 let len = usize::try_from(cnt)
                     .ok()
@@ -3659,8 +4635,31 @@ impl<'a> Parser<'a> {
                 args,
             });
         }
-        // Rust / Zig `if cond { ... } else { ... }` expression
+        // Rust / Zig `if cond { ... } else { ... }` and Rust `if let pat = e { ... } else { ... }` expression
         if matches!(self.lang, SourceLang::Rust | SourceLang::Zig) && self.eat_ident("if") {
+            if self.lang == SourceLang::Rust && self.eat_ident("let") {
+                let Some(pat) = self.parse_match_pattern()? else {
+                    return Err(String::from(
+                        "if let expression requires a refutable pattern",
+                    ));
+                };
+                self.expect_sym("=")?;
+                let scrutinee = self.parse_expr()?;
+                let then_e = self.parse_block_expr()?;
+                if !self.eat_ident("else") {
+                    return Err(String::from("if let expression requires an else branch"));
+                }
+                let else_e = if matches!(self.peek(), Some(Tok::Ident(w)) if w == "if") {
+                    self.parse_primary()?
+                } else {
+                    self.parse_block_expr()?
+                };
+                return Ok(SExpr::Match {
+                    scrutinee: Box::new(scrutinee),
+                    arms: vec![(vec![pat], None, then_e)],
+                    default_arm: Some(Box::new(else_e)),
+                });
+            }
             let cond = if self.lang == SourceLang::Zig {
                 self.expect_sym("(")?;
                 let c = self.parse_expr()?;
@@ -3725,9 +4724,19 @@ impl<'a> Parser<'a> {
                 }
                 return Ok(SExpr::Match {
                     scrutinee: Box::new(scrutinee),
-                    arms: vec![(pats, matched_expr)],
+                    arms: vec![(pats, None, matched_expr)],
                     default_arm: Some(Box::new(SExpr::Bool(false))),
                 });
+            }
+            // Rust `cfg!(...)` -> symbolic unconstrained bool (verifies ALL target OS/arch branches simultaneously!)
+            if self.lang == SourceLang::Rust
+                && name == "cfg"
+                && matches!(self.peek(), Some(Tok::Sym("!")))
+                && matches!(self.peek_n(1), Some(Tok::Sym("(")))
+            {
+                self.pos += 1;
+                self.skip_balanced("(", ")")?;
+                return Ok(SExpr::SymbolicBool);
             }
             // Explicit panic / trap macros & keywords
             if self.lang == SourceLang::Rust
@@ -3771,10 +4780,27 @@ impl<'a> Parser<'a> {
                 return Ok(SExpr::NullLit);
             }
             // Handle Rust `u64::MAX`/`MIN`, `Option::None`/`Some`, `Result::Ok`/`Err`, enum variants,
+            // multi-segment paths like `core::str::from_utf8(...)`, `u8::is_ascii_*` fn refs,
             // OR cross-module `helper::fn_name(...)` calls
             if matches!(self.lang, SourceLang::Rust | SourceLang::Cpp) && self.eat_sym("::") {
                 let member = self.expect_ident_name()?;
-                if self.lang == SourceLang::Rust {
+                let mut qual = if name == "Self" {
+                    if let Some((ref impl_nm, _)) = self.current_impl_type {
+                        format!("{impl_nm}::{member}")
+                    } else {
+                        format!("{name}::{member}")
+                    }
+                } else {
+                    format!("{name}::{member}")
+                };
+                let mut multi_seg = false;
+                while self.eat_sym("::") {
+                    multi_seg = true;
+                    let next_seg = self.expect_ident_name()?;
+                    qual.push_str("::");
+                    qual.push_str(&next_seg);
+                }
+                if !multi_seg && self.lang == SourceLang::Rust {
                     if name == "Option" && member == "None" {
                         return Ok(SExpr::NullLit);
                     }
@@ -3794,15 +4820,6 @@ impl<'a> Parser<'a> {
                         }
                     }
                 }
-                let qual = if name == "Self" {
-                    if let Some((ref impl_nm, _)) = self.current_impl_type {
-                        format!("{impl_nm}::{member}")
-                    } else {
-                        format!("{name}::{member}")
-                    }
-                } else {
-                    format!("{name}::{member}")
-                };
                 if let Some(&disc) = self.enums.get(&qual) {
                     return Ok(if disc < 0 {
                         SExpr::Unary("-", Box::new(SExpr::Int(disc.unsigned_abs(), None)))
@@ -3810,13 +4827,83 @@ impl<'a> Parser<'a> {
                         SExpr::Int(disc as u128, None)
                     });
                 }
+                if !multi_seg && self.lang == SourceLang::Rust {
+                    let resolved_enm = if name == "Self" {
+                        self.current_impl_type.as_ref().map(|(nm, _)| nm.as_str())
+                    } else {
+                        Some(name.as_str())
+                    };
+                    if let Some(enm) = resolved_enm {
+                        if let Some(tinfo) = self.tagged_enums.get(enm).cloned() {
+                            if let Some(&utag) = tinfo.unit_variants.get(&member) {
+                                return Ok(SExpr::StructLit(vec![
+                                    (
+                                        String::from("__tag"),
+                                        SExpr::Int(utag as u128, Some(SymType::fixed(8, false))),
+                                    ),
+                                    (
+                                        String::from("__payload"),
+                                        SExpr::Int(0, Some(tinfo.payload_ty)),
+                                    ),
+                                ]));
+                            }
+                            if let Some(&(ptag, _)) = tinfo.payload_variants.get(&member) {
+                                self.expect_sym("(")?;
+                                let arg = self.parse_expr()?;
+                                let _ = self.eat_sym(",");
+                                self.expect_sym(")")?;
+                                return Ok(SExpr::StructLit(vec![
+                                    (
+                                        String::from("__tag"),
+                                        SExpr::Int(ptag as u128, Some(SymType::fixed(8, false))),
+                                    ),
+                                    (
+                                        String::from("__payload"),
+                                        SExpr::Cast(Box::new(arg), tinfo.payload_ty),
+                                    ),
+                                ]));
+                            }
+                        }
+                    }
+                }
                 if self.eat_sym("(") {
                     let mut args = Vec::new();
                     while !self.eat_sym(")") {
                         args.push(self.parse_expr()?);
                         let _ = self.eat_sym(",");
                     }
+                    if args.len() == 1 {
+                        let byte_len_opt = match qual.as_str() {
+                            "u8::from_le_bytes" | "u8::from_be_bytes" | "i8::from_le_bytes"
+                            | "i8::from_be_bytes" => Some(1),
+                            "u16::from_le_bytes" | "u16::from_be_bytes" | "i16::from_le_bytes"
+                            | "i16::from_be_bytes" => Some(2),
+                            "u32::from_le_bytes" | "u32::from_be_bytes" | "i32::from_le_bytes"
+                            | "i32::from_be_bytes" => Some(4),
+                            "u64::from_le_bytes" | "u64::from_be_bytes" | "i64::from_le_bytes"
+                            | "i64::from_be_bytes" => Some(8),
+                            _ => None,
+                        };
+                        if let Some(nbytes) = byte_len_opt {
+                            inject_try_into_len(&mut args[0], nbytes);
+                        }
+                    }
                     return Ok(SExpr::Call { name: qual, args });
+                }
+                if self.lang == SourceLang::Rust
+                    && matches!(
+                        qual.as_str(),
+                        "u8::is_ascii"
+                            | "u8::is_ascii_digit"
+                            | "u8::is_ascii_hexdigit"
+                            | "u8::is_ascii_alphabetic"
+                            | "u8::is_ascii_alphanumeric"
+                            | "u8::is_ascii_lowercase"
+                            | "u8::is_ascii_uppercase"
+                            | "u8::is_ascii_whitespace"
+                    )
+                {
+                    return Ok(SExpr::FnRef(qual));
                 }
                 return Err(format!("unsupported path '{qual}'"));
             }
@@ -3834,6 +4921,23 @@ impl<'a> Parser<'a> {
                 while !self.eat_sym(")") {
                     args.push(self.parse_expr()?);
                     let _ = self.eat_sym(",");
+                }
+                if self.lang == SourceLang::Rust {
+                    let resolved_ts = if name == "Self" {
+                        self.current_impl_type.as_ref().map(|(nm, _)| nm.as_str())
+                    } else {
+                        Some(name.as_str())
+                    };
+                    if let Some(ts_name) = resolved_ts {
+                        if self.tuple_structs.get(ts_name).copied() == Some(args.len()) {
+                            let fields = args
+                                .into_iter()
+                                .enumerate()
+                                .map(|(idx, e)| (idx.to_string(), e))
+                                .collect();
+                            return Ok(SExpr::StructLit(fields));
+                        }
+                    }
                 }
                 return Ok(SExpr::Call { name, args });
             }
@@ -3869,15 +4973,102 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_block_expr(&mut self) -> Result<SExpr, String> {
-        let mut stmts = self.parse_brace_block()?;
-        let tail = match stmts.pop() {
-            Some(Stmt::TailExpr(e)) => Some(Box::new(e)),
-            Some(other) => {
-                stmts.push(other);
-                None
-            }
-            None => None,
-        };
-        Ok(SExpr::Block { stmts, tail })
+        let stmts = self.parse_brace_block()?;
+        Ok(stmts_into_block_expr(stmts))
     }
+}
+
+fn demote_stmt_tail(st: &mut Stmt) {
+    match st {
+        Stmt::TailExpr(e) => {
+            let expr = std::mem::replace(e, SExpr::Bool(false));
+            *st = Stmt::Expr(expr);
+        }
+        Stmt::If {
+            then_body,
+            else_body,
+            ..
+        }
+        | Stmt::IfLet {
+            then_body,
+            else_body,
+            ..
+        } => {
+            demote_tail_exprs(then_body);
+            demote_tail_exprs(else_body);
+        }
+        Stmt::Loop { body }
+        | Stmt::While { body, .. }
+        | Stmt::ForRange { body, .. }
+        | Stmt::ForEach { body, .. }
+        | Stmt::LetElse {
+            else_body: body, ..
+        } => {
+            demote_tail_exprs(body);
+        }
+        _ => {}
+    }
+}
+
+fn demote_tail_exprs(stmts: &mut [Stmt]) {
+    for st in stmts {
+        demote_stmt_tail(st);
+    }
+}
+
+fn stmts_have_tail_expr(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|st| match st {
+        Stmt::TailExpr(_) => true,
+        Stmt::If {
+            then_body,
+            else_body,
+            ..
+        }
+        | Stmt::IfLet {
+            then_body,
+            else_body,
+            ..
+        } => stmts_have_tail_expr(then_body) || stmts_have_tail_expr(else_body),
+        _ => false,
+    })
+}
+
+fn stmts_into_block_expr(mut stmts: Vec<Stmt>) -> SExpr {
+    let tail = match stmts.pop() {
+        Some(Stmt::TailExpr(e)) => Some(Box::new(e)),
+        Some(Stmt::If {
+            cond,
+            then_body,
+            else_body,
+        }) if !else_body.is_empty()
+            && (stmts_have_tail_expr(&then_body) || stmts_have_tail_expr(&else_body)) =>
+        {
+            Some(Box::new(SExpr::Ternary {
+                cond: Box::new(cond),
+                then_e: Box::new(stmts_into_block_expr(then_body)),
+                else_e: Box::new(stmts_into_block_expr(else_body)),
+            }))
+        }
+        Some(Stmt::IfLet {
+            pat,
+            scrutinee,
+            then_body,
+            else_body,
+        }) if !else_body.is_empty()
+            && (stmts_have_tail_expr(&then_body) || stmts_have_tail_expr(&else_body)) =>
+        {
+            Some(Box::new(SExpr::Match {
+                scrutinee: Box::new(scrutinee),
+                arms: vec![(vec![pat], None, stmts_into_block_expr(then_body))],
+                default_arm: Some(Box::new(stmts_into_block_expr(else_body))),
+            }))
+        }
+        Some(other) => {
+            stmts.push(other);
+            None
+        }
+        None => None,
+    };
+    demote_tail_exprs(&mut stmts);
+    SExpr::Block { stmts, tail }
 }

@@ -133,8 +133,19 @@ fn extract_fn_signature_loose(
                 let Some((name_part, rest)) = after_fn.split_once('(') else {
                     continue;
                 };
-                let name = name_part.trim().to_string();
-                if name == "main" || name.contains('<') {
+                let raw_name = name_part.trim();
+                let name = if let Some((base, gen)) = raw_name.split_once('<') {
+                    let inner = gen.trim().trim_end_matches('>').trim();
+                    let lifetimes_only =
+                        !inner.is_empty() && inner.split(',').all(|g| g.trim().starts_with('\''));
+                    if !lifetimes_only {
+                        continue;
+                    }
+                    base.trim().to_string()
+                } else {
+                    raw_name.to_string()
+                };
+                if name == "main" {
                     continue;
                 }
                 if let Some(f) = fn_filter {
@@ -1030,6 +1041,97 @@ int main(void) {{
     })
 }
 
+/// Normalize lifetime annotations (`&'a str`, `&'static [u8]`, `&'_ mut u64`) so
+/// Rust fuzz driver type matching handles lifetime-annotated signatures seamlessly.
+fn strip_rust_lifetimes(ty: &str) -> String {
+    let mut out = String::with_capacity(ty.len());
+    let bytes = ty.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            let mut j = i + 1;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            if j > i + 1 {
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out.trim().to_string()
+}
+
+/// Discover simple local C-like unit `pub enum Name { A, B = 2, ... }` definitions so
+/// `cellproof fuzz` can synthesize valid variant inputs (strictly capped at `V1`).
+fn discover_rust_fuzz_enums(src: &str) -> BTreeMap<String, Vec<String>> {
+    let mut out = BTreeMap::new();
+    let lines: Vec<&str> = src.lines().collect();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let t = lines[i].trim();
+        let after = t
+            .strip_prefix("pub enum ")
+            .or_else(|| t.strip_prefix("enum "));
+        if let Some(rest) = after {
+            if let Some((nm_raw, _)) = rest.split_once('{') {
+                let ename = nm_raw.trim().to_string();
+                if !ename.is_empty() && !ename.contains('<') {
+                    let mut variants = Vec::new();
+                    let mut ok = true;
+                    i += 1;
+                    while i < lines.len() {
+                        let vt = lines[i].trim();
+                        if vt.starts_with('}') {
+                            break;
+                        }
+                        if vt.is_empty() || vt.starts_with("//") || vt.starts_with('#') {
+                            i += 1;
+                            continue;
+                        }
+                        let clean = vt.split("//").next().unwrap_or("").trim();
+                        if clean.contains('(') || clean.contains('{') {
+                            ok = false;
+                            break;
+                        }
+                        for part in clean.split(',') {
+                            let p = part.trim();
+                            if p.is_empty() {
+                                continue;
+                            }
+                            let vname = p.split('=').next().unwrap_or("").trim();
+                            if !vname.is_empty()
+                                && vname
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                            {
+                                variants.push(vname.to_string());
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if !ok {
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if ok && !variants.is_empty() {
+                        out.insert(ename, variants);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 /// Discover simple local Rust `pub struct Name { [pub] f: ScalarTy, ... }` definitions so
 /// `cellproof fuzz` can automatically synthesize struct inputs (e.g. `CapRights` in `cspace.rs`).
 fn discover_rust_fuzz_structs(src: &str) -> BTreeMap<String, Vec<(String, String)>> {
@@ -1106,6 +1208,7 @@ fn run_rust_fuzz(
     let src_text = std::fs::read_to_string(&opts.entry)
         .map_err(|e| format!("read {}: {e}", opts.entry.display()))?;
     let local_structs = discover_rust_fuzz_structs(&src_text);
+    let local_enums = discover_rust_fuzz_enums(&src_text);
     std::fs::write(&target_copy, &src_text).map_err(|e| format!("copy Rust target: {e}"))?;
     let driver_rs = scratch.path().join("fuzz_driver.rs");
     let driver_bin = scratch.path().join(if cfg!(windows) {
@@ -1132,9 +1235,53 @@ fn run_rust_fuzz(
     let mut math_aliases = String::new();
 
     for p in params {
-        let t = p.ty.trim();
+        let t_norm = strip_rust_lifetimes(p.ty.trim());
+        let t = t_norm.as_str();
         let pn = &p.name;
-        if t.starts_with("Vec<") && t.ends_with('>') {
+        if t.starts_with("Option<") && t.ends_with('>') {
+            let inner = t[7..t.len() - 1].trim();
+            if inner == "&str" {
+                gen_code.push_str(&format!(
+                    "        let {pn}_len = (cp_next(&mut st) % 17) as usize;\n        let {pn}_buf: String = (0..{pn}_len).map(|_| cp_rand_char(&mut st)).collect();\n        let {pn}: Option<&str> = if (cp_next(&mut st) & 3) == 0 {{ None }} else {{ Some({pn}_buf.as_str()) }};\n"
+                ));
+                call_args.push(pn.clone());
+                fmt_parts.push(format!("format!(\"{pn}={{:?}}\", {pn})"));
+            } else if inner.starts_with("&[") && inner.ends_with(']') {
+                let elem = inner[2..inner.len() - 1].trim();
+                gen_code.push_str(&format!(
+                    "        let {pn}_len = if iter < 16 {{ iter % 17 }} else {{ (cp_next(&mut st) % 33) as usize }};\n        let {pn}_vec: Vec<{elem}> = (0..{pn}_len).map(|_| cp_edge_or_rand(&mut st) as {elem}).collect();\n        let {pn}: Option<&[{elem}]> = if (cp_next(&mut st) & 3) == 0 {{ None }} else {{ Some(&{pn}_vec) }};\n"
+                ));
+                call_args.push(pn.clone());
+                fmt_parts.push(format!("format!(\"{pn}={{:?}}\", {pn})"));
+            } else if let Some(variants) = local_enums.get(inner) {
+                let arms: Vec<String> = variants
+                    .iter()
+                    .enumerate()
+                    .map(|(vi, vn)| format!("{vi} => target_mod::{inner}::{vn}"))
+                    .collect();
+                let vcnt = variants.len();
+                gen_code.push_str(&format!(
+                    "        let {pn}_sel = (cp_next(&mut st) as usize) % {vcnt};\n        let {pn}_is_some = (cp_next(&mut st) & 3) != 0;\n        let {pn} = if {pn}_is_some {{ Some(match {pn}_sel {{ {}, _ => unreachable!() }}) }} else {{ None }};\n",
+                    arms.join(", ")
+                ));
+                call_args.push(pn.clone());
+                fmt_parts.push(format!(
+                    "if {pn}_is_some {{ format!(\"{pn}=Some(variant#{{}})\", {pn}_sel) }} else {{ String::from(\"{pn}=None\") }}"
+                ));
+            } else if inner == "bool" {
+                gen_code.push_str(&format!(
+                    "        let {pn}: Option<bool> = if (cp_next(&mut st) & 3) == 0 {{ None }} else {{ Some((cp_next(&mut st) & 1) != 0) }};\n"
+                ));
+                call_args.push(pn.clone());
+                fmt_parts.push(format!("format!(\"{pn}={{:?}}\", {pn})"));
+            } else {
+                gen_code.push_str(&format!(
+                    "        let {pn}: Option<{inner}> = if (cp_next(&mut st) & 3) == 0 {{ None }} else {{ Some(cp_edge_or_rand(&mut st) as {inner}) }};\n"
+                ));
+                call_args.push(pn.clone());
+                fmt_parts.push(format!("format!(\"{pn}={{:?}}\", {pn})"));
+            }
+        } else if t.starts_with("Vec<") && t.ends_with('>') {
             let elem = t[4..t.len() - 1].trim();
             gen_code.push_str(&format!(
                 "        let {pn}_len = if iter < 16 {{ iter % 17 }} else {{ (cp_next(&mut st) % 33) as usize }};\n        let {pn}: Vec<{elem}> = (0..{pn}_len).map(|_| cp_edge_or_rand(&mut st) as {elem}).collect();\n"
@@ -1168,6 +1315,29 @@ fn run_rust_fuzz(
             ));
             call_args.push(format!("&{pn}_vec"));
             fmt_parts.push(format!("format!(\"{pn}={{:?}}\", {pn}_vec)"));
+        } else if let Some((ename, variants, is_ref)) = {
+            let is_ref = t.starts_with('&');
+            let bare = t.trim_start_matches('&').trim_start_matches("mut ").trim();
+            local_enums
+                .get(bare)
+                .map(|vs| (bare.to_string(), vs.clone(), is_ref))
+        } {
+            let arms: Vec<String> = variants
+                .iter()
+                .enumerate()
+                .map(|(vi, vn)| format!("{vi} => target_mod::{ename}::{vn}"))
+                .collect();
+            let vcnt = variants.len();
+            gen_code.push_str(&format!(
+                "        let {pn}_sel = (cp_next(&mut st) as usize) % {vcnt};\n        let {pn} = match {pn}_sel {{ {}, _ => unreachable!() }};\n",
+                arms.join(", ")
+            ));
+            if is_ref {
+                call_args.push(format!("&{pn}"));
+            } else {
+                call_args.push(pn.clone());
+            }
+            fmt_parts.push(format!("format!(\"{pn}=variant#{{}}\", {pn}_sel)"));
         } else if let Some((sname, fields, is_ref)) = {
             let is_ref = t.starts_with('&');
             let bare = t.trim_start_matches('&').trim_start_matches("mut ").trim();
@@ -1197,7 +1367,7 @@ fn run_rust_fuzz(
             fmt_parts.extend(field_fmts);
         } else if t == "String" || t == "&str" {
             gen_code.push_str(&format!(
-                "        let {pn}_len = (cp_next(&mut st) % 17) as usize;\n        let {pn}_str: String = (0..{pn}_len).map(|_| (b'a' + (cp_next(&mut st) % 26) as u8) as char).collect();\n"
+                "        let {pn}_len = (cp_next(&mut st) % 17) as usize;\n        let {pn}_str: String = (0..{pn}_len).map(|_| cp_rand_char(&mut st)).collect();\n"
             ));
             if t == "String" {
                 call_args.push(format!("{pn}_str.clone()"));
@@ -1271,6 +1441,19 @@ fn cp_edge_or_rand(st: &mut u64) -> u64 {{
         8 => i64::MAX as u64,
         9 => i64::MIN as u64,
         _ => cp_next(st),
+    }}
+}}
+
+fn cp_rand_char(st: &mut u64) -> char {{
+    const SPECIALS: &[char] = &[
+        '"', '\'', '\\', '#', '/', ':', ';', '=', '(', ')', ',', '.', '-', '_',
+        ' ', '\t', '\n', '0', '9', 'A', 'Z', '\u{{00e9}}', '\u{{03bb}}', '\u{{1f980}}',
+    ];
+    let r = cp_next(st);
+    if (r & 3) == 0 {{
+        SPECIALS[(r as usize >> 2) % SPECIALS.len()]
+    }} else {{
+        (b'a' + (r % 26) as u8) as char
     }}
 }}
 
@@ -2039,6 +2222,58 @@ pub fn mix_cap(cap: CapRights, hdr: [u8; 4]) -> u64 {
         )
         .unwrap();
         assert!(rep.ok, "expected Rust struct+array fuzz to pass: {rep:?}");
+        assert_eq!(rep.assurance_level, "V1");
+        assert_eq!(rep.verdict, FuzzVerdict::DynamicPassed);
+    }
+
+    #[test]
+    fn fuzz_supports_rust_closed_enums_option_lifetimes_and_rich_str_at_v1() {
+        let runner = LocalSandboxedRunner::new();
+        if !runner.tool_available("rustc") {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let rs_file = tmp.path().join("enum_opt_fuzz.rs");
+        std::fs::write(
+            &rs_file,
+            r#"pub enum Tier {
+    Low = 0,
+    Mid = 1,
+    High = 2,
+}
+
+pub fn score_req<'a>(tier: Tier, bonus: Option<u16>, tag: &'a str) -> usize {
+    let base = match tier {
+        Tier::Low => 1usize,
+        Tier::Mid => 2usize,
+        Tier::High => 3usize,
+    };
+    base.saturating_add(bonus.unwrap_or(0) as usize)
+        .saturating_add(tag.len())
+}
+"#,
+        )
+        .unwrap();
+        let rep = fuzz_source_target(
+            &runner,
+            &FuzzOptions {
+                entry: rs_file,
+                language: Some(String::from("rust")),
+                function: Some(String::from("score_req")),
+                contract: None,
+                param_order: Vec::new(),
+                return_type: None,
+                runs: 128,
+                seed: 0xce11_0023,
+                sanitizer: SanitizerMode::Auto,
+                limits: RunnerLimits::default(),
+            },
+        )
+        .unwrap();
+        assert!(
+            rep.ok,
+            "expected Rust enum+Option+lifetime str fuzz to pass: {rep:?}"
+        );
         assert_eq!(rep.assurance_level, "V1");
         assert_eq!(rep.verdict, FuzzVerdict::DynamicPassed);
     }

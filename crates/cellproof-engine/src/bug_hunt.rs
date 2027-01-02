@@ -322,14 +322,16 @@ pub fn hunt_source_paths(opts: &HuntOptions) -> Result<HuntSuiteReport, String> 
         let timeout_ms = opts.timeout_ms;
         std::thread::scope(|scope| {
             for _ in 0..workers {
-                scope.spawn(|| loop {
-                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                    if idx >= total_work {
-                        break;
-                    }
-                    let res = run_single_hunt_item(&items_ref[idx], unwind, timeout_ms);
-                    slots.lock().unwrap()[idx] = Some(res);
-                });
+                let _ = std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, || loop {
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= total_work {
+                            break;
+                        }
+                        let res = run_single_hunt_item(&items_ref[idx], unwind, timeout_ms);
+                        slots.lock().unwrap()[idx] = Some(res);
+                    });
             }
         });
         slots.into_inner().unwrap().into_iter().flatten().collect()
@@ -557,8 +559,8 @@ pub fn unbounded_safe_loop(n: u64) -> u64 {
             "no file in cellproof-core should abort at module lexing"
         );
         assert!(
-            rep.verified_safe >= 40,
-            "expected >= 40 unique real production functions in cellproof-core proved VerifiedSafe, got {} (analyzed={})",
+            rep.verified_safe >= 68,
+            "expected >= 68 unique real production functions in cellproof-core proved VerifiedSafe, got {} (analyzed={})",
             rep.verified_safe,
             rep.functions_analyzed
         );

@@ -1,6 +1,6 @@
-# CellProof Architecture Reference (`v0.22.0` — Pre-1.0 Source-Layer & LTS Blueprint)
+# CellProof Architecture Reference (`v0.24.0` — Pre-1.0 Source-Layer & LTS Blueprint)
 
-This document is the canonical architecture reference for **CellProof** (`v0.22.0`), superseding the
+This document is the canonical architecture reference for **CellProof** (`v0.24.0`), superseding the
 original [v0.2 architecture draft](architecture-v0.2.md). It describes the 3-tier Pure Safe-Rust
 (`#![forbid(unsafe_code)]`) crate layout, verification engines, binary attestation formats,
 Spec-Guard enforcement boundaries, developer tooling, and Trusted Computing Base (TCB).

@@ -1530,6 +1530,20 @@ pub fn classify_pair(a: u8, b: u8) -> u8 {
     }
 }
 
+pub enum ExoticEnum {
+    A,
+    B(String, u32),
+}
+
+impl ExoticEnum {
+    pub fn tag(self) -> u32 {
+        match self {
+            Self::A => 1,
+            Self::B(_, n) => n,
+        }
+    }
+}
+
 pub fn is_mut_ref_prefix(raw: &str) -> bool {
     let t = raw.trim();
     t.starts_with("&mut ") || t.eq_ignore_ascii_case("mut")
@@ -1553,11 +1567,18 @@ pub fn is_mut_ref_prefix(raw: &str) -> bool {
         "{r_as:?}"
     );
 
-    // 2. Payload enum `PayloadArch` MUST NOT be falsely treated as a closed C-like enum!
-    let r_pa = hunt_function_safety_qfbv(&rs_path, &src, "rust", "PayloadArch::tag", 8, 4_000);
+    // 2. Single-scalar payload enum `PayloadArch` is now canonically modeled in v0.24.0,
+    //    while multi-field/non-scalar `ExoticEnum` MUST still fail closed as unmodeled!
+    let r_pa =
+        hunt_function_safety_qfbv(&rs_path, &src, "rust", "PayloadArch::tag", 8, 4_000).unwrap();
     assert!(
-        r_pa.is_err(),
-        "payload enum must fail closed as unmodeled, got {r_pa:?}"
+        matches!(r_pa, HuntSafetyOutcome::VerifiedSafe { .. }),
+        "single-scalar tagged enum should prove VerifiedSafe, got {r_pa:?}"
+    );
+    let r_ex = hunt_function_safety_qfbv(&rs_path, &src, "rust", "ExoticEnum::tag", 8, 4_000);
+    assert!(
+        r_ex.is_err(),
+        "multi-field/String payload enum must fail closed as unmodeled, got {r_ex:?}"
     );
 
     // 3. `Cursor::read_u16_safe` proves VerifiedSafe; `read_u16_buggy` catches `self.pos + 2` overflow!
@@ -1604,4 +1625,260 @@ pub fn is_mut_ref_prefix(raw: &str) -> bool {
         matches!(r_str, HuntSafetyOutcome::VerifiedSafe { .. }),
         "{r_str:?}"
     );
+}
+
+#[test]
+fn v023_rust_bitnot_try_into_copy_from_slice_let_else_closures_and_utf8() {
+    use crate::source_qfbv::{hunt_function_safety_qfbv, HuntSafetyOutcome};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let rs_path = tmp.path().join("v023_idioms.rs");
+    std::fs::write(
+        &rs_path,
+        r#"
+pub const MAGIC: [u8; 4] = *b"CPRF";
+pub const FRAME_LEN: usize = 8;
+
+pub fn bitnot_mask(x: i64, shift: u32) -> i64 {
+    if shift < 64 {
+        x | (!0i64 << shift)
+    } else {
+        x
+    }
+}
+
+pub fn read_u32_safe(buf: &[u8], off: usize) -> Option<u32> {
+    let end = off.checked_add(4)?;
+    Some(u32::from_le_bytes(buf.get(off..end)?.try_into().ok()?))
+}
+
+pub fn read_u32_buggy(buf: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(buf.get(off..off + 4)?.try_into().ok()?))
+}
+
+pub fn oversized_try_into_must_fail_closed(buf: &[u8]) -> Option<u8> {
+    if buf.len() < 32 {
+        return None;
+    }
+    let arr: [u8; 32] = buf[0..32].try_into().ok()?;
+    Some(arr[0])
+}
+
+pub fn encode_frame_safe(val: u32) -> [u8; FRAME_LEN] {
+    let mut out = [0u8; FRAME_LEN];
+    out[0..4].copy_from_slice(&MAGIC);
+    out[4..8].copy_from_slice(&val.to_le_bytes());
+    out
+}
+
+pub fn encode_frame_bad_len(val: u32) -> [u8; FRAME_LEN] {
+    let mut out = [0u8; FRAME_LEN];
+    out[0..3].copy_from_slice(&MAGIC);
+    out[4..8].copy_from_slice(&val.to_le_bytes());
+    out
+}
+
+pub fn count_lines_and_find(text: &str, offset: usize) -> Option<usize> {
+    let prefix = &text.as_bytes()[..offset.min(text.len())];
+    let nl_count = prefix.iter().filter(|&&b| b == b'\n').count() + 1;
+    let first_nul = prefix.iter().position(|&b| b == 0).or_else(|| Some(0));
+    let Some(pos) = first_nul else {
+        return None;
+    };
+    if (1..=32).contains(&nl_count) {
+        nl_count.checked_add(pos)
+    } else {
+        None
+    }
+}
+
+pub fn utf8_checked_safe(raw: &[u8]) -> bool {
+    core::str::from_utf8(raw).is_ok()
+}
+
+pub fn utf8_unchecked_unwrap_bug(raw: &[u8]) -> usize {
+    core::str::from_utf8(raw).unwrap().len()
+}
+"#,
+    )
+    .unwrap();
+    let src = std::fs::read_to_string(&rs_path).unwrap();
+
+    // 1. Rust unary `!0i64` bitwise complement
+    let r_bn = hunt_function_safety_qfbv(&rs_path, &src, "rust", "bitnot_mask", 8, 4_000).unwrap();
+    assert!(
+        matches!(r_bn, HuntSafetyOutcome::VerifiedSafe { .. }),
+        "{r_bn:?}"
+    );
+
+    // 2. `.try_into()` safe vs `off + 4` overflow bug vs oversized `K > slice_cap` fail-closed
+    let r_ok =
+        hunt_function_safety_qfbv(&rs_path, &src, "rust", "read_u32_safe", 8, 4_000).unwrap();
+    assert!(
+        matches!(r_ok, HuntSafetyOutcome::VerifiedSafe { .. }),
+        "{r_ok:?}"
+    );
+
+    let r_ovf =
+        hunt_function_safety_qfbv(&rs_path, &src, "rust", "read_u32_buggy", 8, 4_000).unwrap();
+    assert!(
+        matches!(
+            r_ovf,
+            HuntSafetyOutcome::BugFound { ref bug_class, .. } if bug_class == "ArithmeticOverflow"
+        ),
+        "expected ArithmeticOverflow on off + 4, got {r_ovf:?}"
+    );
+
+    let r_fc = hunt_function_safety_qfbv(
+        &rs_path,
+        &src,
+        "rust",
+        "oversized_try_into_must_fail_closed",
+        8,
+        4_000,
+    );
+    assert!(
+        r_fc.is_err(),
+        "oversized K=32 > slice cap=16 must fail closed, got {r_fc:?}"
+    );
+
+    // 3. `.copy_from_slice` valid vs mismatched destination slice length panic
+    let r_enc =
+        hunt_function_safety_qfbv(&rs_path, &src, "rust", "encode_frame_safe", 8, 4_000).unwrap();
+    assert!(
+        matches!(r_enc, HuntSafetyOutcome::VerifiedSafe { .. }),
+        "{r_enc:?}"
+    );
+
+    let r_bad_enc =
+        hunt_function_safety_qfbv(&rs_path, &src, "rust", "encode_frame_bad_len", 8, 4_000)
+            .unwrap();
+    assert!(
+        matches!(
+            r_bad_enc,
+            HuntSafetyOutcome::BugFound { ref bug_class, .. } if bug_class == "ExplicitPanicOrAssert"
+        ),
+        "expected copy_from_slice length mismatch panic, got {r_bad_enc:?}"
+    );
+
+    // 4. `.iter().filter().count()`, `.position()`, `.or_else(|| ...)`, `let-else`, `(1..=32).contains(&x)`
+    let r_cl = hunt_function_safety_qfbv(&rs_path, &src, "rust", "count_lines_and_find", 8, 6_000)
+        .unwrap();
+    assert!(
+        matches!(r_cl, HuntSafetyOutcome::VerifiedSafe { .. }),
+        "{r_cl:?}"
+    );
+
+    // 5. RFC-3629 `core::str::from_utf8`: checked `.is_ok()` is VerifiedSafe; `.unwrap()` catches invalid UTF-8!
+    let r_u8_ok =
+        hunt_function_safety_qfbv(&rs_path, &src, "rust", "utf8_checked_safe", 8, 6_000).unwrap();
+    assert!(
+        matches!(r_u8_ok, HuntSafetyOutcome::VerifiedSafe { .. }),
+        "{r_u8_ok:?}"
+    );
+
+    let r_u8_bug = hunt_function_safety_qfbv(
+        &rs_path,
+        &src,
+        "rust",
+        "utf8_unchecked_unwrap_bug",
+        8,
+        6_000,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            r_u8_bug,
+            HuntSafetyOutcome::BugFound { ref bug_class, .. } if bug_class == "UnwrapOnNoneOrErr"
+        ),
+        "expected UnwrapOnNoneOrErr on invalid UTF-8 bytes, got {r_u8_bug:?}"
+    );
+}
+
+#[test]
+fn v024_tuple_structs_tagged_enums_struct_eq_match_guards_and_str_split() {
+    use crate::source_qfbv::{hunt_function_safety_qfbv, HuntSafetyOutcome};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let rs_path = tmp.path().join("v024_idioms.rs");
+    std::fs::write(
+        &rs_path,
+        r#"
+pub struct Counter(u64);
+
+impl Counter {
+    pub fn new(v: u64) -> Self {
+        Self(v)
+    }
+
+    pub fn bump_safe(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(1);
+        self.0
+    }
+}
+
+pub enum Op {
+    Noop,
+    Add(u8),
+    Sub(u8),
+}
+
+pub fn eval_ops(ops: &[Op], init: u64) -> u64 {
+    let mut acc = init;
+    for &op in ops {
+        match op {
+            Op::Noop => {}
+            Op::Add(k) if k > 0 => acc = acc.wrapping_add(u64::from(k)),
+            Op::Add(_) => {}
+            Op::Sub(k) => acc = acc.wrapping_sub(u64::from(k)),
+        }
+    }
+    acc
+}
+
+pub fn host_flag(opt: Option<u8>) -> bool {
+    let target = if cfg!(target_os = "linux") {
+        Some(1u8)
+    } else {
+        Some(2u8)
+    };
+    let val = if let Some(x) = opt { x } else { 0u8 };
+    opt == target || val == 0
+}
+
+pub fn safe_ident_and_path(raw: &str) -> bool {
+    let clean = raw.trim_end_matches('/');
+    if clean.split('/').any(|seg| seg.is_empty() || seg == "..") {
+        return false;
+    }
+    if let Some((lhs, rhs)) = clean.split_once(':') {
+        let mut chars = lhs.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        return (first.is_ascii_alphabetic() || first == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && rhs.find('/').is_none();
+    }
+    true
+}
+"#,
+    )
+    .unwrap();
+    let src = std::fs::read_to_string(&rs_path).unwrap();
+
+    for fn_name in [
+        "Counter::new",
+        "Counter::bump_safe",
+        "eval_ops",
+        "host_flag",
+        "safe_ident_and_path",
+    ] {
+        let r = hunt_function_safety_qfbv(&rs_path, &src, "rust", fn_name, 8, 8_000)
+            .unwrap_or_else(|e| panic!("{fn_name} failed: {e}"));
+        assert!(
+            matches!(r, HuntSafetyOutcome::VerifiedSafe { .. }),
+            "expected {fn_name} VerifiedSafe, got {r:?}"
+        );
+    }
 }

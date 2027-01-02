@@ -131,7 +131,7 @@ dependencies = [
 
 [[package]]
 name = "cellproof"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -151,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "cellproof-core"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "ed25519-dalek",
  "hmac",
@@ -162,7 +162,7 @@ dependencies = [
 
 [[package]]
 name = "cellproof-engine"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "cellproof-core",
  "hmac",

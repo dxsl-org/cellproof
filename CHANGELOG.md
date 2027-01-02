@@ -3,6 +3,45 @@
 All notable changes to **CellProof** (`cellproof-core`, `cellproof-engine`, `cellproof`) are
 documented in this file.
 
+## [0.24.0] — Tuple Structs, Tagged Payload Enums, Structural Equality, Match Guards & Pure `&str` Processing (`124 VerifiedSafe`)
+
+### Deeper Real-World Rust Idiom Coverage (`source_qfbv`, `bug_hunt`)
+- **Tuple Structs, Structural `==`/`!=`, & Canonical Tagged Single-Payload Algebraic `enum`s:**
+  - Extended `collect_module_structs` to support Rust tuple structs (`struct Lit(u32);`, `struct SplitMix64(u64);`), tuple-struct construction `Self(v)` / `Name(v)`, and numeric field assignment (`self.0 = ...;`, `self.0 += ...;`).
+  - Added recursive structural equality `eval_symval_eq` for `Option == Option`, `Result == Result`, tuples, local structs, and tagged enums (unlocking `CancelVerifyJob::decode` and `Option<T> == Some(...)` comparisons).
+  - Added canonical tagged single-scalar-payload `enum` modeling (`collect_tagged_enums`, e.g., `BinaryArch { X86_64, Aarch64, Riscv64, Unknown(u32) }`, `TriOp`), recursive slice/array/struct enum-field domain constraints (`apply_domain_at_segments` for `&[TriOp]` and `TargetTriple`), and fixed `SExpr::Cast` not to leak target type hints into operand evaluation (`(self.var() + 1) as i32`).
+- **Control Flow, `cfg!`, Match Guards, Statement-Valued Match Arms & Multi-Variable Pattern Binding:**
+  - Modeled Rust `cfg!(...)` as a symbolic unconstrained boolean (simultaneously proving all target OS/arch branches such as `TargetTriple::host_default`), `if let` in expression position, `match` arm guards (`pat if cond => ...`), statement-valued `match` arms (`=> x += 1,`, `=> debug_line = Some(...),`), `debug_assert!` / `assert_eq!` / `debug_assert_eq!`, and multi-variable bindings in `Some((a, b))` across `Match`, `IfLet`, and `LetElse`.
+- **Pure `&str` / UTF-8 `.chars()` Methods & Demand-Driven UTF-8 Precondition:**
+  - Added `.trim_start_matches()`, `.trim_end_matches()`, `.trim_matches()`, `.find()`, `.rfind()` (with constant-needle fast path), `.split_once()`, `.rsplit_once()`, linear O(`cap + 1`) `.split(delim).any()`/`.all()`, stateful UTF-8 `Chars<'a>` (`.chars().next()` with O(1) 3-mux shift, `.chars().any()`, `.chars().all()`), and `char::len_utf8()`, applying the RFC-3629 UTF-8 `&str` precondition strictly on demand when `.chars()` is invoked.
+- **Self-Dogfooding Bug Fixes Caught in Core SAT Solver & Differential Fuzzer (`124 VerifiedSafe`, `0` Bugs, `0` False Positives):**
+  - Expanding dogfood coverage jumped unique `VerifiedSafe` functions across all 83 production files from `107` -> **`124`** (**`69 / 256`** in `cellproof-core`, **`51`** in `cellproof-engine`, `4` in `cellproof-cli`), with `0` `bugs_found` and `0` false positives.
+  - Caught & fixed 5 real latent bugs in CellProof's own SAT solver & differential fuzzer:
+    1. `crates/cellproof-engine/src/diff_fuzz.rs` (`SplitMix64::next_usize`): guarded `bound == 0` div-by-zero panic.
+    2. `crates/cellproof-engine/src/diff_fuzz.rs` (`SplitMix64::next_edge_or_rand` & `sign_extend_to_i128`): guarded `width == 0` underflow and `width > 64` shift-overflow panics.
+    3. `crates/cellproof-engine/src/qfbv_solver.rs` (`Lit::from_signed` & `Lit::to_signed`): eliminated `s == 0` panic/underflow and `-i32::MIN` negation overflow on `self.0 >= 0xFFFF_FFFE`.
+  - Raised continuous CI self-dogfood gate in `hunt_self_dogfoods_cellproof_core_with_zero_false_positives` from `>= 60` to **`>= 68`** unique `VerifiedSafe` functions in `cellproof-core`.
+
+## [0.23.0] — Deep Rust Idiom Coverage (107 `VerifiedSafe` Self-Dogfood, 19 Binary/PCE/DWARF/ELF Overflow Fixes)
+
+### Production Source-Layer TCB Expansion (`source_qfbv`, `bug_hunt`)
+- **Rust Unary `!` Bitwise Complement & Expanded Module `const` / Array Repeat Folding:**
+  - Fixed Rust unary `!` on integer operands to implement `core::ops::Not` bitwise complement (while preserving C/C++/TS logical `!int -> int == 0`), unlocking signed LEB128 (`!0i64 << shift`) and bitmask checks (`flags & !0x000f`).
+  - Extended `collect_module_consts` to fold chained binary integer operators (`+`, `-`, `*`, `<<`, `>>`, `|`, `&`, `^`), resolve earlier `const` references, collect byte-string/string/alias constants (`const MAGIC: [u8; 4] = *b"CPRF";`, tracking bracket depth inside `[u8; 4]`), and allow constant identifiers in `[init; CONST_LEN]` array repeats.
+- **Checked `.try_into()`, `.copy_from_slice()`, `.as_str()`/`.as_slice()`, `.contains()`, Range `.contains()`, & Exact RFC-3629 `core::str::from_utf8`:**
+  - Propagated fixed-array target lengths into slice `.try_into()` calls (`u16/u32/u64/i16/i32/i64::{from_le_bytes, from_be_bytes}` and `let a: [T; N] = ...`) with a fail-closed soundness guard refusing `K > slice_cap` so oversized packet decoders are never vacuously proved.
+  - Modeled mutable `dst.copy_from_slice(&src)` / `dst[a..b].copy_from_slice(&src)` checking both slice bounds (`IndexOutOfBounds`) and exact length equality (`ExplicitPanicOrAssert`).
+  - Modeled parenthesized Rust ranges `(a..=b).contains(&x)`, slice/substring `.contains(...)`, `.as_str()`/`.as_slice()`, and an exact 8-state RFC-3629 symbolic UTF-8 DFA for `core::str::from_utf8` / `std::str::from_utf8` returning `Result<&str, u8>`.
+- **`let-else`, Catch-All Match Bindings, Enumerated Loops, & Inline Combinator Closures:**
+  - Added Rust `let Some(v) / Ok(v) / Err(e) / None = expr else { ... };`, bare wildcard match bindings (`other => ...`), `for &b` / `for (i, &b) in slice.iter().enumerate()[.skip(n)]`, inline combinator closures (`|| ...`, `|x| ...`, `u8::is_ascii_*` fn refs) across `bool`/`Option`/`Result`/bounded slices (`.then`, `.then_some`, `.unwrap_or_else`, `.or_else`, `.ok_or`, `.ok_or_else`, `.map`, `.map_or`, `.and_then`, `.is_some_and`, `.is_ok_and`, `.any`, `.all`, `.position`, `.rposition`, O(`cap`) `.filter().count()`).
+  - Aligned `hunt_function_safety_qfbv` loop unwind floor with bounded slice parameter capacity (`max_slice_cap + 1`) and increased parallel hunt worker stack size (`16 MB`, plus `#[inline(never)]` cold evaluators) to eliminate spurious `UnwindInconclusive` and debug-build stack overflows.
+- **Self-Dogfooding Bug Fixes Caught Across Binary/PCE/DWARF/ELF/Lifter Parsers:**
+  - Expanding dogfood coverage jumped unique `VerifiedSafe` functions across all 83 production files from `66` -> **`107`** (**`65 / 256`** in `cellproof-core` alone, `38` in `cellproof-engine`, `4` in `cellproof-cli`), with **`0` `bugs_found`** and **`0` `unwind_inconclusive`**.
+  - `cellproof hunt` directly uncovered **17 real latent `usize` arithmetic overflow bugs** (`off + 2/4/8` before `.get(...)`) across `crates/cellproof-core/src/binary/mod.rs`, `crates/cellproof-core/src/binary/dwarf.rs`, `crates/cellproof-core/src/pce.rs`, `crates/cellproof-engine/src/binary_verify/mod.rs`, and `crates/cellproof-engine/src/adapters/lean_v4/lifters.rs` (plus **2 ELF64 header `hdr + 64` overflows** in `crates/cellproof-core/src/receipt.rs`). Fixed all 19 sites with `checked_add(...)` and re-proved all 17 reader functions `VerifiedSafe` (`rup_checked=true`).
+  - Raised continuous CI self-dogfood gate in `hunt_self_dogfoods_cellproof_core_with_zero_false_positives` from `>= 40` to **`>= 60`** unique `VerifiedSafe` functions in `cellproof-core`.
+- **Rust Dynamic Fuzzing Upgrades (`source_fuzz.rs`, Strictly `V1`):**
+  - Added lifetime-parameter stripping (`fn foo<'a>(s: &'a str)`), local closed C-like `enum` auto-discovery, `Option<T>` synthesis, and rich ASCII/punctuation/multibyte-UTF-8 string generation while keeping `assurance_level` strictly capped at `V1`.
+
 ## [0.22.0] — Expanded Real-World TCB Dogfood Coverage (DWARF, Wire, Enums, `&mut self`, `&str` & Struct Fuzzing)
 
 ### Binary/Wire/DWARF Parser Coverage & Soundness (`source_qfbv`, `bug_hunt`)

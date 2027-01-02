@@ -196,7 +196,7 @@ pub fn extract_elf64_proof_note(elf: &[u8]) -> Option<&[u8]> {
         return None;
     }
     let strtab_hdr = shoff.checked_add(shstrndx.checked_mul(shentsize)?)?;
-    if strtab_hdr + 64 > elf.len() {
+    if strtab_hdr.checked_add(64)? > elf.len() {
         return None;
     }
     let strtab_off =
@@ -210,7 +210,7 @@ pub fn extract_elf64_proof_note(elf: &[u8]) -> Option<&[u8]> {
 
     for idx in 0..shnum {
         let hdr = shoff.checked_add(idx.checked_mul(shentsize)?)?;
-        if hdr + 64 > elf.len() {
+        if hdr.checked_add(64)? > elf.len() {
             return None;
         }
         let name_off = u32::from_le_bytes(elf[hdr..hdr + 4].try_into().ok()?) as usize;

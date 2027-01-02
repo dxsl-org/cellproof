@@ -7,6 +7,48 @@ use super::*;
 
 const MEASURE_WIDTH: usize = MATH_WIDTH + 2;
 
+fn expr_always_diverges(expr: &SExpr) -> bool {
+    match expr {
+        SExpr::EarlyReturn(_) | SExpr::ExplicitTrap(_) => true,
+        SExpr::Block { stmts, tail } => {
+            stmts_always_diverge(stmts) || tail.as_deref().is_some_and(expr_always_diverges)
+        }
+        SExpr::Ternary { then_e, else_e, .. } => {
+            expr_always_diverges(then_e) && expr_always_diverges(else_e)
+        }
+        SExpr::Match {
+            arms, default_arm, ..
+        } => {
+            !arms.is_empty()
+                && arms.iter().all(|(_, _, ae)| expr_always_diverges(ae))
+                && default_arm.as_deref().is_none_or(expr_always_diverges)
+        }
+        _ => false,
+    }
+}
+
+fn stmts_always_diverge(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|st| match st {
+        Stmt::Return(_) | Stmt::Break | Stmt::Continue => true,
+        Stmt::Expr(e) => expr_always_diverges(e),
+        Stmt::If {
+            then_body,
+            else_body,
+            ..
+        }
+        | Stmt::IfLet {
+            then_body,
+            else_body,
+            ..
+        } => {
+            !else_body.is_empty()
+                && stmts_always_diverge(then_body)
+                && stmts_always_diverge(else_body)
+        }
+        _ => false,
+    })
+}
+
 fn expr_may_return(expr: &SExpr) -> bool {
     match expr {
         SExpr::Try(_) | SExpr::EarlyReturn(_) => true,
@@ -47,14 +89,19 @@ fn expr_may_return(expr: &SExpr) -> bool {
             default_arm,
         } => {
             expr_may_return(scrutinee)
-                || arms.iter().any(|(_, e)| expr_may_return(e))
+                || arms
+                    .iter()
+                    .any(|(_, g, e)| g.as_ref().is_some_and(expr_may_return) || expr_may_return(e))
                 || default_arm.as_deref().is_some_and(expr_may_return)
         }
+        SExpr::Closure { body, .. } => expr_may_return(body),
         SExpr::Int(_, _)
         | SExpr::Bool(_)
+        | SExpr::SymbolicBool
         | SExpr::ByteSliceLit(_)
         | SExpr::NullLit
-        | SExpr::Var(_) => false,
+        | SExpr::Var(_)
+        | SExpr::FnRef(_) => false,
     }
 }
 
@@ -104,6 +151,25 @@ fn stmts_may_return(stmts: &[Stmt]) -> bool {
                     return true;
                 }
             }
+            Stmt::LetElse {
+                scrutinee,
+                else_body,
+                ..
+            } => {
+                if expr_may_return(scrutinee) || stmts_may_return(else_body) {
+                    return true;
+                }
+            }
+            Stmt::CopyFromSlice {
+                start, end, src, ..
+            } => {
+                if start.as_ref().is_some_and(expr_may_return)
+                    || end.as_ref().is_some_and(expr_may_return)
+                    || expr_may_return(src)
+                {
+                    return true;
+                }
+            }
             Stmt::While { cond, body } => {
                 if expr_may_return(cond) || stmts_may_return(body) {
                     return true;
@@ -129,8 +195,13 @@ fn stmts_may_return(stmts: &[Stmt]) -> bool {
                     return true;
                 }
             }
-            Stmt::ForEach { iter, body, .. } => {
-                if expr_may_return(iter) || stmts_may_return(body) {
+            Stmt::ForEach {
+                skip, iter, body, ..
+            } => {
+                if skip.as_ref().is_some_and(expr_may_return)
+                    || expr_may_return(iter)
+                    || stmts_may_return(body)
+                {
                     return true;
                 }
             }
@@ -209,18 +280,24 @@ fn collect_assigned_vars_expr(expr: &SExpr, out: &mut BTreeSet<String>) {
             default_arm,
         } => {
             collect_assigned_vars_expr(scrutinee, out);
-            for (_, e) in arms {
+            for (_, g, e) in arms {
+                if let Some(ge) = g {
+                    collect_assigned_vars_expr(ge, out);
+                }
                 collect_assigned_vars_expr(e, out);
             }
             if let Some(de) = default_arm {
                 collect_assigned_vars_expr(de, out);
             }
         }
+        SExpr::Closure { body, .. } => collect_assigned_vars_expr(body, out),
         SExpr::Int(_, _)
         | SExpr::Bool(_)
+        | SExpr::SymbolicBool
         | SExpr::ByteSliceLit(_)
         | SExpr::NullLit
-        | SExpr::Var(_) => {}
+        | SExpr::Var(_)
+        | SExpr::FnRef(_) => {}
     }
 }
 
@@ -265,6 +342,57 @@ fn collect_assigned_vars(stmts: &[Stmt], out: &mut BTreeSet<String>) {
                 collect_assigned_vars(then_body, out);
                 collect_assigned_vars(else_body, out);
             }
+            Stmt::LetElse {
+                pat,
+                scrutinee,
+                else_body,
+            } => {
+                fn collect_pat_binds(pat: &MatchPat, out: &mut BTreeSet<String>) {
+                    match pat {
+                        MatchPat::Bind(b) => {
+                            out.insert(b.clone());
+                        }
+                        MatchPat::Tuple(subs) => {
+                            for sp in subs {
+                                collect_pat_binds(sp, out);
+                            }
+                        }
+                        MatchPat::Adt { bind, subpat, .. } => {
+                            if let Some(b) = bind {
+                                out.insert(b.clone());
+                            }
+                            if let Some(sp) = subpat {
+                                collect_pat_binds(sp, out);
+                            }
+                        }
+                        MatchPat::TaggedEnum {
+                            subpat: Some(sp), ..
+                        } => {
+                            collect_pat_binds(sp, out);
+                        }
+                        _ => {}
+                    }
+                }
+                collect_pat_binds(pat, out);
+                collect_assigned_vars_expr(scrutinee, out);
+                collect_assigned_vars(else_body, out);
+            }
+            Stmt::CopyFromSlice {
+                name,
+                start,
+                end,
+                src,
+                ..
+            } => {
+                out.insert(name.clone());
+                if let Some(s) = start {
+                    collect_assigned_vars_expr(s, out);
+                }
+                if let Some(e) = end {
+                    collect_assigned_vars_expr(e, out);
+                }
+                collect_assigned_vars_expr(src, out);
+            }
             Stmt::While { cond, body } => {
                 collect_assigned_vars_expr(cond, out);
                 collect_assigned_vars(body, out);
@@ -288,8 +416,20 @@ fn collect_assigned_vars(stmts: &[Stmt], out: &mut BTreeSet<String>) {
                 }
                 collect_assigned_vars(body, out);
             }
-            Stmt::ForEach { var, iter, body } => {
+            Stmt::ForEach {
+                idx_var,
+                var,
+                skip,
+                iter,
+                body,
+            } => {
+                if let Some(iv) = idx_var {
+                    out.insert(iv.clone());
+                }
                 out.insert(var.clone());
+                if let Some(sk) = skip {
+                    collect_assigned_vars_expr(sk, out);
+                }
                 collect_assigned_vars_expr(iter, out);
                 collect_assigned_vars(body, out);
             }
@@ -302,6 +442,136 @@ fn collect_assigned_vars(stmts: &[Stmt], out: &mut BTreeSet<String>) {
             Stmt::Line(_) | Stmt::Break | Stmt::Continue | Stmt::Noop => {}
         }
     }
+}
+
+/// Exact RFC-3629 UTF-8 8-state DFA validator over a bounded symbolic byte slice.
+/// Shared by `core::str::from_utf8` and Safe-Rust `&str` input preconditions.
+#[inline(never)]
+pub(super) fn eval_utf8_valid_lit(
+    solver: &mut BvSolver,
+    elems: &[SymVal],
+    len_bv: &Bv,
+) -> Result<i32, String> {
+    let len_64 = if len_bv.width() == 64 {
+        len_bv.clone()
+    } else if len_bv.width() < 64 {
+        solver.bv_zero_extend(len_bv, 64 - len_bv.width())
+    } else {
+        solver.bv_extract(len_bv, 63, 0)
+    };
+    let mut state = solver.bv_const(0, 3);
+    let mut valid = LIT_TRUE;
+    let s0 = solver.bv_const(0, 3);
+    let s1 = solver.bv_const(1, 3);
+    let s2 = solver.bv_const(2, 3);
+    let s3 = solver.bv_const(3, 3);
+    let s4 = solver.bv_const(4, 3);
+    let s5 = solver.bv_const(5, 3);
+    let s6 = solver.bv_const(6, 3);
+    let s7 = solver.bv_const(7, 3);
+    let range_u8 = |solver: &mut BvSolver, b: &Bv, lo: u8, hi: u8| -> i32 {
+        let c_lo = solver.bv_const(u128::from(lo), 8);
+        let c_hi = solver.bv_const(u128::from(hi), 8);
+        let ge = solver.bv_ule(&c_lo, b);
+        let le = solver.bv_ule(b, &c_hi);
+        solver.and(ge, le)
+    };
+    for (k, el) in elems.iter().enumerate() {
+        let SymVal::Int { bv: raw_b, .. } = el else {
+            return Err(String::from("UTF-8 check requires u8 slice elements"));
+        };
+        let b = if raw_b.width() == 8 {
+            raw_b.clone()
+        } else if raw_b.width() < 8 {
+            solver.bv_zero_extend(raw_b, 8 - raw_b.width())
+        } else {
+            solver.bv_extract(raw_b, 7, 0)
+        };
+        let k_bv = solver.bv_const(k as u128, 64);
+        let active_k = solver.bv_ult(&k_bv, &len_64);
+
+        let is_s0 = solver.bv_eq(&state, &s0);
+        let is_s1 = solver.bv_eq(&state, &s1);
+        let is_s2 = solver.bv_eq(&state, &s2);
+        let is_s3 = solver.bv_eq(&state, &s3);
+        let is_s4 = solver.bv_eq(&state, &s4);
+        let is_s5 = solver.bv_eq(&state, &s5);
+        let is_s6 = solver.bv_eq(&state, &s6);
+        let is_s7 = solver.bv_eq(&state, &s7);
+
+        let is_ascii = range_u8(solver, &b, 0x00, 0x7f);
+        let is_2b = range_u8(solver, &b, 0xc2, 0xdf);
+        let is_e0 = range_u8(solver, &b, 0xe0, 0xe0);
+        let is_3a = range_u8(solver, &b, 0xe1, 0xec);
+        let is_ed = range_u8(solver, &b, 0xed, 0xed);
+        let is_3b = range_u8(solver, &b, 0xee, 0xef);
+        let is_3norm = solver.or(is_3a, is_3b);
+        let is_f0 = range_u8(solver, &b, 0xf0, 0xf0);
+        let is_4norm = range_u8(solver, &b, 0xf1, 0xf3);
+        let is_f4 = range_u8(solver, &b, 0xf4, 0xf4);
+
+        let is_cont = range_u8(solver, &b, 0x80, 0xbf);
+        let is_a0_bf = range_u8(solver, &b, 0xa0, 0xbf);
+        let is_80_9f = range_u8(solver, &b, 0x80, 0x9f);
+        let is_90_bf = range_u8(solver, &b, 0x90, 0xbf);
+        let is_80_8f = range_u8(solver, &b, 0x80, 0x8f);
+
+        let lead_ok = {
+            let t1 = solver.or(is_ascii, is_2b);
+            let t2 = solver.or(is_e0, is_3norm);
+            let t3 = solver.or(is_ed, is_f0);
+            let t4 = solver.or(is_4norm, is_f4);
+            let t12 = solver.or(t1, t2);
+            let t34 = solver.or(t3, t4);
+            solver.or(t12, t34)
+        };
+        let step_ok = {
+            let ok0 = solver.and(is_s0, lead_ok);
+            let ok1 = solver.and(is_s1, is_cont);
+            let ok2 = solver.and(is_s2, is_cont);
+            let ok3 = solver.and(is_s3, is_a0_bf);
+            let ok4 = solver.and(is_s4, is_80_9f);
+            let ok5 = solver.and(is_s5, is_cont);
+            let ok6 = solver.and(is_s6, is_90_bf);
+            let ok7 = solver.and(is_s7, is_80_8f);
+            let a = solver.or(ok0, ok1);
+            let c = solver.or(ok2, ok3);
+            let d = solver.or(ok4, ok5);
+            let e = solver.or(ok6, ok7);
+            let ac = solver.or(a, c);
+            let de = solver.or(d, e);
+            solver.or(ac, de)
+        };
+        let imp = solver.or(-active_k, step_ok);
+        valid = solver.and(valid, imp);
+
+        let next_from_s0 = {
+            let mut ns = s0.clone();
+            ns = solver.bv_ite(is_2b, &s1, &ns);
+            ns = solver.bv_ite(is_3norm, &s2, &ns);
+            ns = solver.bv_ite(is_e0, &s3, &ns);
+            ns = solver.bv_ite(is_ed, &s4, &ns);
+            ns = solver.bv_ite(is_4norm, &s5, &ns);
+            ns = solver.bv_ite(is_f0, &s6, &ns);
+            ns = solver.bv_ite(is_f4, &s7, &ns);
+            ns
+        };
+        let to_s1 = {
+            let t23 = solver.or(is_s2, is_s3);
+            solver.or(t23, is_s4)
+        };
+        let to_s2 = {
+            let t56 = solver.or(is_s5, is_s6);
+            solver.or(t56, is_s7)
+        };
+        let mut next_state = s0.clone();
+        next_state = solver.bv_ite(is_s0, &next_from_s0, &next_state);
+        next_state = solver.bv_ite(to_s1, &s1, &next_state);
+        next_state = solver.bv_ite(to_s2, &s2, &next_state);
+        state = solver.bv_ite(active_k, &next_state, &state);
+    }
+    let ended_clean = solver.bv_eq(&state, &s0);
+    Ok(solver.and(valid, ended_clean))
 }
 
 impl<'a> SymExec<'a> {
@@ -879,14 +1149,956 @@ impl<'a> SymExec<'a> {
         Ok(eq)
     }
 
+    #[inline(never)]
+    fn eval_slice_contains_method(
+        &mut self,
+        elems: &[SymVal],
+        len_bv: &Bv,
+        len_ty: SymType,
+        needle_v: SymVal,
+    ) -> Result<SymVal, String> {
+        match needle_v {
+            SymVal::Slice {
+                elems: n_elems,
+                len_bv: n_len_raw,
+            } => {
+                if n_elems.len() > elems.len() {
+                    return Err(format!(
+                        "slice.contains() needle length ({}) exceeds symbolic slice max_len ({})",
+                        n_elems.len(),
+                        elems.len()
+                    ));
+                }
+                let n_len = if n_len_raw.width() == len_ty.width {
+                    n_len_raw
+                } else if n_len_raw.width() < len_ty.width {
+                    self.solver
+                        .bv_zero_extend(&n_len_raw, len_ty.width - n_len_raw.width())
+                } else {
+                    self.solver.bv_extract(&n_len_raw, len_ty.width - 1, 0)
+                };
+                let cap = elems.len();
+                let mut found = LIT_FALSE;
+                for pos in 0..=cap {
+                    let pos_bv = self.solver.bv_const(pos as u128, len_ty.width);
+                    let end_bv = self.solver.bv_add(&pos_bv, &n_len);
+                    let fits = self.solver.bv_ule(&end_bv, len_bv);
+                    let mut m_at = fits;
+                    for (j, nel) in n_elems.iter().enumerate() {
+                        let SymVal::Int { bv: nbv, .. } = nel else {
+                            return Err(String::from(
+                                "slice.contains() substring requires byte elements",
+                            ));
+                        };
+                        let j_bv = self.solver.bv_const(j as u128, len_ty.width);
+                        let active_j = self.solver.bv_ult(&j_bv, &n_len);
+                        let eq_j = if pos + j < cap {
+                            let SymVal::Int { bv: hbv, .. } = &elems[pos + j] else {
+                                return Err(String::from(
+                                    "slice.contains() haystack requires byte elements",
+                                ));
+                            };
+                            self.solver.bv_eq(hbv, nbv)
+                        } else {
+                            LIT_FALSE
+                        };
+                        let imp = self.solver.or(-active_j, eq_j);
+                        m_at = self.solver.and(m_at, imp);
+                    }
+                    found = self.solver.or(found, m_at);
+                }
+                Ok(SymVal::Bool(found))
+            }
+            SymVal::Array(n_elems) => {
+                if n_elems.len() > elems.len() {
+                    return Err(format!(
+                        "slice.contains() needle length ({}) exceeds symbolic slice max_len ({})",
+                        n_elems.len(),
+                        elems.len()
+                    ));
+                }
+                let n_len = self.solver.bv_const(n_elems.len() as u128, len_ty.width);
+                let cap = elems.len();
+                let mut found = LIT_FALSE;
+                for pos in 0..=(cap - n_elems.len()) {
+                    let pos_bv = self.solver.bv_const(pos as u128, len_ty.width);
+                    let end_bv = self.solver.bv_add(&pos_bv, &n_len);
+                    let mut m_at = self.solver.bv_ule(&end_bv, len_bv);
+                    for (j, nel) in n_elems.iter().enumerate() {
+                        let (SymVal::Int { bv: hbv, .. }, SymVal::Int { bv: nbv, .. }) =
+                            (&elems[pos + j], nel)
+                        else {
+                            return Err(String::from("slice.contains() requires byte elements"));
+                        };
+                        let eq_j = self.solver.bv_eq(hbv, nbv);
+                        m_at = self.solver.and(m_at, eq_j);
+                    }
+                    found = self.solver.or(found, m_at);
+                }
+                Ok(SymVal::Bool(found))
+            }
+            SymVal::Int { bv: tbv, .. } => {
+                let mut found = LIT_FALSE;
+                for (k, el) in elems.iter().enumerate() {
+                    let SymVal::Int { bv: ebv, .. } = el else {
+                        return Err(String::from("slice.contains() element type mismatch"));
+                    };
+                    let k_bv = self.solver.bv_const(k as u128, len_ty.width);
+                    let in_b = self.solver.bv_ult(&k_bv, len_bv);
+                    let ew = ebv.width().max(tbv.width());
+                    let e2 = if ebv.width() < ew {
+                        self.solver.bv_zero_extend(ebv, ew - ebv.width())
+                    } else {
+                        ebv.clone()
+                    };
+                    let t2 = if tbv.width() < ew {
+                        self.solver.bv_zero_extend(&tbv, ew - tbv.width())
+                    } else {
+                        tbv.clone()
+                    };
+                    let eq = self.solver.bv_eq(&e2, &t2);
+                    let hit = self.solver.and(in_b, eq);
+                    found = self.solver.or(found, hit);
+                }
+                Ok(SymVal::Bool(found))
+            }
+            SymVal::Bool(tb) => {
+                let mut found = LIT_FALSE;
+                for (k, el) in elems.iter().enumerate() {
+                    let SymVal::Bool(eb) = el else {
+                        return Err(String::from("slice.contains() element type mismatch"));
+                    };
+                    let k_bv = self.solver.bv_const(k as u128, len_ty.width);
+                    let in_b = self.solver.bv_ult(&k_bv, len_bv);
+                    let eq = self.solver.iff(*eb, tb);
+                    let hit = self.solver.and(in_b, eq);
+                    found = self.solver.or(found, hit);
+                }
+                Ok(SymVal::Bool(found))
+            }
+            _ => Err(String::from("slice.contains() unsupported target type")),
+        }
+    }
+
+    #[inline(never)]
+    fn eval_from_utf8_call(&mut self, av: SymVal) -> Result<SymVal, String> {
+        let (elems, len_bv) = match av {
+            SymVal::Array(e) => {
+                let lb = self.solver.bv_const(e.len() as u128, 64);
+                (e, lb)
+            }
+            SymVal::Slice {
+                elems: e,
+                len_bv: l,
+            } => {
+                let lb = if l.width() == 64 {
+                    l
+                } else if l.width() < 64 {
+                    self.solver.bv_zero_extend(&l, 64 - l.width())
+                } else {
+                    self.solver.bv_extract(&l, 63, 0)
+                };
+                (e, lb)
+            }
+            _ => {
+                return Err(String::from(
+                    "core::str::from_utf8 requires byte slice or array",
+                ));
+            }
+        };
+        let is_ok = eval_utf8_valid_lit(self.solver, &elems, &len_bv)?;
+        let mut m = BTreeMap::new();
+        m.insert(String::from("is_ok"), SymVal::Bool(is_ok));
+        m.insert(String::from("value"), SymVal::Slice { elems, len_bv });
+        m.insert(
+            String::from("err"),
+            SymVal::Int {
+                bv: self.solver.bv_const(1, 8),
+                ty: SymType::fixed(8, false),
+            },
+        );
+        Ok(SymVal::Struct(m))
+    }
+
+    #[inline(never)]
+    fn eval_symval_eq(&mut self, lv: &SymVal, rv: &SymVal) -> Result<i32, String> {
+        match (lv, rv) {
+            (SymVal::Bool(a), SymVal::Bool(b)) => Ok(self.solver.iff(*a, *b)),
+            (SymVal::Slice { .. } | SymVal::Array(_), SymVal::Slice { .. } | SymVal::Array(_)) => {
+                self.eval_slice_eq(lv, rv)
+            }
+            (SymVal::Int { .. }, SymVal::Int { .. }) => {
+                let (a, b, _) = self.unify_int_pair(lv, rv, None)?;
+                Ok(self.solver.bv_eq(&a, &b))
+            }
+            (a, b) if is_option_struct(a) && is_option_struct(b) => {
+                let (SymVal::Struct(am), SymVal::Struct(bm)) = (a, b) else {
+                    unreachable!()
+                };
+                let (Some(SymVal::Bool(as_l)), Some(SymVal::Bool(bs_l))) =
+                    (am.get("is_some"), bm.get("is_some"))
+                else {
+                    unreachable!()
+                };
+                let both_none = self.solver.and(-*as_l, -*bs_l);
+                let both_some = self.solver.and(*as_l, *bs_l);
+                let av = am.get("value").unwrap_or(&SymVal::Uninit);
+                let bv = bm.get("value").unwrap_or(&SymVal::Uninit);
+                let some_eq = if matches!(av, SymVal::Uninit) || matches!(bv, SymVal::Uninit) {
+                    LIT_FALSE
+                } else {
+                    let veq = self.eval_symval_eq(av, bv)?;
+                    self.solver.and(both_some, veq)
+                };
+                Ok(self.solver.or(both_none, some_eq))
+            }
+            (a, b) if is_result_struct(a) && is_result_struct(b) => {
+                let (SymVal::Struct(am), SymVal::Struct(bm)) = (a, b) else {
+                    unreachable!()
+                };
+                let (Some(SymVal::Bool(ao_l)), Some(SymVal::Bool(bo_l))) =
+                    (am.get("is_ok"), bm.get("is_ok"))
+                else {
+                    unreachable!()
+                };
+                let both_ok = self.solver.and(*ao_l, *bo_l);
+                let both_err = self.solver.and(-*ao_l, -*bo_l);
+                let av = am.get("value").unwrap_or(&SymVal::Uninit);
+                let bv = bm.get("value").unwrap_or(&SymVal::Uninit);
+                let ok_eq = if matches!(av, SymVal::Uninit) || matches!(bv, SymVal::Uninit) {
+                    LIT_FALSE
+                } else {
+                    let veq = self.eval_symval_eq(av, bv)?;
+                    self.solver.and(both_ok, veq)
+                };
+                let ae = am.get("err").unwrap_or(&SymVal::Uninit);
+                let be = bm.get("err").unwrap_or(&SymVal::Uninit);
+                let err_eq = if matches!(ae, SymVal::Uninit) || matches!(be, SymVal::Uninit) {
+                    LIT_FALSE
+                } else {
+                    let eeq = self.eval_symval_eq(ae, be)?;
+                    self.solver.and(both_err, eeq)
+                };
+                Ok(self.solver.or(ok_eq, err_eq))
+            }
+            (SymVal::Struct(am), SymVal::Struct(bm)) if am.len() == bm.len() => {
+                let mut acc = LIT_TRUE;
+                for (k, av) in am {
+                    let Some(bv) = bm.get(k) else {
+                        return Err(format!("struct equality field mismatch '{k}'"));
+                    };
+                    let feq = self.eval_symval_eq(av, bv)?;
+                    acc = self.solver.and(acc, feq);
+                }
+                Ok(acc)
+            }
+            _ => Err(String::from("unsupported operand types for '==' / '!='")),
+        }
+    }
+
+    #[inline(never)]
+    fn eval_trim_matches_method(
+        &mut self,
+        method: &str,
+        elems: Vec<SymVal>,
+        len_bv: Bv,
+        len_ty: SymType,
+        pat_v: SymVal,
+    ) -> Result<SymVal, String> {
+        let target_byte = match pat_v {
+            SymVal::Int { bv, .. } => {
+                if bv.width() == 8 {
+                    bv
+                } else if bv.width() < 8 {
+                    self.solver.bv_zero_extend(&bv, 8 - bv.width())
+                } else {
+                    let c127 = self.solver.bv_const(127, bv.width());
+                    let is_ascii = self.solver.bv_ule(&bv, &c127);
+                    if is_ascii == LIT_FALSE {
+                        return Err(format!(
+                            "slice.{method}() requires ASCII char or single-byte pattern"
+                        ));
+                    }
+                    self.solver.bv_extract(&bv, 7, 0)
+                }
+            }
+            SymVal::Slice {
+                elems: pe,
+                len_bv: _,
+            }
+            | SymVal::Array(pe)
+                if pe.len() == 1 =>
+            {
+                let SymVal::Int { bv, .. } = &pe[0] else {
+                    return Err(format!("slice.{method}() requires byte pattern"));
+                };
+                if bv.width() == 8 {
+                    bv.clone()
+                } else {
+                    self.solver.bv_extract(bv, 7, 0)
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "slice.{method}() requires ASCII char/u8 or 1-byte pattern"
+                ));
+            }
+        };
+        let cap = elems.len();
+        for el in &elems {
+            if !matches!(el, SymVal::Int { .. }) {
+                return Err(format!("slice.{method}() requires byte slice"));
+            }
+        }
+        let mut cur_start = self.solver.bv_const(0, len_ty.width);
+        let mut cur_end = len_bv;
+        let one = self.solver.bv_const(1, len_ty.width);
+        if method == "trim_start_matches" || method == "trim_matches" {
+            let mut still = LIT_TRUE;
+            for (k, el) in elems.iter().enumerate() {
+                let SymVal::Int { bv, .. } = el else {
+                    unreachable!()
+                };
+                let b8 = if bv.width() == 8 {
+                    bv.clone()
+                } else {
+                    self.solver.bv_extract(bv, 7, 0)
+                };
+                let k_bv = self.solver.bv_const(k as u128, len_ty.width);
+                let in_b = self.solver.bv_ult(&k_bv, &cur_end);
+                let is_m = self.solver.bv_eq(&b8, &target_byte);
+                let in_m = self.solver.and(in_b, is_m);
+                let step = self.solver.and(still, in_m);
+                still = step;
+                let next_s = self.solver.bv_add(&cur_start, &one);
+                cur_start = self.solver.bv_ite(step, &next_s, &cur_start);
+            }
+        }
+        if method == "trim_end_matches" || method == "trim_matches" {
+            for _ in 0..cap {
+                let non_empty = self.solver.bv_ult(&cur_start, &cur_end);
+                let last_idx = self.solver.bv_sub(&cur_end, &one);
+                let mut last_bv = match &elems[0] {
+                    SymVal::Int { bv, .. } => bv.clone(),
+                    _ => unreachable!(),
+                };
+                for (j, el) in elems.iter().enumerate().skip(1) {
+                    let SymVal::Int { bv, .. } = el else {
+                        unreachable!()
+                    };
+                    let j_bv = self.solver.bv_const(j as u128, len_ty.width);
+                    let is_j = self.solver.bv_eq(&last_idx, &j_bv);
+                    last_bv = self.solver.bv_ite(is_j, bv, &last_bv);
+                }
+                let b8 = if last_bv.width() == 8 {
+                    last_bv
+                } else {
+                    self.solver.bv_extract(&last_bv, 7, 0)
+                };
+                let is_m = self.solver.bv_eq(&b8, &target_byte);
+                let step = self.solver.and(non_empty, is_m);
+                cur_end = self.solver.bv_ite(step, &last_idx, &cur_end);
+            }
+        }
+        let new_len = self.solver.bv_sub(&cur_end, &cur_start);
+        let mut new_elems = Vec::with_capacity(cap);
+        if cap > 0 {
+            for k in 0..cap {
+                let k_bv = self.solver.bv_const(k as u128, len_ty.width);
+                let src_idx = self.solver.bv_add(&cur_start, &k_bv);
+                let mut acc = elems[0].clone();
+                for (j, el) in elems.iter().enumerate().skip(1) {
+                    let j_bv = self.solver.bv_const(j as u128, len_ty.width);
+                    let is_j = self.solver.bv_eq(&src_idx, &j_bv);
+                    acc = self.mux_val(is_j, el, &acc)?;
+                }
+                new_elems.push(acc);
+            }
+        }
+        Ok(SymVal::Slice {
+            elems: new_elems,
+            len_bv: new_len,
+        })
+    }
+
+    /// Locate first (`!rev`) or last (`rev`) byte offset where `pat_v` matches inside `elems[0..len_bv]`.
+    /// Returns `(found_lit, match_idx_bv, match_len_bv)`.
+    #[inline(never)]
+    fn eval_find_pos_and_len(
+        &mut self,
+        elems: &[SymVal],
+        len_bv: &Bv,
+        len_ty: SymType,
+        pat_v: SymVal,
+        rev: bool,
+    ) -> Result<(i32, Bv, Bv), String> {
+        let cap = elems.len();
+        let (n_elems, n_len) = match pat_v {
+            SymVal::Int { bv, .. } => {
+                let b8 = if bv.width() == 8 {
+                    bv
+                } else {
+                    self.solver.bv_extract(&bv, 7, 0)
+                };
+                (
+                    vec![SymVal::Int {
+                        bv: b8,
+                        ty: SymType::fixed(8, false),
+                    }],
+                    self.solver.bv_const(1, len_ty.width),
+                )
+            }
+            SymVal::Array(e) => {
+                let lb = self.solver.bv_const(e.len() as u128, len_ty.width);
+                (e, lb)
+            }
+            SymVal::Slice {
+                elems: e,
+                len_bv: l,
+            } => {
+                let lb = if l.width() == len_ty.width {
+                    l
+                } else if l.width() < len_ty.width {
+                    self.solver.bv_zero_extend(&l, len_ty.width - l.width())
+                } else {
+                    self.solver.bv_extract(&l, len_ty.width - 1, 0)
+                };
+                (e, lb)
+            }
+            _ => {
+                return Err(String::from(
+                    "find/split_once requires char/u8 or str/slice",
+                ))
+            }
+        };
+        if n_elems.len() > cap {
+            return Err(format!(
+                "find/split_once needle length ({}) exceeds symbolic slice max_len ({cap})",
+                n_elems.len()
+            ));
+        }
+        let mut const_n_len = Some(0usize);
+        for (bit_i, &b) in n_len.bits.iter().enumerate() {
+            if b == LIT_TRUE {
+                if bit_i < 64 {
+                    const_n_len = const_n_len.map(|acc| acc | (1usize << bit_i));
+                } else {
+                    const_n_len = None;
+                }
+            } else if b != LIT_FALSE {
+                const_n_len = None;
+                break;
+            }
+        }
+        let mut found = LIT_FALSE;
+        let mut best_pos = self.solver.bv_const(0, len_ty.width);
+        if let Some(c_len) = const_n_len {
+            if c_len <= cap {
+                for pos in 0..=(cap - c_len) {
+                    let pos_bv = self.solver.bv_const(pos as u128, len_ty.width);
+                    let end_bv = self.solver.bv_const((pos + c_len) as u128, len_ty.width);
+                    let mut m_at = self.solver.bv_ule(&end_bv, len_bv);
+                    for (j, nel) in n_elems.iter().enumerate().take(c_len) {
+                        let (SymVal::Int { bv: hbv, .. }, SymVal::Int { bv: nbv, .. }) =
+                            (&elems[pos + j], nel)
+                        else {
+                            return Err(String::from("find/split_once requires byte elements"));
+                        };
+                        let eq_j = self.solver.bv_eq(hbv, nbv);
+                        m_at = self.solver.and(m_at, eq_j);
+                    }
+                    let take = if rev {
+                        m_at
+                    } else {
+                        self.solver.and(-found, m_at)
+                    };
+                    best_pos = self.solver.bv_ite(take, &pos_bv, &best_pos);
+                    found = self.solver.or(found, m_at);
+                }
+            }
+        } else {
+            for pos in 0..=cap {
+                let pos_bv = self.solver.bv_const(pos as u128, len_ty.width);
+                let end_bv = self.solver.bv_add(&pos_bv, &n_len);
+                let fits = self.solver.bv_ule(&end_bv, len_bv);
+                let mut m_at = fits;
+                for (j, nel) in n_elems.iter().enumerate() {
+                    let SymVal::Int { bv: nbv, .. } = nel else {
+                        return Err(String::from("find/split_once requires byte elements"));
+                    };
+                    let j_bv = self.solver.bv_const(j as u128, len_ty.width);
+                    let active_j = self.solver.bv_ult(&j_bv, &n_len);
+                    let eq_j = if pos + j < cap {
+                        let SymVal::Int { bv: hbv, .. } = &elems[pos + j] else {
+                            return Err(String::from("find/split_once requires byte elements"));
+                        };
+                        self.solver.bv_eq(hbv, nbv)
+                    } else {
+                        LIT_FALSE
+                    };
+                    let imp = self.solver.or(-active_j, eq_j);
+                    m_at = self.solver.and(m_at, imp);
+                }
+                let take = if rev {
+                    m_at
+                } else {
+                    self.solver.and(-found, m_at)
+                };
+                best_pos = self.solver.bv_ite(take, &pos_bv, &best_pos);
+                found = self.solver.or(found, m_at);
+            }
+        }
+        Ok((found, best_pos, n_len))
+    }
+
+    #[inline(never)]
+    fn eval_split_once_method(
+        &mut self,
+        elems: Vec<SymVal>,
+        len_bv: Bv,
+        len_ty: SymType,
+        pat_v: SymVal,
+        rev: bool,
+    ) -> Result<SymVal, String> {
+        let (found, pos_bv, pat_len) =
+            self.eval_find_pos_and_len(&elems, &len_bv, len_ty, pat_v, rev)?;
+        let cap = elems.len();
+        let right_start = self.solver.bv_add(&pos_bv, &pat_len);
+        let right_len_raw = self.solver.bv_sub(&len_bv, &right_start);
+        let zero = self.solver.bv_const(0, len_ty.width);
+        let left_len = self.solver.bv_ite(found, &pos_bv, &zero);
+        let right_len = self.solver.bv_ite(found, &right_len_raw, &zero);
+
+        let mut right_elems = Vec::with_capacity(cap);
+        if cap > 0 {
+            for k in 0..cap {
+                let k_bv = self.solver.bv_const(k as u128, len_ty.width);
+                let src_idx = self.solver.bv_add(&right_start, &k_bv);
+                let mut acc = elems[0].clone();
+                for (j, el) in elems.iter().enumerate().skip(1) {
+                    let j_bv = self.solver.bv_const(j as u128, len_ty.width);
+                    let is_j = self.solver.bv_eq(&src_idx, &j_bv);
+                    acc = self.mux_val(is_j, el, &acc)?;
+                }
+                right_elems.push(acc);
+            }
+        }
+        let left_slice = SymVal::Slice {
+            elems,
+            len_bv: left_len,
+        };
+        let right_slice = SymVal::Slice {
+            elems: right_elems,
+            len_bv: right_len,
+        };
+        let mut pair = BTreeMap::new();
+        pair.insert(String::from("0"), left_slice);
+        pair.insert(String::from("1"), right_slice);
+        let mut opt = BTreeMap::new();
+        opt.insert(String::from("is_some"), SymVal::Bool(found));
+        opt.insert(String::from("value"), SymVal::Struct(pair));
+        Ok(SymVal::Struct(opt))
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn eval_split_any_all(
+        &mut self,
+        elems: &[SymVal],
+        len_bv: &Bv,
+        delim_v: SymVal,
+        pred_expr: &SExpr,
+        is_any: bool,
+        env: &ExecEnv,
+        live: i32,
+        call_depth: usize,
+    ) -> Result<SymVal, String> {
+        let delim_bv = match delim_v {
+            SymVal::Int { bv, .. } => {
+                if bv.width() == 8 {
+                    bv
+                } else {
+                    self.solver.bv_extract(&bv, 7, 0)
+                }
+            }
+            SymVal::Slice { elems: pe, .. } | SymVal::Array(pe) if pe.len() == 1 => {
+                let SymVal::Int { bv, .. } = &pe[0] else {
+                    return Err(String::from("split() delimiter must be ASCII char/byte"));
+                };
+                if bv.width() == 8 {
+                    bv.clone()
+                } else {
+                    self.solver.bv_extract(bv, 7, 0)
+                }
+            }
+            _ => {
+                return Err(String::from(
+                    "split().any()/all() requires single ASCII char/byte delimiter",
+                ));
+            }
+        };
+        let cap = elems.len();
+        let len_ty = SymType::fixed(64, false);
+        let mut seg_start = self.solver.bv_const(0, 64);
+        let mut acc = if is_any { LIT_FALSE } else { LIT_TRUE };
+        for k in 0..=cap {
+            let k_bv = self.solver.bv_const(k as u128, 64);
+            let at_end = self.solver.bv_eq(&k_bv, len_bv);
+            let (in_b, is_delim) = if k < cap {
+                let in_b = self.solver.bv_ult(&k_bv, len_bv);
+                let SymVal::Int { bv: hbv, .. } = &elems[k] else {
+                    return Err(String::from("split() requires byte slice"));
+                };
+                let b8 = if hbv.width() == 8 {
+                    hbv.clone()
+                } else {
+                    self.solver.bv_extract(hbv, 7, 0)
+                };
+                let eq = self.solver.bv_eq(&b8, &delim_bv);
+                (in_b, self.solver.and(in_b, eq))
+            } else {
+                (LIT_FALSE, LIT_FALSE)
+            };
+            let _ = in_b;
+            let emit_seg = self.solver.or(at_end, is_delim);
+            let seg_len = self.solver.bv_sub(&k_bv, &seg_start);
+            let mut seg_elems = Vec::with_capacity(cap);
+            if cap > 0 {
+                for m in 0..cap {
+                    let m_bv = self.solver.bv_const(m as u128, 64);
+                    let src_idx = self.solver.bv_add(&seg_start, &m_bv);
+                    let mut el_acc = elems[0].clone();
+                    for (j, el) in elems.iter().enumerate().skip(1) {
+                        let j_bv = self.solver.bv_const(j as u128, 64);
+                        let is_j = self.solver.bv_eq(&src_idx, &j_bv);
+                        el_acc = self.mux_val(is_j, el, &el_acc)?;
+                    }
+                    seg_elems.push(el_acc);
+                }
+            }
+            let seg_val = SymVal::Slice {
+                elems: seg_elems,
+                len_bv: seg_len,
+            };
+            let sp = self.solver.and(live, emit_seg);
+            let pred_lit = self.eval_elem_pred(pred_expr, &seg_val, env, sp, call_depth)?;
+            if is_any {
+                let hit = self.solver.and(emit_seg, pred_lit);
+                acc = self.solver.or(acc, hit);
+            } else {
+                let imp = self.solver.or(-emit_seg, pred_lit);
+                acc = self.solver.and(acc, imp);
+            }
+            let next_start = self.solver.bv_const((k + 1) as u128, 64);
+            seg_start = self.solver.bv_ite(is_delim, &next_start, &seg_start);
+        }
+        let _ = len_ty;
+        Ok(SymVal::Bool(acc))
+    }
+
+    /// Decode a UTF-8 scalar (`u32`) and its byte width (`1..=4`, `u64`) starting at `elems[pos]`.
+    #[inline(never)]
+    fn decode_utf8_char_at(&mut self, elems: &[SymVal], pos: usize) -> Result<(Bv, Bv), String> {
+        let byte_at = |solver: &mut BvSolver, idx: usize| -> Result<Bv, String> {
+            if let Some(el) = elems.get(idx) {
+                let SymVal::Int { bv, .. } = el else {
+                    return Err(String::from("chars() requires u8 byte elements"));
+                };
+                if bv.width() == 8 {
+                    Ok(bv.clone())
+                } else if bv.width() < 8 {
+                    Ok(solver.bv_zero_extend(bv, 8 - bv.width()))
+                } else {
+                    Ok(solver.bv_extract(bv, 7, 0))
+                }
+            } else {
+                Ok(solver.bv_const(0, 8))
+            }
+        };
+        let b0 = byte_at(self.solver, pos)?;
+        let b1 = byte_at(self.solver, pos + 1)?;
+        let b2 = byte_at(self.solver, pos + 2)?;
+        let b3 = byte_at(self.solver, pos + 3)?;
+
+        let c80 = self.solver.bv_const(0x80, 8);
+        let ce0 = self.solver.bv_const(0xe0, 8);
+        let cf0 = self.solver.bv_const(0xf0, 8);
+        let is_1 = self.solver.bv_ult(&b0, &c80);
+        let is_2 = self.solver.bv_ult(&b0, &ce0);
+        let is_3 = self.solver.bv_ult(&b0, &cf0);
+
+        // 1-byte: 0xxxxxxx -> u32(b0)
+        let cp1 = self.solver.bv_zero_extend(&b0, 24);
+        // 2-byte: ((b0 & 0x1f) << 6) | (b1 & 0x3f)
+        let cp2 = {
+            let lo0 = self.solver.bv_extract(&b0, 4, 0);
+            let lo1 = self.solver.bv_extract(&b1, 5, 0);
+            let mut bits = Vec::with_capacity(32);
+            bits.extend_from_slice(&lo1.bits);
+            bits.extend_from_slice(&lo0.bits);
+            bits.resize(32, LIT_FALSE);
+            Bv { bits }
+        };
+        // 3-byte: ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f)
+        let cp3 = {
+            let lo0 = self.solver.bv_extract(&b0, 3, 0);
+            let lo1 = self.solver.bv_extract(&b1, 5, 0);
+            let lo2 = self.solver.bv_extract(&b2, 5, 0);
+            let mut bits = Vec::with_capacity(32);
+            bits.extend_from_slice(&lo2.bits);
+            bits.extend_from_slice(&lo1.bits);
+            bits.extend_from_slice(&lo0.bits);
+            bits.resize(32, LIT_FALSE);
+            Bv { bits }
+        };
+        // 4-byte: ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f)
+        let cp4 = {
+            let lo0 = self.solver.bv_extract(&b0, 2, 0);
+            let lo1 = self.solver.bv_extract(&b1, 5, 0);
+            let lo2 = self.solver.bv_extract(&b2, 5, 0);
+            let lo3 = self.solver.bv_extract(&b3, 5, 0);
+            let mut bits = Vec::with_capacity(32);
+            bits.extend_from_slice(&lo3.bits);
+            bits.extend_from_slice(&lo2.bits);
+            bits.extend_from_slice(&lo1.bits);
+            bits.extend_from_slice(&lo0.bits);
+            bits.resize(32, LIT_FALSE);
+            Bv { bits }
+        };
+
+        let mut cp = cp4;
+        cp = self.solver.bv_ite(is_3, &cp3, &cp);
+        cp = self.solver.bv_ite(is_2, &cp2, &cp);
+        cp = self.solver.bv_ite(is_1, &cp1, &cp);
+
+        let w1 = self.solver.bv_const(1, 64);
+        let w2 = self.solver.bv_const(2, 64);
+        let w3 = self.solver.bv_const(3, 64);
+        let w4 = self.solver.bv_const(4, 64);
+        let mut step = w4;
+        step = self.solver.bv_ite(is_3, &w3, &step);
+        step = self.solver.bv_ite(is_2, &w2, &step);
+        step = self.solver.bv_ite(is_1, &w1, &step);
+        Ok((cp, step))
+    }
+
+    #[inline(never)]
+    fn eval_chars_next(
+        &mut self,
+        elems: &[SymVal],
+        len_bv: &Bv,
+    ) -> Result<(SymVal, SymVal), String> {
+        let zero64 = self.solver.bv_const(0, 64);
+        let non_empty = -self.solver.bv_eq(len_bv, &zero64);
+        let (cp, step) = if elems.is_empty() {
+            (self.solver.bv_const(0, 32), zero64.clone())
+        } else {
+            self.decode_utf8_char_at(elems, 0)?
+        };
+        let mut opt = BTreeMap::new();
+        opt.insert(String::from("is_some"), SymVal::Bool(non_empty));
+        opt.insert(
+            String::from("value"),
+            SymVal::Int {
+                bv: cp,
+                ty: SymType::fixed(32, false),
+            },
+        );
+        // Compute remaining slice shifted forward by `step` (strictly in 1..=4 -> O(1) 3-mux shift!)
+        let cap = elems.len();
+        let has_more = self.solver.bv_ult(&step, len_bv);
+        let rem_raw = self.solver.bv_sub(len_bv, &step);
+        let rem_len = self.solver.bv_ite(has_more, &rem_raw, &zero64);
+        let mut rem_elems = Vec::with_capacity(cap);
+        if cap > 0 {
+            let z_el = zero_symval_like(self.solver, &elems[0]);
+            let s1 = self.solver.bv_const(1, 64);
+            let s2 = self.solver.bv_const(2, 64);
+            let s3 = self.solver.bv_const(3, 64);
+            let is_1 = self.solver.bv_eq(&step, &s1);
+            let is_2 = self.solver.bv_eq(&step, &s2);
+            let is_3 = self.solver.bv_eq(&step, &s3);
+            for k in 0..cap {
+                let e4 = elems.get(k + 4).unwrap_or(&z_el);
+                let e3 = elems.get(k + 3).unwrap_or(&z_el);
+                let e2 = elems.get(k + 2).unwrap_or(&z_el);
+                let e1 = elems.get(k + 1).unwrap_or(&z_el);
+                let acc = self.mux_val(is_3, e3, e4)?;
+                let acc = self.mux_val(is_2, e2, &acc)?;
+                let acc = self.mux_val(is_1, e1, &acc)?;
+                rem_elems.push(acc);
+            }
+        }
+        let mut next_iter = BTreeMap::new();
+        next_iter.insert(
+            String::from("__chars_buf"),
+            SymVal::Slice {
+                elems: rem_elems,
+                len_bv: rem_len,
+            },
+        );
+        Ok((SymVal::Struct(opt), SymVal::Struct(next_iter)))
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn eval_chars_any_all(
+        &mut self,
+        elems: &[SymVal],
+        len_bv: &Bv,
+        pred_expr: &SExpr,
+        is_any: bool,
+        env: &ExecEnv,
+        live: i32,
+        call_depth: usize,
+    ) -> Result<SymVal, String> {
+        let mut acc = if is_any { LIT_FALSE } else { LIT_TRUE };
+        let c80 = self.solver.bv_const(0x80, 8);
+        let cc0 = self.solver.bv_const(0xc0, 8);
+        for k in 0..elems.len() {
+            let k_bv = self.solver.bv_const(k as u128, 64);
+            let in_b = self.solver.bv_ult(&k_bv, len_bv);
+            let SymVal::Int { bv: raw_b, .. } = &elems[k] else {
+                return Err(String::from("chars() requires u8 byte elements"));
+            };
+            let b8 = if raw_b.width() == 8 {
+                raw_b.clone()
+            } else {
+                self.solver.bv_extract(raw_b, 7, 0)
+            };
+            // UTF-8 continuation bytes have top 2 bits == 10 (0x80..=0xBF); lead bytes do NOT.
+            let masked = self.solver.bv_and(&b8, &cc0);
+            let is_cont = self.solver.bv_eq(&masked, &c80);
+            let is_lead = self.solver.and(in_b, -is_cont);
+            let (cp, _) = self.decode_utf8_char_at(elems, k)?;
+            let ch_val = SymVal::Int {
+                bv: cp,
+                ty: SymType::fixed(32, false),
+            };
+            let ep = self.solver.and(live, is_lead);
+            let pred_lit = self.eval_elem_pred(pred_expr, &ch_val, env, ep, call_depth)?;
+            if is_any {
+                let hit = self.solver.and(is_lead, pred_lit);
+                acc = self.solver.or(acc, hit);
+            } else {
+                let imp = self.solver.or(-is_lead, pred_lit);
+                acc = self.solver.and(acc, imp);
+            }
+        }
+        Ok(SymVal::Bool(acc))
+    }
+
+    fn eval_unary_combinator(
+        &mut self,
+        func_expr: &SExpr,
+        arg_val: &SymVal,
+        env: &mut ExecEnv,
+        path: i32,
+        call_depth: usize,
+    ) -> Result<SymVal, String> {
+        match func_expr {
+            SExpr::Closure { params, body } if params.len() == 1 => {
+                let p = &params[0];
+                let saved = if p != "_" {
+                    Some((p.clone(), env.vars.insert(p.clone(), arg_val.clone())))
+                } else {
+                    None
+                };
+                let res = self.eval_expr(body, env, path, None, call_depth);
+                if let Some((k, prev)) = saved {
+                    if let Some(old) = prev {
+                        env.vars.insert(k, old);
+                    } else {
+                        env.vars.remove(&k);
+                    }
+                }
+                res
+            }
+            SExpr::FnRef(qname) => {
+                if let Some(m) = qname.strip_prefix("u8::") {
+                    let tmp = String::from("__cp_fnref_arg");
+                    let prev = env.vars.insert(tmp.clone(), arg_val.clone());
+                    let synth = SExpr::MethodCall {
+                        recv: Box::new(SExpr::Var(tmp.clone())),
+                        method: String::from(m),
+                        args: Vec::new(),
+                    };
+                    let res = self.eval_expr(&synth, env, path, None, call_depth);
+                    if let Some(old) = prev {
+                        env.vars.insert(tmp, old);
+                    } else {
+                        env.vars.remove(&tmp);
+                    }
+                    return res;
+                }
+                Err(format!("unsupported combinator function ref '{qname}'"))
+            }
+            SExpr::Var(fname) if self.fns.contains_key(fname) => {
+                let tmp = String::from("__cp_fnref_arg");
+                let prev = env.vars.insert(tmp.clone(), arg_val.clone());
+                let synth = SExpr::Call {
+                    name: fname.clone(),
+                    args: vec![SExpr::Var(tmp.clone())],
+                };
+                let res = self.eval_expr(&synth, env, path, None, call_depth);
+                if let Some(old) = prev {
+                    env.vars.insert(tmp, old);
+                } else {
+                    env.vars.remove(&tmp);
+                }
+                res
+            }
+            _ => Err(String::from(
+                "combinator requires a 1-arg closure or modeled function reference",
+            )),
+        }
+    }
+
+    fn eval_elem_pred(
+        &mut self,
+        pred_expr: &SExpr,
+        elem: &SymVal,
+        env: &ExecEnv,
+        path: i32,
+        call_depth: usize,
+    ) -> Result<i32, String> {
+        let mut sub_env = env.clone();
+        let v = self.eval_unary_combinator(pred_expr, elem, &mut sub_env, path, call_depth)?;
+        let SymVal::Bool(b) = v else {
+            return Err(String::from("iterator predicate must return bool"));
+        };
+        Ok(b)
+    }
+
     fn match_single_pat(
         &mut self,
         scr_val: &SymVal,
         pat: &MatchPat,
-        bind_out: &mut Option<(String, SymVal)>,
+        bind_out: &mut Vec<(String, SymVal)>,
     ) -> Result<i32, String> {
         match (scr_val, pat) {
             (_, MatchPat::Wild) => Ok(LIT_TRUE),
+            (_, MatchPat::Bind(name)) => {
+                bind_out.push((name.clone(), scr_val.clone()));
+                Ok(LIT_TRUE)
+            }
+            (SymVal::Struct(fields), MatchPat::TaggedEnum { tag, subpat }) => {
+                let Some(SymVal::Int { bv: tag_bv, .. }) = fields.get("__tag") else {
+                    return Err(String::from(
+                        "tagged enum pattern requires tagged enum scrutinee",
+                    ));
+                };
+                let t_c = self.solver.bv_const(*tag as u128, tag_bv.width());
+                let mut cond = self.solver.bv_eq(tag_bv, &t_c);
+                if let Some(sp) = subpat {
+                    let payload = fields
+                        .get("__payload")
+                        .ok_or_else(|| String::from("missing tagged enum __payload"))?;
+                    let sub_lit = self.match_single_pat(payload, sp, bind_out)?;
+                    cond = self.solver.and(cond, sub_lit);
+                }
+                Ok(cond)
+            }
             (SymVal::Struct(fields), MatchPat::Tuple(subpats)) => {
                 let mut acc = LIT_TRUE;
                 for (idx, sp) in subpats.iter().enumerate() {
@@ -978,7 +2190,7 @@ impl<'a> SymExec<'a> {
                         .get(pkey)
                         .ok_or_else(|| format!("missing ADT payload field '{pkey}'"))?;
                     if let Some(bname) = bind {
-                        *bind_out = Some((bname.clone(), payload.clone()));
+                        bind_out.push((bname.clone(), payload.clone()));
                     }
                     if let Some(sp) = subpat {
                         let sub_lit = self.match_single_pat(payload, sp, bind_out)?;
@@ -1002,6 +2214,12 @@ impl<'a> SymExec<'a> {
         let path = self.solver.and(path, -env.has_returned);
         match expr {
             SExpr::Bool(b) => Ok(SymVal::Bool(if *b { LIT_TRUE } else { LIT_FALSE })),
+            SExpr::SymbolicBool => {
+                self.havoc_counter += 1;
+                let vname = format!("__cfg_{}", self.havoc_counter);
+                let bv = self.solver.bv_var(&vname, 1);
+                Ok(SymVal::Bool(bv.bits[0]))
+            }
             SExpr::NullLit => Ok(make_option_none()),
             SExpr::Try(inner) => {
                 let v = self.eval_expr(inner, env, path, None, call_depth)?;
@@ -1110,7 +2328,13 @@ impl<'a> SymExec<'a> {
                 })
             }
             SExpr::Range { .. } => Err(String::from(
-                "standalone range expressions are only supported inside slice.get(...)",
+                "standalone range expressions are only supported inside slice.get(...) or .contains(...)",
+            )),
+            SExpr::Closure { .. } => Err(String::from(
+                "first-class closure values are not modeled outside combinators",
+            )),
+            SExpr::FnRef(name) => Err(format!(
+                "standalone function reference '{name}' is not modeled outside combinators"
             )),
             SExpr::Var(name) => env
                 .vars
@@ -1118,7 +2342,7 @@ impl<'a> SymExec<'a> {
                 .cloned()
                 .ok_or_else(|| format!("unknown variable '{name}' in source_qfbv")),
             SExpr::Cast(inner, target) => {
-                let v = self.eval_expr(inner, env, path, Some(*target), call_depth)?;
+                let v = self.eval_expr(inner, env, path, None, call_depth)?;
                 self.cast_val(&v, *target)
             }
             SExpr::Unary(op, inner) => {
@@ -1135,6 +2359,12 @@ impl<'a> SymExec<'a> {
                 };
                 match (*op, v) {
                     ("!", SymVal::Bool(b)) => Ok(SymVal::Bool(-b)),
+                    ("!", SymVal::Int { bv, ty }) if self.lang == SourceLang::Rust => {
+                        Ok(SymVal::Int {
+                            bv: self.solver.bv_not(&bv),
+                            ty,
+                        })
+                    }
                     ("!", SymVal::Int { bv, .. }) => {
                         let z = self.solver.bv_const(0, bv.width());
                         Ok(SymVal::Bool(self.solver.bv_eq(&bv, &z)))
@@ -1184,14 +2414,16 @@ impl<'a> SymExec<'a> {
             }
             SExpr::Block { stmts, tail } => {
                 let mut sub = env.clone();
-                self.exec_stmts(stmts, &mut sub, path, hint, call_depth)?;
-                let active = self.solver.and(path, -sub.has_returned);
+                self.exec_stmts(stmts, &mut sub, path, None, call_depth)?;
+                let active = self.active_in(&sub, path);
                 let val = if let Some(t) = tail {
                     self.eval_expr(t, &mut sub, active, hint, call_depth)?
-                } else if let Some(r) = sub.ret_val.clone() {
-                    r
+                } else if stmts_always_diverge(stmts)
+                    || (path != LIT_FALSE && active == LIT_FALSE)
+                {
+                    SymVal::Uninit
                 } else {
-                    return Err(String::from("block expression produced no value"));
+                    SymVal::Struct(BTreeMap::new())
                 };
                 *env = sub;
                 Ok(val)
@@ -1263,24 +2495,9 @@ impl<'a> SymExec<'a> {
                         let eq = self.eval_slice_eq(&lv, &rv)?;
                         return Ok(SymVal::Bool(if *op == "==" { eq } else { -eq }));
                     }
-                    // Zig `opt == null` / `opt != null` (or `null == opt`)
-                    if is_option_struct(&lv) && is_none_sentinel(&rv) {
-                        let SymVal::Struct(m) = &lv else {
-                            unreachable!()
-                        };
-                        let SymVal::Bool(is_some) = m["is_some"] else {
-                            unreachable!()
-                        };
-                        return Ok(SymVal::Bool(if *op == "==" { -is_some } else { is_some }));
-                    }
-                    if is_none_sentinel(&lv) && is_option_struct(&rv) {
-                        let SymVal::Struct(m) = &rv else {
-                            unreachable!()
-                        };
-                        let SymVal::Bool(is_some) = m["is_some"] else {
-                            unreachable!()
-                        };
-                        return Ok(SymVal::Bool(if *op == "==" { -is_some } else { is_some }));
+                    if matches!(lv, SymVal::Struct(_)) || matches!(rv, SymVal::Struct(_)) {
+                        let eq = self.eval_symval_eq(&lv, &rv)?;
+                        return Ok(SymVal::Bool(if *op == "==" { eq } else { -eq }));
                     }
                 }
                 let (a, b, ty) = self.unify_int_pair(&lv, &rv, hint)?;
@@ -1728,24 +2945,39 @@ impl<'a> SymExec<'a> {
                 let path = self.solver.and(path, -env.has_returned);
                 let mut matched_so_far = LIT_FALSE;
                 let mut arm_results: Vec<(i32, SymVal, ExecEnv)> = Vec::new();
-                for (pats, arm_expr) in arms {
+                for (pats, guard, arm_expr) in arms {
                     let mut arm_match = LIT_FALSE;
-                    let mut arm_bind: Option<(String, SymVal)> = None;
+                    let mut arm_binds: Vec<(String, SymVal)> = Vec::new();
                     for pat in pats {
-                        let p_lit = self.match_single_pat(&scr_val, pat, &mut arm_bind)?;
+                        let p_lit = self.match_single_pat(&scr_val, pat, &mut arm_binds)?;
                         arm_match = self.solver.or(arm_match, p_lit);
+                    }
+                    if let Some(guard_e) = guard {
+                        let g_path = {
+                            let rem = self.solver.and(-matched_so_far, arm_match);
+                            self.solver.and(path, rem)
+                        };
+                        let mut g_env = env.clone();
+                        for (bname, bval) in &arm_binds {
+                            g_env.vars.insert(bname.clone(), bval.clone());
+                        }
+                        let SymVal::Bool(g_lit) =
+                            self.eval_expr(guard_e, &mut g_env, g_path, Some(SymType::BOOL), call_depth)?
+                        else {
+                            return Err(String::from("match arm guard must be boolean"));
+                        };
+                        arm_match = self.solver.and(arm_match, g_lit);
                     }
                     let arm_cond = self.solver.and(-matched_so_far, arm_match);
                     let arm_path = self.solver.and(path, arm_cond);
                     let mut a_env = env.clone();
-                    let saved_bind = if let Some((ref bname, ref bval)) = arm_bind {
+                    let mut saved_binds = Vec::with_capacity(arm_binds.len());
+                    for (bname, bval) in &arm_binds {
                         let prev = a_env.vars.insert(bname.clone(), bval.clone());
-                        Some((bname.clone(), prev))
-                    } else {
-                        None
-                    };
+                        saved_binds.push((bname.clone(), prev));
+                    }
                     let val = self.eval_expr(arm_expr, &mut a_env, arm_path, hint, call_depth)?;
-                    if let Some((bname, prev)) = saved_bind {
+                    for (bname, prev) in saved_binds.into_iter().rev() {
                         if let Some(old) = prev {
                             a_env.vars.insert(bname, old);
                         } else {
@@ -1803,6 +3035,147 @@ impl<'a> SymExec<'a> {
                 Ok(SymVal::Struct(map))
             }
             SExpr::MethodCall { recv, method, args } => {
+                // Range `.contains(&x)` (`(a..b).contains(&x)` / `(a..=b).contains(&x)`)
+                if let SExpr::Range {
+                    start,
+                    end,
+                    inclusive,
+                } = recv.as_ref()
+                {
+                    if method == "contains" && args.len() == 1 {
+                        let xv = self.eval_expr(&args[0], env, path, None, call_depth)?;
+                        let x_ty = xv.ty();
+                        let mut in_r = LIT_TRUE;
+                        if let Some(se) = start {
+                            let sv = self.eval_expr(se, env, path, Some(x_ty), call_depth)?;
+                            let (s2, x2, ty2) = self.unify_int_pair(&sv, &xv, Some(x_ty))?;
+                            let ge = if ty2.signed {
+                                self.solver.bv_sle(&s2, &x2)
+                            } else {
+                                self.solver.bv_ule(&s2, &x2)
+                            };
+                            in_r = self.solver.and(in_r, ge);
+                        }
+                        if let Some(ee) = end {
+                            let ev = self.eval_expr(ee, env, path, Some(x_ty), call_depth)?;
+                            let (x2, e2, ty2) = self.unify_int_pair(&xv, &ev, Some(x_ty))?;
+                            let cmp = match (*inclusive, ty2.signed) {
+                                (true, true) => self.solver.bv_sle(&x2, &e2),
+                                (true, false) => self.solver.bv_ule(&x2, &e2),
+                                (false, true) => self.solver.bv_slt(&x2, &e2),
+                                (false, false) => self.solver.bv_ult(&x2, &e2),
+                            };
+                            in_r = self.solver.and(in_r, cmp);
+                        }
+                        return Ok(SymVal::Bool(in_r));
+                    }
+                    return Err(format!("unsupported range method '.{method}'"));
+                }
+                // Chained `base.split(delim).any(pred)` / `.all(pred)` on bounded slices/strings
+                if matches!(method.as_str(), "any" | "all") && args.len() == 1 {
+                    if let SExpr::MethodCall {
+                        recv: srecv,
+                        method: sm,
+                        args: sargs,
+                    } = recv.as_ref()
+                    {
+                        if sm == "split" && sargs.len() == 1 {
+                            let base_v = self.eval_expr(srecv, env, path, None, call_depth)?;
+                            let delim_v =
+                                self.eval_expr(&sargs[0], env, path, None, call_depth)?;
+                            let live = self.solver.and(path, -env.has_returned);
+                            let (elems, len_bv) = match base_v {
+                                SymVal::Array(e) => {
+                                    let lb = self.solver.bv_const(e.len() as u128, 64);
+                                    (e, lb)
+                                }
+                                SymVal::Slice {
+                                    elems: e,
+                                    len_bv: l,
+                                } => {
+                                    let lb = if l.width() == 64 {
+                                        l
+                                    } else if l.width() < 64 {
+                                        self.solver.bv_zero_extend(&l, 64 - l.width())
+                                    } else {
+                                        self.solver.bv_extract(&l, 63, 0)
+                                    };
+                                    (e, lb)
+                                }
+                                _ => {
+                                    return Err(String::from(
+                                        ".split().any()/all() requires bounded slice or &str",
+                                    ));
+                                }
+                            };
+                            return self.eval_split_any_all(
+                                &elems,
+                                &len_bv,
+                                delim_v,
+                                &args[0],
+                                method == "any",
+                                env,
+                                live,
+                                call_depth,
+                            );
+                        }
+                    }
+                }
+                // Fast O(cap) `.filter(|x| pred).count()` on bounded slices/arrays
+                if method == "count" && args.is_empty() {
+                    if let SExpr::MethodCall {
+                        recv: frecv,
+                        method: fm,
+                        args: fargs,
+                    } = recv.as_ref()
+                    {
+                        if fm == "filter" && fargs.len() == 1 {
+                            let base_v = self.eval_expr(frecv, env, path, None, call_depth)?;
+                            let live = self.solver.and(path, -env.has_returned);
+                            let len_ty = SymType::fixed(64, false);
+                            let (elems, len_bv) = match base_v {
+                                SymVal::Array(e) => {
+                                    let lb = self.solver.bv_const(e.len() as u128, 64);
+                                    (e, lb)
+                                }
+                                SymVal::Slice {
+                                    elems: e,
+                                    len_bv: l,
+                                } => {
+                                    let lb = if l.width() == 64 {
+                                        l
+                                    } else if l.width() < 64 {
+                                        self.solver.bv_zero_extend(&l, 64 - l.width())
+                                    } else {
+                                        self.solver.bv_extract(&l, 63, 0)
+                                    };
+                                    (e, lb)
+                                }
+                                _ => {
+                                    return Err(String::from(
+                                        ".filter().count() requires bounded slice or array",
+                                    ));
+                                }
+                            };
+                            let mut count_bv = self.solver.bv_const(0, 64);
+                            let one = self.solver.bv_const(1, 64);
+                            for (k, el) in elems.iter().enumerate() {
+                                let k_bv = self.solver.bv_const(k as u128, 64);
+                                let in_b = self.solver.bv_ult(&k_bv, &len_bv);
+                                let ep = self.solver.and(live, in_b);
+                                let pred_lit =
+                                    self.eval_elem_pred(&fargs[0], el, env, ep, call_depth)?;
+                                let hit = self.solver.and(in_b, pred_lit);
+                                let inc = self.solver.bv_add(&count_bv, &one);
+                                count_bv = self.solver.bv_ite(hit, &inc, &count_bv);
+                            }
+                            return Ok(SymVal::Int {
+                                bv: count_bv,
+                                ty: len_ty,
+                            });
+                        }
+                    }
+                }
                 if let SExpr::Var(mod_name) = recv.as_ref() {
                     if !env.vars.contains_key(mod_name) {
                         let qual = format!("{mod_name}.{method}");
@@ -1822,6 +3195,73 @@ impl<'a> SymExec<'a> {
                 }
                 let rv = self.eval_expr(recv, env, path, hint, call_depth)?;
                 let live = self.solver.and(path, -env.has_returned);
+                if let SymVal::Bool(b) = rv {
+                    return match (method.as_str(), args.len()) {
+                        ("then_some", 1) => {
+                            let p_t = self.solver.and(live, b);
+                            let val = self.eval_expr(&args[0], env, p_t, None, call_depth)?;
+                            let mut m = BTreeMap::new();
+                            m.insert(String::from("is_some"), SymVal::Bool(b));
+                            m.insert(String::from("value"), val);
+                            Ok(SymVal::Struct(m))
+                        }
+                        ("then", 1) => {
+                            let SExpr::Closure { params, body } = &args[0] else {
+                                return Err(String::from("bool.then() requires 0-arg closure"));
+                            };
+                            if !params.is_empty() {
+                                return Err(String::from("bool.then() requires 0-arg closure"));
+                            }
+                            let p_t = self.solver.and(live, b);
+                            let mut sub_env = env.clone();
+                            let val = self.eval_expr(body, &mut sub_env, p_t, None, call_depth)?;
+                            *env = self.merge_envs(b, &sub_env, env)?;
+                            let mut m = BTreeMap::new();
+                            m.insert(String::from("is_some"), SymVal::Bool(b));
+                            m.insert(String::from("value"), val);
+                            Ok(SymVal::Struct(m))
+                        }
+                        _ => Err(format!("unsupported bool method '.{method}'")),
+                    };
+                }
+                // Stateful UTF-8 `Chars<'a>` iterator methods (`.next()`, `.any()`, `.all()`)
+                if let SymVal::Struct(ref cfields) = rv {
+                    if cfields.len() == 1 {
+                        if let Some(SymVal::Slice { elems, len_bv }) = cfields.get("__chars_buf") {
+                            let len_64 = if len_bv.width() == 64 {
+                                len_bv.clone()
+                            } else if len_bv.width() < 64 {
+                                self.solver.bv_zero_extend(len_bv, 64 - len_bv.width())
+                            } else {
+                                self.solver.bv_extract(len_bv, 63, 0)
+                            };
+                            return match (method.as_str(), args.len()) {
+                                ("next", 0) => {
+                                    let (opt_ch, next_iter) =
+                                        self.eval_chars_next(elems, &len_64)?;
+                                    if let SExpr::Var(recv_var) = recv.as_ref() {
+                                        if let Some(prev_iter) = env.vars.get(recv_var).cloned() {
+                                            let merged =
+                                                self.mux_val(live, &next_iter, &prev_iter)?;
+                                            env.vars.insert(recv_var.clone(), merged);
+                                        }
+                                    }
+                                    Ok(opt_ch)
+                                }
+                                ("any" | "all", 1) => self.eval_chars_any_all(
+                                    elems,
+                                    &len_64,
+                                    &args[0],
+                                    method == "any",
+                                    env,
+                                    live,
+                                    call_depth,
+                                ),
+                                _ => Err(format!("unsupported chars() method '.{method}'")),
+                            };
+                        }
+                    }
+                }
                 if is_option_struct(&rv) || is_result_struct(&rv) {
                     let is_opt = is_option_struct(&rv);
                     let SymVal::Struct(fields) = rv else {
@@ -1832,6 +3272,7 @@ impl<'a> SymExec<'a> {
                         _ => unreachable!(),
                     };
                     let payload = fields.get("value").cloned().unwrap_or(SymVal::Uninit);
+                    let err_payload = fields.get("err").cloned().unwrap_or(SymVal::Uninit);
                     return match (method.as_str(), args.len()) {
                         ("is_some", 0) if is_opt => Ok(SymVal::Bool(tag)),
                         ("is_none", 0) if is_opt => Ok(SymVal::Bool(-tag)),
@@ -1854,6 +3295,164 @@ impl<'a> SymExec<'a> {
                             let p_def = self.solver.and(live, -tag);
                             let def_v = self.eval_expr(&args[0], env, p_def, hint, call_depth)?;
                             self.mux_val(tag, &payload, &def_v)
+                        }
+                        ("unwrap_or_else", 1) => {
+                            let SExpr::Closure { params, body } = &args[0] else {
+                                return Err(String::from("unwrap_or_else requires a closure"));
+                            };
+                            if (!is_opt && params.len() > 1) || (is_opt && !params.is_empty()) {
+                                return Err(String::from("unwrap_or_else closure arity mismatch"));
+                            }
+                            let p_def = self.solver.and(live, -tag);
+                            let mut sub_env = env.clone();
+                            let saved = if let Some(ep) = params.first() {
+                                let prev = sub_env.vars.insert(ep.clone(), err_payload.clone());
+                                Some((ep.clone(), prev))
+                            } else {
+                                None
+                            };
+                            let def_v =
+                                self.eval_expr(body, &mut sub_env, p_def, hint, call_depth)?;
+                            if let Some((ep, prev)) = saved {
+                                if let Some(old) = prev {
+                                    sub_env.vars.insert(ep, old);
+                                } else {
+                                    sub_env.vars.remove(&ep);
+                                }
+                            }
+                            *env = self.merge_envs(tag, env, &sub_env)?;
+                            self.mux_val(tag, &payload, &def_v)
+                        }
+                        ("or_else", 1) if is_opt => {
+                            let SExpr::Closure { params, body } = &args[0] else {
+                                return Err(String::from("or_else requires a 0-arg closure"));
+                            };
+                            if !params.is_empty() {
+                                return Err(String::from("or_else requires a 0-arg closure"));
+                            }
+                            let p_none = self.solver.and(live, -tag);
+                            let mut sub_env = env.clone();
+                            let alt_v =
+                                self.eval_expr(body, &mut sub_env, p_none, hint, call_depth)?;
+                            *env = self.merge_envs(tag, env, &sub_env)?;
+                            let orig = SymVal::Struct(fields);
+                            self.mux_val(tag, &orig, &alt_v)
+                        }
+                        ("ok_or", 1) if is_opt => {
+                            let p_none = self.solver.and(live, -tag);
+                            let ev = self.eval_expr(&args[0], env, p_none, None, call_depth)?;
+                            let mut m = BTreeMap::new();
+                            m.insert(String::from("is_ok"), SymVal::Bool(tag));
+                            m.insert(String::from("value"), payload);
+                            m.insert(String::from("err"), ev);
+                            Ok(SymVal::Struct(m))
+                        }
+                        ("ok_or_else", 1) if is_opt => {
+                            let SExpr::Closure { params, body } = &args[0] else {
+                                return Err(String::from("ok_or_else requires a 0-arg closure"));
+                            };
+                            if !params.is_empty() {
+                                return Err(String::from("ok_or_else requires a 0-arg closure"));
+                            }
+                            let p_none = self.solver.and(live, -tag);
+                            let mut sub_env = env.clone();
+                            let ev = self.eval_expr(body, &mut sub_env, p_none, None, call_depth)?;
+                            *env = self.merge_envs(tag, env, &sub_env)?;
+                            let mut m = BTreeMap::new();
+                            m.insert(String::from("is_ok"), SymVal::Bool(tag));
+                            m.insert(String::from("value"), payload);
+                            m.insert(String::from("err"), ev);
+                            Ok(SymVal::Struct(m))
+                        }
+                        ("map", 1) => {
+                            let p_some = self.solver.and(live, tag);
+                            let mut sub_env = env.clone();
+                            let mapped = self.eval_unary_combinator(
+                                &args[0],
+                                &payload,
+                                &mut sub_env,
+                                p_some,
+                                call_depth,
+                            )?;
+                            *env = self.merge_envs(tag, &sub_env, env)?;
+                            let mut m = BTreeMap::new();
+                            if is_opt {
+                                m.insert(String::from("is_some"), SymVal::Bool(tag));
+                                m.insert(String::from("value"), mapped);
+                            } else {
+                                m.insert(String::from("is_ok"), SymVal::Bool(tag));
+                                m.insert(String::from("value"), mapped);
+                                m.insert(String::from("err"), err_payload);
+                            }
+                            Ok(SymVal::Struct(m))
+                        }
+                        ("map_or", 2) => {
+                            let p_none = self.solver.and(live, -tag);
+                            let p_some = self.solver.and(live, tag);
+                            let def_v = self.eval_expr(&args[0], env, p_none, hint, call_depth)?;
+                            let mut sub_env = env.clone();
+                            let mapped = self.eval_unary_combinator(
+                                &args[1],
+                                &payload,
+                                &mut sub_env,
+                                p_some,
+                                call_depth,
+                            )?;
+                            *env = self.merge_envs(tag, &sub_env, env)?;
+                            self.mux_val(tag, &mapped, &def_v)
+                        }
+                        ("and_then", 1) => {
+                            let p_some = self.solver.and(live, tag);
+                            let mut sub_env = env.clone();
+                            let inner_res = self.eval_unary_combinator(
+                                &args[0],
+                                &payload,
+                                &mut sub_env,
+                                p_some,
+                                call_depth,
+                            )?;
+                            *env = self.merge_envs(tag, &sub_env, env)?;
+                            if is_opt && is_option_struct(&inner_res) {
+                                let SymVal::Struct(im) = inner_res else {
+                                    unreachable!()
+                                };
+                                let SymVal::Bool(itag) = im["is_some"] else {
+                                    unreachable!()
+                                };
+                                let combined = self.solver.and(tag, itag);
+                                let mut m = BTreeMap::new();
+                                m.insert(String::from("is_some"), SymVal::Bool(combined));
+                                m.insert(String::from("value"), im["value"].clone());
+                                Ok(SymVal::Struct(m))
+                            } else if !is_opt && is_result_struct(&inner_res) {
+                                let SymVal::Struct(im) = inner_res else {
+                                    unreachable!()
+                                };
+                                let SymVal::Bool(itag) = im["is_ok"] else {
+                                    unreachable!()
+                                };
+                                let combined = self.solver.and(tag, itag);
+                                let merged_err = self.mux_val(tag, &im["err"], &err_payload)?;
+                                let mut m = BTreeMap::new();
+                                m.insert(String::from("is_ok"), SymVal::Bool(combined));
+                                m.insert(String::from("value"), im["value"].clone());
+                                m.insert(String::from("err"), merged_err);
+                                Ok(SymVal::Struct(m))
+                            } else {
+                                Err(String::from("and_then closure must return Option/Result"))
+                            }
+                        }
+                        ("is_some_and", 1) if is_opt => {
+                            let p_some = self.solver.and(live, tag);
+                            let pred =
+                                self.eval_elem_pred(&args[0], &payload, env, p_some, call_depth)?;
+                            Ok(SymVal::Bool(self.solver.and(tag, pred)))
+                        }
+                        ("is_ok_and", 1) if !is_opt => {
+                            let p_some = self.solver.and(live, tag);
+                            let pred =
+                                self.eval_elem_pred(&args[0], &payload, env, p_some, call_depth)?;
+                            Ok(SymVal::Bool(self.solver.and(tag, pred)))
                         }
                         ("unwrap_or_default", 0) => {
                             let z = zero_symval_like(self.solver, &payload);
@@ -1895,8 +3494,141 @@ impl<'a> SymExec<'a> {
                         _ => unreachable!(),
                     };
                     match (method.as_str(), args.len()) {
-                        ("as_bytes", 0) => {
+                        ("as_bytes" | "as_str" | "as_slice" | "iter" | "bytes" | "copied" | "cloned", 0) => {
                             return Ok(SymVal::Slice { elems, len_bv });
+                        }
+                        ("chars", 0) => {
+                            let mut m = BTreeMap::new();
+                            m.insert(
+                                String::from("__chars_buf"),
+                                SymVal::Slice { elems, len_bv },
+                            );
+                            return Ok(SymVal::Struct(m));
+                        }
+                        ("trim_start_matches" | "trim_end_matches" | "trim_matches", 1) => {
+                            let pat_v = self.eval_expr(&args[0], env, path, None, call_depth)?;
+                            return self
+                                .eval_trim_matches_method(method, elems, len_bv, len_ty, pat_v);
+                        }
+                        ("find" | "rfind", 1) => {
+                            let pat_v = self.eval_expr(&args[0], env, path, None, call_depth)?;
+                            let (found, pos_bv, _) = self.eval_find_pos_and_len(
+                                &elems,
+                                &len_bv,
+                                len_ty,
+                                pat_v,
+                                method == "rfind",
+                            )?;
+                            let mut m = BTreeMap::new();
+                            m.insert(String::from("is_some"), SymVal::Bool(found));
+                            m.insert(
+                                String::from("value"),
+                                SymVal::Int {
+                                    bv: pos_bv,
+                                    ty: len_ty,
+                                },
+                            );
+                            return Ok(SymVal::Struct(m));
+                        }
+                        ("split_once" | "rsplit_once", 1) => {
+                            let pat_v = self.eval_expr(&args[0], env, path, None, call_depth)?;
+                            return self.eval_split_once_method(
+                                elems,
+                                len_bv,
+                                len_ty,
+                                pat_v,
+                                method == "rsplit_once",
+                            );
+                        }
+                        ("try_into", 1) => {
+                            let SExpr::Int(k_raw, _) = args[0] else {
+                                return Err(String::from(
+                                    "slice.try_into() requires constant target array length",
+                                ));
+                            };
+                            let k = usize::try_from(k_raw)
+                                .map_err(|_| String::from("slice.try_into() target length overflow"))?;
+                            if k == 0 || k > MAX_ARRAY_LEN || k > elems.len() {
+                                return Err(format!(
+                                    "slice.try_into() target array length ({k}) exceeds symbolic slice bound ({})",
+                                    elems.len()
+                                ));
+                            }
+                            let k_bv = self.solver.bv_const(k as u128, len_bv.width());
+                            let ok_lit = self.solver.bv_eq(&len_bv, &k_bv);
+                            let arr = SymVal::Array(elems[0..k].to_vec());
+                            let mut m = BTreeMap::new();
+                            m.insert(String::from("is_ok"), SymVal::Bool(ok_lit));
+                            m.insert(String::from("value"), arr);
+                            m.insert(
+                                String::from("err"),
+                                SymVal::Int {
+                                    bv: self.solver.bv_const(1, 8),
+                                    ty: SymType::fixed(8, false),
+                                },
+                            );
+                            return Ok(SymVal::Struct(m));
+                        }
+                        ("contains", 1) => {
+                            let needle_v = self.eval_expr(&args[0], env, path, None, call_depth)?;
+                            return self.eval_slice_contains_method(
+                                &elems, &len_bv, len_ty, needle_v,
+                            );
+                        }
+                        ("any" | "all", 1) => {
+                            let is_any = method == "any";
+                            let mut acc = if is_any { LIT_FALSE } else { LIT_TRUE };
+                            for (k, el) in elems.iter().enumerate() {
+                                let k_bv = self.solver.bv_const(k as u128, len_ty.width);
+                                let in_b = self.solver.bv_ult(&k_bv, &len_bv);
+                                let ep = self.solver.and(live, in_b);
+                                let pred_lit =
+                                    self.eval_elem_pred(&args[0], el, env, ep, call_depth)?;
+                                if is_any {
+                                    let hit = self.solver.and(in_b, pred_lit);
+                                    acc = self.solver.or(acc, hit);
+                                } else {
+                                    let imp = self.solver.or(-in_b, pred_lit);
+                                    acc = self.solver.and(acc, imp);
+                                }
+                            }
+                            return Ok(SymVal::Bool(acc));
+                        }
+                        ("position" | "rposition", 1) => {
+                            let is_first = method == "position";
+                            let mut found = LIT_FALSE;
+                            let mut best_idx = self.solver.bv_const(0, len_ty.width);
+                            for (k, el) in elems.iter().enumerate() {
+                                let k_bv = self.solver.bv_const(k as u128, len_ty.width);
+                                let in_b = self.solver.bv_ult(&k_bv, &len_bv);
+                                let ep = self.solver.and(live, in_b);
+                                let pred_lit =
+                                    self.eval_elem_pred(&args[0], el, env, ep, call_depth)?;
+                                let hit = self.solver.and(in_b, pred_lit);
+                                let take = if is_first {
+                                    self.solver.and(-found, hit)
+                                } else {
+                                    hit
+                                };
+                                best_idx = self.solver.bv_ite(take, &k_bv, &best_idx);
+                                found = self.solver.or(found, hit);
+                            }
+                            let mut m = BTreeMap::new();
+                            m.insert(String::from("is_some"), SymVal::Bool(found));
+                            m.insert(
+                                String::from("value"),
+                                SymVal::Int {
+                                    bv: best_idx,
+                                    ty: len_ty,
+                                },
+                            );
+                            return Ok(SymVal::Struct(m));
+                        }
+                        ("count", 0) => {
+                            return Ok(SymVal::Int {
+                                bv: len_bv,
+                                ty: len_ty,
+                            });
                         }
                         ("len", 0) => {
                             return Ok(SymVal::Int {
@@ -2629,6 +4361,26 @@ impl<'a> SymExec<'a> {
                             Ok(SymVal::Int {
                                 bv: self.solver.bv_ite(is_lo, &uppered, &a),
                                 ty,
+                            })
+                        }
+                        "len_utf8" => {
+                            let c7f = self.solver.bv_const(0x7f, ty.width);
+                            let c7ff = self.solver.bv_const(0x7ff, ty.width);
+                            let cffff = self.solver.bv_const(0xffff, ty.width);
+                            let le1 = self.solver.bv_ule(&a, &c7f);
+                            let le2 = self.solver.bv_ule(&a, &c7ff);
+                            let le3 = self.solver.bv_ule(&a, &cffff);
+                            let w1 = self.solver.bv_const(1, 64);
+                            let w2 = self.solver.bv_const(2, 64);
+                            let w3 = self.solver.bv_const(3, 64);
+                            let w4 = self.solver.bv_const(4, 64);
+                            let mut res = w4;
+                            res = self.solver.bv_ite(le3, &w3, &res);
+                            res = self.solver.bv_ite(le2, &w2, &res);
+                            res = self.solver.bv_ite(le1, &w1, &res);
+                            Ok(SymVal::Int {
+                                bv: res,
+                                ty: SymType::fixed(64, false),
                             })
                         }
                         "to_le_bytes" | "to_be_bytes" => {
@@ -3374,6 +5126,10 @@ impl<'a> SymExec<'a> {
                         );
                         return Ok(SymVal::Struct(m));
                     }
+                    ("core::str::from_utf8" | "std::str::from_utf8", 1) => {
+                        let av = self.eval_expr(&args[0], env, path, None, call_depth)?;
+                        return self.eval_from_utf8_call(av);
+                    }
                     ("int" | "BigInt", 1) => {
                         let a = self.eval_expr(
                             &args[0],
@@ -3663,35 +5419,28 @@ impl<'a> SymExec<'a> {
                     let _ = self.eval_expr(e, env, active, None, call_depth)?;
                 }
                 Stmt::IfLet {
-                    kind,
-                    bind,
+                    pat,
                     scrutinee,
                     then_body,
                     else_body,
                 } => {
                     let scr_val = self.eval_expr(scrutinee, env, active, None, call_depth)?;
                     let live = self.solver.and(active, -env.has_returned);
-                    let mut bound = None;
-                    let pat = MatchPat::Adt {
-                        kind,
-                        bind: bind.clone(),
-                        subpat: None,
-                    };
-                    let c = self.match_single_pat(&scr_val, &pat, &mut bound)?;
+                    let mut bounds = Vec::new();
+                    let c = self.match_single_pat(&scr_val, pat, &mut bounds)?;
                     let p_then = self.solver.and(live, c);
                     let p_else = self.solver.and(live, -c);
                     let mut t_env = env.clone();
                     let mut e_env = env.clone();
-                    let saved_bind = if let Some((ref bname, ref bval)) = bound {
+                    let mut saved_binds = Vec::with_capacity(bounds.len());
+                    for (bname, bval) in &bounds {
                         let prev = t_env.vars.insert(bname.clone(), bval.clone());
-                        Some((bname.clone(), prev))
-                    } else {
-                        None
-                    };
+                        saved_binds.push((bname.clone(), prev));
+                    }
                     if p_then != LIT_FALSE {
                         self.exec_stmts(then_body, &mut t_env, p_then, ret_hint, call_depth)?;
                     }
-                    if let Some((bname, prev)) = saved_bind {
+                    for (bname, prev) in saved_binds.into_iter().rev() {
                         if let Some(old) = prev {
                             t_env.vars.insert(bname, old);
                         } else {
@@ -3702,6 +5451,180 @@ impl<'a> SymExec<'a> {
                         self.exec_stmts(else_body, &mut e_env, p_else, ret_hint, call_depth)?;
                     }
                     *env = self.merge_envs(c, &t_env, &e_env)?;
+                }
+                Stmt::LetElse {
+                    pat,
+                    scrutinee,
+                    else_body,
+                } => {
+                    let scr_val = self.eval_expr(scrutinee, env, active, None, call_depth)?;
+                    let live = self.solver.and(active, -env.has_returned);
+                    let mut bounds = Vec::new();
+                    let c = self.match_single_pat(&scr_val, pat, &mut bounds)?;
+                    let p_else = self.solver.and(live, -c);
+                    let mut e_env = env.clone();
+                    if p_else != LIT_FALSE {
+                        self.exec_stmts(else_body, &mut e_env, p_else, ret_hint, call_depth)?;
+                    }
+                    let did_not_diverge = self.active_in(&e_env, p_else);
+                    if did_not_diverge != LIT_FALSE {
+                        self.record_safety_classified(
+                            did_not_diverge,
+                            "ExplicitPanicOrAssert",
+                            "let-else block failed to diverge",
+                        );
+                    }
+                    *env = self.merge_envs(c, env, &e_env)?;
+                    for (bname, bval) in bounds {
+                        if let Some(prev) = env.vars.get(&bname).cloned() {
+                            let merged = self.mux_val(c, &bval, &prev)?;
+                            env.vars.insert(bname, merged);
+                        } else {
+                            env.vars.insert(bname, bval);
+                        }
+                    }
+                }
+                Stmt::CopyFromSlice {
+                    name,
+                    start,
+                    end,
+                    inclusive,
+                    src,
+                } => {
+                    let prev_arr = env
+                        .vars
+                        .get(name)
+                        .cloned()
+                        .ok_or_else(|| format!("unknown array/slice variable '{name}'"))?;
+                    let len_ty = SymType::fixed(64, false);
+                    let (mut dst_elems, dst_len_bv, is_slice) = match prev_arr {
+                        SymVal::Array(elems) => {
+                            let lb = self.solver.bv_const(elems.len() as u128, 64);
+                            (elems, lb, false)
+                        }
+                        SymVal::Slice { elems, len_bv } => {
+                            let lb = if len_bv.width() == 64 {
+                                len_bv
+                            } else if len_bv.width() < 64 {
+                                self.solver.bv_zero_extend(&len_bv, 64 - len_bv.width())
+                            } else {
+                                self.solver.bv_extract(&len_bv, 63, 0)
+                            };
+                            (elems, lb, true)
+                        }
+                        _ => return Err(format!("'{name}' is not an array or slice")),
+                    };
+                    let start_bv = if let Some(se) = start {
+                        let sv = self.eval_expr(se, env, active, Some(len_ty), call_depth)?;
+                        let SymVal::Int { bv, ty } = sv else {
+                            return Err(String::from("copy_from_slice start must be integer"));
+                        };
+                        let SymVal::Int { bv: casted, .. } =
+                            self.cast_val(&SymVal::Int { bv, ty }, len_ty)?
+                        else {
+                            unreachable!()
+                        };
+                        casted
+                    } else {
+                        self.solver.bv_const(0, 64)
+                    };
+                    let mut inc_ok = LIT_TRUE;
+                    let end_bv = if let Some(ee) = end {
+                        let ev = self.eval_expr(ee, env, active, Some(len_ty), call_depth)?;
+                        let SymVal::Int { bv, ty } = ev else {
+                            return Err(String::from("copy_from_slice end must be integer"));
+                        };
+                        let SymVal::Int { bv: mut casted, .. } =
+                            self.cast_val(&SymVal::Int { bv, ty }, len_ty)?
+                        else {
+                            unreachable!()
+                        };
+                        if *inclusive {
+                            let max_v = self.solver.bv_const(u64::MAX as u128, 64);
+                            let is_max = self.solver.bv_eq(&casted, &max_v);
+                            inc_ok = -is_max;
+                            let one = self.solver.bv_const(1, 64);
+                            casted = self.solver.bv_add(&casted, &one);
+                        }
+                        casted
+                    } else {
+                        dst_len_bv.clone()
+                    };
+                    let src_v = self.eval_expr(src, env, active, None, call_depth)?;
+                    let (src_elems, src_len_bv) = match src_v {
+                        SymVal::Array(e) => {
+                            let lb = self.solver.bv_const(e.len() as u128, 64);
+                            (e, lb)
+                        }
+                        SymVal::Slice {
+                            elems: e,
+                            len_bv: l,
+                        } => {
+                            let lb = if l.width() == 64 {
+                                l
+                            } else if l.width() < 64 {
+                                self.solver.bv_zero_extend(&l, 64 - l.width())
+                            } else {
+                                self.solver.bv_extract(&l, 63, 0)
+                            };
+                            (e, lb)
+                        }
+                        _ => {
+                            return Err(String::from(
+                                "copy_from_slice source must be an array or slice",
+                            ));
+                        }
+                    };
+                    let start_le_end = self.solver.bv_ule(&start_bv, &end_bv);
+                    let end_le_len = self.solver.bv_ule(&end_bv, &dst_len_bv);
+                    let range_ok = {
+                        let b = self.solver.and(start_le_end, end_le_len);
+                        self.solver.and(inc_ok, b)
+                    };
+                    let bad_range = self.solver.and(active, -range_ok);
+                    self.record_safety_classified(
+                        bad_range,
+                        "IndexOutOfBounds",
+                        "copy_from_slice destination range out of bounds",
+                    );
+                    let sub_len = self.solver.bv_sub(&end_bv, &start_bv);
+                    let len_eq = self.solver.bv_eq(&sub_len, &src_len_bv);
+                    let bad_len = self.solver.and(active, -len_eq);
+                    self.record_safety_classified(
+                        bad_len,
+                        "ExplicitPanicOrAssert",
+                        "copy_from_slice source slice length does not match destination",
+                    );
+                    let copy_ok = {
+                        let a = self.solver.and(active, range_ok);
+                        self.solver.and(a, len_eq)
+                    };
+                    if !src_elems.is_empty() {
+                        for (k, dst_el) in dst_elems.iter_mut().enumerate() {
+                            let k_bv = self.solver.bv_const(k as u128, 64);
+                            let ge_s = self.solver.bv_ule(&start_bv, &k_bv);
+                            let lt_e = self.solver.bv_ult(&k_bv, &end_bv);
+                            let in_dst = self.solver.and(ge_s, lt_e);
+                            let write_k = self.solver.and(copy_ok, in_dst);
+                            let src_idx = self.solver.bv_sub(&k_bv, &start_bv);
+                            let mut src_val = src_elems[0].clone();
+                            for (j, sel) in src_elems.iter().enumerate().skip(1) {
+                                let j_bv = self.solver.bv_const(j as u128, 64);
+                                let is_j = self.solver.bv_eq(&src_idx, &j_bv);
+                                src_val = self.mux_val(is_j, sel, &src_val)?;
+                            }
+                            *dst_el = self.mux_val(write_k, &src_val, dst_el)?;
+                        }
+                    }
+                    let updated = if is_slice {
+                        SymVal::Slice {
+                            elems: dst_elems,
+                            len_bv: dst_len_bv,
+                        }
+                    } else {
+                        SymVal::Array(dst_elems)
+                    };
+                    env.vars.insert(name.clone(), updated);
                 }
                 Stmt::Assert(cond_e) => {
                     let SymVal::Bool(c) =
@@ -4214,11 +6137,31 @@ impl<'a> SymExec<'a> {
                     env.has_broken = outer_broken;
                     env.has_continued = outer_cont;
                 }
-                Stmt::ForEach { var, iter, body } => {
+                Stmt::ForEach {
+                    idx_var,
+                    var,
+                    skip,
+                    iter,
+                    body,
+                } => {
                     let iter_val = self.eval_expr(iter, env, active, None, call_depth)?;
                     let len_ty = match self.lang {
                         SourceLang::Python | SourceLang::TypeScript => SymType::MATH_INT,
                         _ => SymType::fixed(64, false),
+                    };
+                    let skip_bv_opt = if let Some(sk_e) = skip {
+                        let sv = self.eval_expr(sk_e, env, active, Some(len_ty), call_depth)?;
+                        let SymVal::Int { bv, ty } = sv else {
+                            return Err(String::from(".skip() count must be an integer"));
+                        };
+                        let SymVal::Int { bv: casted, .. } =
+                            self.cast_val(&SymVal::Int { bv, ty }, len_ty)?
+                        else {
+                            unreachable!()
+                        };
+                        Some(casted)
+                    } else {
+                        None
                     };
                     let (elems, len_bv) = match iter_val {
                         SymVal::Array(elems) => {
@@ -4243,6 +6186,7 @@ impl<'a> SymExec<'a> {
                         }
                     };
                     let saved_var = env.vars.get(var).cloned();
+                    let saved_idx = idx_var.as_ref().and_then(|iv| env.vars.get(iv).cloned());
                     let outer_broken = env.has_broken;
                     let outer_cont = env.has_continued;
                     env.has_broken = LIT_FALSE;
@@ -4255,16 +6199,33 @@ impl<'a> SymExec<'a> {
                             break;
                         }
                         let idx_bv = self.solver.bv_const(idx as u128, len_bv.width());
-                        let in_len = if len_ty.signed {
+                        let mut in_len = if len_ty.signed {
                             self.solver.bv_slt(&idx_bv, &len_bv)
                         } else {
                             self.solver.bv_ult(&idx_bv, &len_bv)
                         };
+                        if let Some(ref sk_bv) = skip_bv_opt {
+                            let ge_sk = if len_ty.signed {
+                                self.solver.bv_sle(sk_bv, &idx_bv)
+                            } else {
+                                self.solver.bv_ule(sk_bv, &idx_bv)
+                            };
+                            in_len = self.solver.and(in_len, ge_sk);
+                        }
                         let iter_path = self.solver.and(loop_active, in_len);
                         if iter_path == LIT_FALSE {
-                            break;
+                            continue;
                         }
                         let mut body_env = env.clone();
+                        if let Some(ref iv) = idx_var {
+                            body_env.vars.insert(
+                                iv.clone(),
+                                SymVal::Int {
+                                    bv: idx_bv.clone(),
+                                    ty: len_ty,
+                                },
+                            );
+                        }
                         body_env.vars.insert(var.clone(), elem.clone());
                         self.exec_stmts(body, &mut body_env, iter_path, ret_hint, call_depth)?;
                         body_env.has_continued = LIT_FALSE;
@@ -4272,6 +6233,13 @@ impl<'a> SymExec<'a> {
                             body_env.vars.insert(var.clone(), old.clone());
                         } else {
                             body_env.vars.remove(var);
+                        }
+                        if let Some(ref iv) = idx_var {
+                            if let Some(ref old_i) = saved_idx {
+                                body_env.vars.insert(iv.clone(), old_i.clone());
+                            } else {
+                                body_env.vars.remove(iv);
+                            }
                         }
                         *env = self.merge_envs(iter_path, &body_env, env)?;
                     }
@@ -4294,6 +6262,13 @@ impl<'a> SymExec<'a> {
                         env.vars.insert(var.clone(), old);
                     } else {
                         env.vars.remove(var);
+                    }
+                    if let Some(ref iv) = idx_var {
+                        if let Some(old_i) = saved_idx {
+                            env.vars.insert(iv.clone(), old_i);
+                        } else {
+                            env.vars.remove(iv);
+                        }
                     }
                 }
                 Stmt::ForRange {
