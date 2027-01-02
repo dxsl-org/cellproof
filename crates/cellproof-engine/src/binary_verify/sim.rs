@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Concrete Pure-Rust ISA bitvector simulator & Z3 model parser.
 
+use super::sym_dag::FlagOp;
 use super::*;
 
 // ---------------------------------------------------------------------------
@@ -99,83 +100,141 @@ pub(super) fn eval_alu_concrete(kind: AluKind, lhs: u64, rhs: u64, w64: bool) ->
     }
 }
 
-pub(super) fn eval_cond_concrete(cond: Cond, lhs: u64, rhs: u64, w64: bool, is_test: bool) -> bool {
+pub(super) fn eval_cond_concrete(cond: Cond, lhs: u64, rhs: u64, w64: bool, op: FlagOp) -> bool {
     let (l, r) = if w64 {
         (lhs, rhs)
     } else {
         (lhs & 0xffff_ffff, rhs & 0xffff_ffff)
     };
-    if is_test {
-        let m = l & r;
-        return match cond {
-            Cond::Eq => m == 0,
-            Cond::Ne => m != 0,
+    match op {
+        FlagOp::Logic => {
+            let m = l & r;
+            match cond {
+                Cond::Eq => m == 0,
+                Cond::Ne => m != 0,
+                Cond::Slt => {
+                    if w64 {
+                        (m as i64) < 0
+                    } else {
+                        (m as u32 as i32) < 0
+                    }
+                }
+                Cond::Sge => {
+                    if w64 {
+                        (m as i64) >= 0
+                    } else {
+                        (m as u32 as i32) >= 0
+                    }
+                }
+                Cond::Sle => {
+                    if w64 {
+                        (m as i64) <= 0
+                    } else {
+                        (m as u32 as i32) <= 0
+                    }
+                }
+                Cond::Sgt => {
+                    if w64 {
+                        (m as i64) > 0
+                    } else {
+                        (m as u32 as i32) > 0
+                    }
+                }
+                _ => false,
+            }
+        }
+        FlagOp::AddX86 | FlagOp::AddArm64 => {
+            let sum = if w64 {
+                l.wrapping_add(r)
+            } else {
+                l.wrapping_add(r) & 0xffff_ffff
+            };
+            let zf = sum == 0;
+            let carry = sum < l;
+            let (sf, a_neg, b_neg) = if w64 {
+                ((sum as i64) < 0, (l as i64) < 0, (r as i64) < 0)
+            } else {
+                (
+                    (sum as u32 as i32) < 0,
+                    (l as u32 as i32) < 0,
+                    (r as u32 as i32) < 0,
+                )
+            };
+            let vf = (a_neg == b_neg) && (sf != a_neg);
+            let arm_c = op == FlagOp::AddArm64;
+            match cond {
+                Cond::Eq => zf,
+                Cond::Ne => !zf,
+                Cond::Ult => {
+                    if arm_c {
+                        !carry
+                    } else {
+                        carry
+                    }
+                }
+                Cond::Uge => {
+                    if arm_c {
+                        carry
+                    } else {
+                        !carry
+                    }
+                }
+                Cond::Ule => {
+                    if arm_c {
+                        !carry || zf
+                    } else {
+                        carry || zf
+                    }
+                }
+                Cond::Ugt => {
+                    if arm_c {
+                        carry && !zf
+                    } else {
+                        !carry && !zf
+                    }
+                }
+                Cond::Slt => sf != vf,
+                Cond::Sge => sf == vf,
+                Cond::Sle => zf || (sf != vf),
+                Cond::Sgt => !zf && (sf == vf),
+            }
+        }
+        FlagOp::Sub => match cond {
+            Cond::Eq => l == r,
+            Cond::Ne => l != r,
+            Cond::Ult => l < r,
+            Cond::Uge => l >= r,
+            Cond::Ule => l <= r,
+            Cond::Ugt => l > r,
             Cond::Slt => {
                 if w64 {
-                    (m as i64) < 0
+                    (l as i64) < (r as i64)
                 } else {
-                    (m as u32 as i32) < 0
+                    (l as u32 as i32) < (r as u32 as i32)
                 }
             }
             Cond::Sge => {
                 if w64 {
-                    (m as i64) >= 0
+                    (l as i64) >= (r as i64)
                 } else {
-                    (m as u32 as i32) >= 0
+                    (l as u32 as i32) >= (r as u32 as i32)
                 }
             }
             Cond::Sle => {
                 if w64 {
-                    (m as i64) <= 0
+                    (l as i64) <= (r as i64)
                 } else {
-                    (m as u32 as i32) <= 0
+                    (l as u32 as i32) <= (r as u32 as i32)
                 }
             }
             Cond::Sgt => {
                 if w64 {
-                    (m as i64) > 0
+                    (l as i64) > (r as i64)
                 } else {
-                    (m as u32 as i32) > 0
+                    (l as u32 as i32) > (r as u32 as i32)
                 }
             }
-            _ => false,
-        };
-    }
-    match cond {
-        Cond::Eq => l == r,
-        Cond::Ne => l != r,
-        Cond::Ult => l < r,
-        Cond::Uge => l >= r,
-        Cond::Ule => l <= r,
-        Cond::Ugt => l > r,
-        Cond::Slt => {
-            if w64 {
-                (l as i64) < (r as i64)
-            } else {
-                (l as u32 as i32) < (r as u32 as i32)
-            }
-        }
-        Cond::Sge => {
-            if w64 {
-                (l as i64) >= (r as i64)
-            } else {
-                (l as u32 as i32) >= (r as u32 as i32)
-            }
-        }
-        Cond::Sle => {
-            if w64 {
-                (l as i64) <= (r as i64)
-            } else {
-                (l as u32 as i32) <= (r as u32 as i32)
-            }
-        }
-        Cond::Sgt => {
-            if w64 {
-                (l as i64) > (r as i64)
-            } else {
-                (l as u32 as i32) > (r as u32 as i32)
-            }
-        }
+        },
     }
 }
 
@@ -199,6 +258,10 @@ pub(super) fn simulate_micro_ops(
         binary_bytes,
         arch,
         decoded_cache: BTreeMap::new(),
+        callee_summaries: BTreeMap::new(),
+        modular_calls: Vec::new(),
+        call_counter: 0,
+        active_addrs: Vec::new(),
     };
     sim_exec_inner(ops, &mut env, abi, &mut regs, &mut mem, 0)?;
     Ok(regs[ret_reg_for_abi(abi) as usize])
@@ -253,7 +316,7 @@ fn sim_exec_inner(
         }
     };
 
-    let (mut fl_l, mut fl_r, mut fl_w64, mut fl_test) = (0u64, 0u64, true, false);
+    let (mut fl_l, mut fl_r, mut fl_w64, mut fl_op) = (0u64, 0u64, true, FlagOp::Sub);
     let mut pc = 0usize;
     let mut steps = 0usize;
     while pc < ops.len() {
@@ -280,6 +343,15 @@ fn sim_exec_inner(
                     Src::Imm(imm) => imm,
                 };
                 write(regs, *dst, v, *w64);
+                pc += 1;
+            }
+            MicroOp::MovLow8 { dst, src } => {
+                let v = match *src {
+                    Src::Reg(r) => read(regs, r),
+                    Src::Imm(imm) => imm,
+                };
+                let prev = read(regs, *dst);
+                write(regs, *dst, (prev & !0xff) | (v & 0xff), true);
                 pc += 1;
             }
             MicroOp::Movk {
@@ -350,22 +422,85 @@ fn sim_exec_inner(
                 };
                 let res = eval_alu_concrete(*kind, l, r, *w64);
                 if *set_flags {
-                    if *kind == AluKind::Sub {
-                        fl_l = l;
-                        fl_r = r;
-                    } else {
-                        fl_l = res;
-                        fl_r = 0;
+                    match kind {
+                        AluKind::Sub => {
+                            fl_l = l;
+                            fl_r = r;
+                            fl_op = FlagOp::Sub;
+                        }
+                        AluKind::Add => {
+                            fl_l = l;
+                            fl_r = r;
+                            fl_op = if matches!(abi, CallingAbi::Aapcs64) {
+                                FlagOp::AddArm64
+                            } else {
+                                FlagOp::AddX86
+                            };
+                        }
+                        AluKind::And | AluKind::Or | AluKind::Xor => {
+                            fl_l = res;
+                            fl_r = res;
+                            fl_op = FlagOp::Logic;
+                        }
+                        _ => {
+                            fl_l = res;
+                            fl_r = 0;
+                            fl_op = FlagOp::Sub;
+                        }
                     }
                     fl_w64 = *w64;
-                    fl_test = false;
                 }
                 write(regs, *dst, res, *w64);
                 pc += 1;
             }
-            MicroOp::DivMod { src, signed, w64 } => {
+            MicroOp::MulWide { src, signed, w64 } => {
                 let l = read(regs, 0);
                 let r = read(regs, *src);
+                let (lo, hi) = if *w64 {
+                    if *signed {
+                        let p = i128::from(l as i64).wrapping_mul(i128::from(r as i64));
+                        (p as u64, (p >> 64) as u64)
+                    } else {
+                        let p = u128::from(l).wrapping_mul(u128::from(r));
+                        (p as u64, (p >> 64) as u64)
+                    }
+                } else if *signed {
+                    let p = i64::from(l as u32 as i32).wrapping_mul(i64::from(r as u32 as i32));
+                    (u64::from(p as u32), u64::from((p >> 32) as u32))
+                } else {
+                    let p = u64::from(l as u32).wrapping_mul(u64::from(r as u32));
+                    (u64::from(p as u32), u64::from((p >> 32) as u32))
+                };
+                write(regs, 0, lo, *w64);
+                write(regs, 2, hi, *w64);
+                pc += 1;
+            }
+            MicroOp::DivMod { src, signed, w64 } => {
+                let l = read(regs, 0);
+                let hi_div = read(regs, 2);
+                let r = read(regs, *src);
+                let r_eff = if *w64 { r } else { r & 0xffff_ffff };
+                if r_eff == 0 {
+                    return Err(String::from("division by zero trap (#DE)"));
+                }
+                if *signed {
+                    let exp_hi =
+                        eval_alu_concrete(AluKind::Ashr, l, if *w64 { 63 } else { 31 }, *w64);
+                    let hi_eff = if *w64 { hi_div } else { hi_div & 0xffff_ffff };
+                    if hi_eff != exp_hi {
+                        return Err(String::from("128-bit signed division trap (#DE)"));
+                    }
+                    if (*w64 && (l as i64) == i64::MIN && (r as i64) == -1)
+                        || (!*w64 && (l as u32 as i32) == i32::MIN && (r as u32 as i32) == -1)
+                    {
+                        return Err(String::from("signed MIN / -1 division trap (#DE)"));
+                    }
+                } else {
+                    let hi_eff = if *w64 { hi_div } else { hi_div & 0xffff_ffff };
+                    if hi_eff != 0 {
+                        return Err(String::from("128-bit unsigned division trap (#DE)"));
+                    }
+                }
                 let q = eval_alu_concrete(
                     if *signed {
                         AluKind::Sdiv
@@ -400,7 +535,7 @@ fn sim_exec_inner(
                 fl_l = 0;
                 fl_r = v;
                 fl_w64 = *w64;
-                fl_test = false;
+                fl_op = FlagOp::Sub;
                 write(regs, *dst, v.wrapping_neg(), *w64);
                 pc += 1;
             }
@@ -411,7 +546,7 @@ fn sim_exec_inner(
                     Src::Imm(imm) => imm,
                 };
                 fl_w64 = *w64;
-                fl_test = false;
+                fl_op = FlagOp::Sub;
                 pc += 1;
             }
             MicroOp::Test { lhs, rhs, w64 } => {
@@ -421,7 +556,7 @@ fn sim_exec_inner(
                     Src::Imm(imm) => imm,
                 };
                 fl_w64 = *w64;
-                fl_test = true;
+                fl_op = FlagOp::Logic;
                 pc += 1;
             }
             MicroOp::Cmov {
@@ -430,7 +565,7 @@ fn sim_exec_inner(
                 src,
                 w64,
             } => {
-                let v = if eval_cond_concrete(*cond, fl_l, fl_r, fl_w64, fl_test) {
+                let v = if eval_cond_concrete(*cond, fl_l, fl_r, fl_w64, fl_op) {
                     read(regs, *src)
                 } else {
                     read(regs, *dst)
@@ -448,7 +583,7 @@ fn sim_exec_inner(
                 inc,
                 neg,
             } => {
-                let v = if eval_cond_concrete(*cond, fl_l, fl_r, fl_w64, fl_test) {
+                let v = if eval_cond_concrete(*cond, fl_l, fl_r, fl_w64, fl_op) {
                     read(regs, *rn)
                 } else {
                     let mut m = read(regs, *rm);
@@ -467,7 +602,7 @@ fn sim_exec_inner(
                 pc += 1;
             }
             MicroOp::Setcc { cond, dst } => {
-                let bit = u64::from(eval_cond_concrete(*cond, fl_l, fl_r, fl_w64, fl_test));
+                let bit = u64::from(eval_cond_concrete(*cond, fl_l, fl_r, fl_w64, fl_op));
                 let prev = read(regs, *dst);
                 write(regs, *dst, (prev & !0xff) | bit, true);
                 pc += 1;
@@ -483,7 +618,7 @@ fn sim_exec_inner(
                     Src::Reg(rr) => read(regs, rr),
                     Src::Imm(imm) => imm,
                 };
-                let bit = u64::from(eval_cond_concrete(*cond, l, r, true, false));
+                let bit = u64::from(eval_cond_concrete(*cond, l, r, true, FlagOp::Sub));
                 write(regs, *dst, bit, true);
                 pc += 1;
             }
@@ -543,7 +678,7 @@ fn sim_exec_inner(
             }
             MicroOp::Jmp(t) => pc = *t,
             MicroOp::Jcc(cond, t) => {
-                if eval_cond_concrete(*cond, fl_l, fl_r, fl_w64, fl_test) {
+                if eval_cond_concrete(*cond, fl_l, fl_r, fl_w64, fl_op) {
                     pc = *t;
                 } else {
                     pc += 1;

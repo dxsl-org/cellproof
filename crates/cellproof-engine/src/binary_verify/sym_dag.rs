@@ -5,12 +5,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use cellproof_core::binary::{extract_binary_function_by_addr_for_arch, BinaryArch, CallingAbi};
+use cellproof_core::vacuity_ast::ContractSpec;
+
+use crate::adapters::CalleeContractSummary;
 
 use super::decoders::decode_arch_ops;
 use super::sim::{eval_alu_concrete, eval_cond_concrete};
 use super::{
-    callee_saved_regs_for_abi, is_zero_reg, sp_reg_for_abi, AluKind, Cond, MicroOp, Src,
-    MAX_CALL_DEPTH, MAX_LOOP_UNROLL, MAX_SYM_STEPS, RET_ADDR_SENTINEL,
+    arg_regs_for_abi, callee_saved_regs_for_abi, is_zero_reg, sp_reg_for_abi, AluKind, Cond,
+    MicroOp, Src, MAX_CALL_DEPTH, MAX_LOOP_UNROLL, MAX_SYM_STEPS, RET_ADDR_SENTINEL, STACK_BASE,
 };
 
 // ---------------------------------------------------------------------------
@@ -36,6 +39,12 @@ pub(super) enum BvNode {
         kind: AluKind,
         lhs: SymBv,
         rhs: SymBv,
+        w64: bool,
+    },
+    MulHi {
+        lhs: SymBv,
+        rhs: SymBv,
+        signed: bool,
         w64: bool,
     },
     Ite {
@@ -294,6 +303,30 @@ impl SymDag {
         })
     }
 
+    pub(super) fn bv_mul_hi(&mut self, lhs: SymBv, rhs: SymBv, signed: bool, w64: bool) -> SymBv {
+        if let (Some(l), Some(r)) = (self.const_u64(lhs), self.const_u64(rhs)) {
+            let hi = if w64 {
+                if signed {
+                    ((i128::from(l as i64).wrapping_mul(i128::from(r as i64))) >> 64) as u64
+                } else {
+                    ((u128::from(l).wrapping_mul(u128::from(r))) >> 64) as u64
+                }
+            } else if signed {
+                (((i64::from(l as u32 as i32).wrapping_mul(i64::from(r as u32 as i32))) >> 32)
+                    as u32) as u64
+            } else {
+                (((u64::from(l as u32).wrapping_mul(u64::from(r as u32))) >> 32) as u32) as u64
+            };
+            return self.bv_const(hi);
+        }
+        self.intern_bv(BvNode::MulHi {
+            lhs,
+            rhs,
+            signed,
+            w64,
+        })
+    }
+
     pub(super) fn bv_ite(&mut self, cond: SymBool, t: SymBv, f: SymBv) -> SymBv {
         if cond == self.b_true || t == f {
             return t;
@@ -306,7 +339,7 @@ impl SymDag {
 
     pub(super) fn cmp(&mut self, cond: Cond, lhs: SymBv, rhs: SymBv, w64: bool) -> SymBool {
         if let (Some(l), Some(r)) = (self.const_u64(lhs), self.const_u64(rhs)) {
-            return self.bool_const(eval_cond_concrete(cond, l, r, w64, false));
+            return self.bool_const(eval_cond_concrete(cond, l, r, w64, FlagOp::Sub));
         }
         if lhs == rhs {
             let v = matches!(
@@ -325,7 +358,7 @@ impl SymDag {
 
     pub(super) fn test(&mut self, cond: Cond, lhs: SymBv, rhs: SymBv, w64: bool) -> SymBool {
         if let (Some(l), Some(r)) = (self.const_u64(lhs), self.const_u64(rhs)) {
-            return self.bool_const(eval_cond_concrete(cond, l, r, w64, true));
+            return self.bool_const(eval_cond_concrete(cond, l, r, w64, FlagOp::Logic));
         }
         self.intern_bool(BoolNode::Test {
             cond,
@@ -334,6 +367,27 @@ impl SymDag {
             w64,
         })
     }
+
+    pub(super) fn bool_xor(&mut self, a: SymBool, b: SymBool) -> SymBool {
+        let nb = self.bool_not(b);
+        let na = self.bool_not(a);
+        let p = self.bool_and(a, nb);
+        let q = self.bool_and(na, b);
+        self.bool_or(p, q)
+    }
+
+    pub(super) fn bool_iff(&mut self, a: SymBool, b: SymBool) -> SymBool {
+        let x = self.bool_xor(a, b);
+        self.bool_not(x)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum FlagOp {
+    Sub,
+    AddX86,
+    AddArm64,
+    Logic,
 }
 
 #[derive(Clone)]
@@ -341,27 +395,36 @@ pub(super) struct SymFlags {
     pub(super) lhs: SymBv,
     pub(super) rhs: SymBv,
     pub(super) w64: bool,
-    pub(super) is_test: bool,
+    pub(super) op: FlagOp,
 }
 
 /// Byte-addressed symbolic memory supporting concrete-address fast paths (`BTreeMap<u64, SymBv>`),
 /// immutable `.rodata` / `.rdata` / `__const` section backing (with write-protection traps),
-/// and exact `QF_ABV` McCarthy store-load forwarding (`ite(addr == store_addr, val, prev)`)
-/// for symbolic indices (e.g. `arr[idx & 1]` or lookup tables in `.rodata`).
+/// valid readable/writable bounds enforcement (`mem_fault`), and exact `QF_ABV` McCarthy
+/// store-load forwarding (`ite(addr == store_addr, val, prev)`) for symbolic indices.
 #[derive(Clone)]
 pub(super) struct SymMemory {
     pub(super) concrete: BTreeMap<u64, SymBv>,
     pub(super) sym_stores: Vec<(SymBv, SymBv)>,
     pub(super) ro_sections: Arc<Vec<(u64, Vec<u8>)>>,
+    pub(super) writable_ranges: Arc<Vec<(u64, u64)>>,
+    pub(super) readable_ranges: Arc<Vec<(u64, u64)>>,
     pub(super) rodata_fault: SymBool,
 }
 
 impl SymMemory {
-    pub(super) fn with_ro_sections(dag: &SymDag, ro_sections: Arc<Vec<(u64, Vec<u8>)>>) -> Self {
+    pub(super) fn with_ro_sections(
+        dag: &SymDag,
+        ro_sections: Arc<Vec<(u64, Vec<u8>)>>,
+        writable_ranges: Arc<Vec<(u64, u64)>>,
+        readable_ranges: Arc<Vec<(u64, u64)>>,
+    ) -> Self {
         Self {
             concrete: BTreeMap::new(),
             sym_stores: Vec::new(),
             ro_sections,
+            writable_ranges,
+            readable_ranges,
             rodata_fault: dag.b_false,
         }
     }
@@ -376,6 +439,73 @@ impl SymMemory {
             }
         }
         None
+    }
+
+    fn in_any_range(dag: &mut SymDag, addr: SymBv, ranges: &[(u64, u64)]) -> SymBool {
+        if ranges.is_empty() {
+            return dag.b_true;
+        }
+        if let Some(ca) = dag.const_u64(addr) {
+            let ok = ranges.iter().any(|&(lo, hi)| ca >= lo && ca < hi);
+            return dag.bool_const(ok);
+        }
+        let mut any = dag.b_false;
+        for &(lo, hi) in ranges {
+            let lo_bv = dag.bv_const(lo);
+            let hi_bv = dag.bv_const(hi);
+            let ge = dag.cmp(Cond::Uge, addr, lo_bv, true);
+            let lt = dag.cmp(Cond::Ult, addr, hi_bv, true);
+            let inside = dag.bool_and(ge, lt);
+            any = dag.bool_or(any, inside);
+        }
+        any
+    }
+
+    pub(super) fn check_write_bounds(
+        &mut self,
+        dag: &mut SymDag,
+        base_addr: SymBv,
+        size: u8,
+        path_cond: SymBool,
+    ) {
+        for k in 0..u64::from(size) {
+            let byte_addr = if k == 0 {
+                base_addr
+            } else {
+                let off = dag.bv_const(k);
+                dag.bv_bin(AluKind::Add, base_addr, off, true)
+            };
+            let ok = Self::in_any_range(dag, byte_addr, &self.writable_ranges);
+            let bad = dag.bool_not(ok);
+            let trap = dag.bool_and(path_cond, bad);
+            self.rodata_fault = dag.bool_or(self.rodata_fault, trap);
+        }
+    }
+
+    pub(super) fn check_read_bounds(
+        &mut self,
+        dag: &mut SymDag,
+        base_addr: SymBv,
+        size: u8,
+        path_cond: SymBool,
+    ) {
+        for k in 0..u64::from(size) {
+            let byte_addr = if k == 0 {
+                base_addr
+            } else {
+                let off = dag.bv_const(k);
+                dag.bv_bin(AluKind::Add, base_addr, off, true)
+            };
+            if let Some(ca) = dag.const_u64(byte_addr) {
+                if self.ro_lookup_concrete(ca).is_some() {
+                    continue;
+                }
+            }
+            let ok = Self::in_any_range(dag, byte_addr, &self.readable_ranges);
+            let bad = dag.bool_not(ok);
+            let trap = dag.bool_and(path_cond, bad);
+            self.rodata_fault = dag.bool_or(self.rodata_fault, trap);
+        }
     }
 
     pub(super) fn store_byte(&mut self, dag: &mut SymDag, addr: SymBv, byte_val: SymBv) {
@@ -540,6 +670,8 @@ impl SymMemory {
             concrete,
             sym_stores,
             ro_sections: Arc::clone(&t.ro_sections),
+            writable_ranges: Arc::clone(&t.writable_ranges),
+            readable_ranges: Arc::clone(&t.readable_ranges),
             rodata_fault,
         }
     }
@@ -573,10 +705,70 @@ impl SymState {
     }
 
     pub(super) fn eval_cond(&self, dag: &mut SymDag, cond: Cond) -> SymBool {
-        if self.flags.is_test {
-            dag.test(cond, self.flags.lhs, self.flags.rhs, self.flags.w64)
-        } else {
-            dag.cmp(cond, self.flags.lhs, self.flags.rhs, self.flags.w64)
+        match self.flags.op {
+            FlagOp::Sub => dag.cmp(cond, self.flags.lhs, self.flags.rhs, self.flags.w64),
+            FlagOp::Logic => dag.test(cond, self.flags.lhs, self.flags.rhs, self.flags.w64),
+            FlagOp::AddX86 | FlagOp::AddArm64 => {
+                let w64 = self.flags.w64;
+                let a = self.flags.lhs;
+                let b = self.flags.rhs;
+                let sum = dag.bv_bin(AluKind::Add, a, b, w64);
+                let zf = dag.cmp(Cond::Eq, sum, dag.zero, w64);
+                let carry = dag.cmp(Cond::Ult, sum, a, w64);
+                let sf = dag.cmp(Cond::Slt, sum, dag.zero, w64);
+                let a_neg = dag.cmp(Cond::Slt, a, dag.zero, w64);
+                let b_neg = dag.cmp(Cond::Slt, b, dag.zero, w64);
+                let same_sign = dag.bool_iff(a_neg, b_neg);
+                let diff_res = dag.bool_xor(sf, a_neg);
+                let vf = dag.bool_and(same_sign, diff_res);
+                let arm_c = self.flags.op == FlagOp::AddArm64;
+                match cond {
+                    Cond::Eq => zf,
+                    Cond::Ne => dag.bool_not(zf),
+                    Cond::Ult => {
+                        if arm_c {
+                            dag.bool_not(carry)
+                        } else {
+                            carry
+                        }
+                    }
+                    Cond::Uge => {
+                        if arm_c {
+                            carry
+                        } else {
+                            dag.bool_not(carry)
+                        }
+                    }
+                    Cond::Ule => {
+                        if arm_c {
+                            let nc = dag.bool_not(carry);
+                            dag.bool_or(nc, zf)
+                        } else {
+                            dag.bool_or(carry, zf)
+                        }
+                    }
+                    Cond::Ugt => {
+                        let nzf = dag.bool_not(zf);
+                        if arm_c {
+                            dag.bool_and(carry, nzf)
+                        } else {
+                            let nc = dag.bool_not(carry);
+                            dag.bool_and(nc, nzf)
+                        }
+                    }
+                    Cond::Slt => dag.bool_xor(sf, vf),
+                    Cond::Sge => dag.bool_iff(sf, vf),
+                    Cond::Sle => {
+                        let lt = dag.bool_xor(sf, vf);
+                        dag.bool_or(zf, lt)
+                    }
+                    Cond::Sgt => {
+                        let nzf = dag.bool_not(zf);
+                        let ge = dag.bool_iff(sf, vf);
+                        dag.bool_and(nzf, ge)
+                    }
+                }
+            }
         }
     }
 
@@ -614,13 +806,84 @@ pub(super) struct SymExit {
     pub(super) unwind_fail: SymBool,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct ModularCallSite {
+    pub(super) path_cond: SymBool,
+    pub(super) args: BTreeMap<String, SymBv>,
+    pub(super) ret_sym: SymBv,
+    pub(super) ret_var_name: String,
+    pub(super) contract: ContractSpec,
+    pub(super) return_type: String,
+}
+
 pub(super) struct SymExecEnv<'a> {
     pub(super) binary_bytes: Option<&'a [u8]>,
     pub(super) arch: BinaryArch,
     pub(super) decoded_cache: BTreeMap<u64, Vec<MicroOp>>,
+    pub(super) callee_summaries: BTreeMap<u64, CalleeContractSummary>,
+    pub(super) modular_calls: Vec<ModularCallSite>,
+    pub(super) call_counter: usize,
+    pub(super) active_addrs: Vec<u64>,
 }
 
 impl<'a> SymExecEnv<'a> {
+    pub(super) fn try_apply_modular_summary(
+        &mut self,
+        dag: &mut SymDag,
+        st: &mut SymState,
+        path_cond: SymBool,
+        target_addr: u64,
+        ret_reg: u8,
+    ) -> Option<SymBv> {
+        if self.active_addrs.contains(&target_addr) {
+            return None;
+        }
+        let summary = self.callee_summaries.get(&target_addr)?.clone();
+        let arg_regs = arg_regs_for_abi(st.abi);
+        let ordered_params: Vec<String> =
+            if summary.param_order.len() == summary.contract.params.len() {
+                summary.param_order.clone()
+            } else if summary.contract.params.len() <= 1 {
+                summary.contract.params.keys().cloned().collect()
+            } else {
+                return None;
+            };
+        if ordered_params.len() > arg_regs.len()
+            || !ordered_params
+                .iter()
+                .all(|n| summary.contract.params.contains_key(n))
+        {
+            return None;
+        }
+        let mut args = BTreeMap::new();
+        for (idx, pname) in ordered_params.iter().enumerate() {
+            args.insert(pname.clone(), st.read_reg(dag, arg_regs[idx]));
+        }
+        self.call_counter += 1;
+        let id = self.call_counter;
+        let ret_var_name = format!("__modret_{id}");
+        let ret_sym = dag.bv_var(&ret_var_name);
+        self.modular_calls.push(ModularCallSite {
+            path_cond,
+            args,
+            ret_sym,
+            ret_var_name,
+            contract: summary.contract,
+            return_type: summary.return_type,
+        });
+        let sp = sp_reg_for_abi(st.abi);
+        let callee_saved = callee_saved_regs_for_abi(st.abi);
+        for r in 0..st.regs.len() {
+            let ru = r as u8;
+            if ru != sp && ru != ret_reg && !callee_saved.contains(&ru) && !is_zero_reg(st.abi, ru)
+            {
+                st.regs[r] = dag.bv_var(&format!("__clobber_{id}_{r}"));
+            }
+        }
+        st.write_reg(dag, ret_reg, ret_sym, true);
+        Some(ret_sym)
+    }
+
     pub(super) fn resolve_callee(&mut self, target_addr: u64) -> Result<Vec<MicroOp>, String> {
         if let Some(cached) = self.decoded_cache.get(&target_addr) {
             return Ok(cached.clone());
@@ -696,9 +959,26 @@ pub(super) fn sym_exec(
                 if matches!(st.abi, CallingAbi::SysVAmd64 | CallingAbi::Win64) {
                     let sp = sp_reg_for_abi(st.abi);
                     let cur_sp = st.read_reg(dag, sp);
+                    if call_depth == 0 {
+                        let ret_addr = st.mem.load(dag, cur_sp, 8, false, true);
+                        let sentinel = dag.bv_const(RET_ADDR_SENTINEL);
+                        let bad_ret = dag.cmp(Cond::Ne, ret_addr, sentinel, true);
+                        let exp_sp = dag.bv_const(STACK_BASE);
+                        let bad_sp = dag.cmp(Cond::Ne, cur_sp, exp_sp, true);
+                        let any_bad = dag.bool_or(bad_ret, bad_sp);
+                        let trap = dag.bool_and(path_cond, any_bad);
+                        unwind_fail = dag.bool_or(unwind_fail, trap);
+                    }
                     let eight = dag.bv_const(8);
                     let next_sp = dag.bv_bin(AluKind::Add, cur_sp, eight, true);
                     st.write_reg(dag, sp, next_sp, true);
+                } else if call_depth == 0 {
+                    let sp = sp_reg_for_abi(st.abi);
+                    let cur_sp = st.read_reg(dag, sp);
+                    let exp_sp = dag.bv_const(STACK_BASE);
+                    let bad_sp = dag.cmp(Cond::Ne, cur_sp, exp_sp, true);
+                    let trap = dag.bool_and(path_cond, bad_sp);
+                    unwind_fail = dag.bool_or(unwind_fail, trap);
                 }
                 return Ok(SymExit {
                     ret_val: st.read_reg(dag, ret_reg),
@@ -716,6 +996,20 @@ pub(super) fn sym_exec(
                     Src::Imm(imm) => dag.bv_const(imm),
                 };
                 st.write_reg(dag, *dst, v, *w64);
+                cur += 1;
+            }
+            MicroOp::MovLow8 { dst, src } => {
+                let v = match *src {
+                    Src::Reg(r) => st.read_reg(dag, r),
+                    Src::Imm(imm) => dag.bv_const(imm),
+                };
+                let prev = st.read_reg(dag, *dst);
+                let mask_hi = dag.bv_const(!0xffu64);
+                let mask_lo = dag.bv_const(0xffu64);
+                let hi = dag.bv_bin(AluKind::And, prev, mask_hi, true);
+                let lo = dag.bv_bin(AluKind::And, v, mask_lo, true);
+                let merged = dag.bv_bin(AluKind::Or, hi, lo, true);
+                st.write_reg(dag, *dst, merged, true);
                 cur += 1;
             }
             MicroOp::Movk {
@@ -791,28 +1085,81 @@ pub(super) fn sym_exec(
                 };
                 let expr = dag.bv_bin(*kind, l, r, *w64);
                 if *set_flags {
-                    if *kind == AluKind::Sub {
-                        st.flags = SymFlags {
-                            lhs: l,
-                            rhs: r,
-                            w64: *w64,
-                            is_test: false,
-                        };
-                    } else {
-                        st.flags = SymFlags {
-                            lhs: expr,
-                            rhs: dag.zero,
-                            w64: *w64,
-                            is_test: false,
-                        };
+                    match kind {
+                        AluKind::Sub => {
+                            st.flags = SymFlags {
+                                lhs: l,
+                                rhs: r,
+                                w64: *w64,
+                                op: FlagOp::Sub,
+                            };
+                        }
+                        AluKind::Add => {
+                            st.flags = SymFlags {
+                                lhs: l,
+                                rhs: r,
+                                w64: *w64,
+                                op: if matches!(st.abi, CallingAbi::Aapcs64) {
+                                    FlagOp::AddArm64
+                                } else {
+                                    FlagOp::AddX86
+                                },
+                            };
+                        }
+                        AluKind::And | AluKind::Or | AluKind::Xor => {
+                            st.flags = SymFlags {
+                                lhs: expr,
+                                rhs: expr,
+                                w64: *w64,
+                                op: FlagOp::Logic,
+                            };
+                        }
+                        _ => {
+                            st.flags = SymFlags {
+                                lhs: expr,
+                                rhs: dag.zero,
+                                w64: *w64,
+                                op: FlagOp::Sub,
+                            };
+                        }
                     }
                 }
                 st.write_reg(dag, *dst, expr, *w64);
                 cur += 1;
             }
+            MicroOp::MulWide { src, signed, w64 } => {
+                let a = st.read_reg(dag, 0);
+                let b = st.read_reg(dag, *src);
+                let lo = dag.bv_bin(AluKind::Mul, a, b, *w64);
+                let hi = dag.bv_mul_hi(a, b, *signed, *w64);
+                st.write_reg(dag, 0, lo, *w64);
+                st.write_reg(dag, 2, hi, *w64);
+                cur += 1;
+            }
             MicroOp::DivMod { src, signed, w64 } => {
                 let dividend = st.read_reg(dag, 0);
+                let hi_div = st.read_reg(dag, 2);
                 let divisor = st.read_reg(dag, *src);
+                // Hardware #DE trap checks: divisor == 0, INT_MIN / -1, or non-trivial rdx:rax overflow
+                let div_zero = dag.cmp(Cond::Eq, divisor, dag.zero, *w64);
+                let mut arith_fault = div_zero;
+                if *signed {
+                    let int_min = dag.bv_const(if *w64 { i64::MIN as u64 } else { 0x8000_0000 });
+                    let neg_one = dag.bv_const(if *w64 { u64::MAX } else { 0xffff_ffff });
+                    let is_min = dag.cmp(Cond::Eq, dividend, int_min, *w64);
+                    let is_m1 = dag.cmp(Cond::Eq, divisor, neg_one, *w64);
+                    let ovf = dag.bool_and(is_min, is_m1);
+                    arith_fault = dag.bool_or(arith_fault, ovf);
+                    let sh = dag.bv_const(if *w64 { 63 } else { 31 });
+                    let exp_hi = dag.bv_bin(AluKind::Ashr, dividend, sh, *w64);
+                    let hi_bad = dag.cmp(Cond::Ne, hi_div, exp_hi, *w64);
+                    arith_fault = dag.bool_or(arith_fault, hi_bad);
+                } else {
+                    let hi_bad = dag.cmp(Cond::Ne, hi_div, dag.zero, *w64);
+                    arith_fault = dag.bool_or(arith_fault, hi_bad);
+                }
+                let trap = dag.bool_and(path_cond, arith_fault);
+                unwind_fail = dag.bool_or(unwind_fail, trap);
                 let q = dag.bv_bin(
                     if *signed {
                         AluKind::Sdiv
@@ -850,7 +1197,7 @@ pub(super) fn sym_exec(
                     lhs: dag.zero,
                     rhs: s,
                     w64: *w64,
-                    is_test: false,
+                    op: FlagOp::Sub,
                 };
                 st.write_reg(dag, *dst, v, *w64);
                 cur += 1;
@@ -865,7 +1212,7 @@ pub(super) fn sym_exec(
                     lhs: l,
                     rhs: r,
                     w64: *w64,
-                    is_test: false,
+                    op: FlagOp::Sub,
                 };
                 cur += 1;
             }
@@ -879,7 +1226,7 @@ pub(super) fn sym_exec(
                     lhs: l,
                     rhs: r,
                     w64: *w64,
-                    is_test: true,
+                    op: FlagOp::Logic,
                 };
                 cur += 1;
             }
@@ -955,12 +1302,14 @@ pub(super) fn sym_exec(
                 let eight = dag.bv_const(8);
                 let next_sp = dag.bv_bin(AluKind::Sub, cur_sp, eight, true);
                 st.write_reg(dag, sp, next_sp, true);
+                st.mem.check_write_bounds(dag, next_sp, 8, path_cond);
                 st.mem.store(dag, next_sp, val, 8);
                 cur += 1;
             }
             MicroOp::Pop(r) => {
                 let sp = sp_reg_for_abi(st.abi);
                 let cur_sp = st.read_reg(dag, sp);
+                st.mem.check_read_bounds(dag, cur_sp, 8, path_cond);
                 let val = st.mem.load(dag, cur_sp, 8, false, true);
                 let eight = dag.bv_const(8);
                 let next_sp = dag.bv_bin(AluKind::Add, cur_sp, eight, true);
@@ -981,6 +1330,7 @@ pub(super) fn sym_exec(
                     Src::Reg(r) => st.read_reg(dag, r),
                     Src::Imm(imm) => dag.bv_const(imm),
                 };
+                st.mem.check_write_bounds(dag, addr, *size, path_cond);
                 st.mem.store(dag, addr, val, *size);
                 cur += 1;
             }
@@ -995,6 +1345,7 @@ pub(super) fn sym_exec(
                 w64,
             } => {
                 let addr = st.compute_addr(dag, *base, *idx, *scale, *disp);
+                st.mem.check_read_bounds(dag, addr, *size, path_cond);
                 let val = st.mem.load(dag, addr, *size, *signed, *w64);
                 st.write_reg(dag, *dst, val, *w64);
                 cur += 1;
@@ -1190,6 +1541,13 @@ pub(super) fn sym_exec(
                 return Ok(merged);
             }
             MicroOp::Call(target_addr) => {
+                if env
+                    .try_apply_modular_summary(dag, &mut st, path_cond, *target_addr, ret_reg)
+                    .is_some()
+                {
+                    cur += 1;
+                    continue;
+                }
                 if call_depth >= MAX_CALL_DEPTH {
                     return Err(format!(
                         "call depth > {MAX_CALL_DEPTH} at call to {target_addr:#x}"
@@ -1208,7 +1566,8 @@ pub(super) fn sym_exec(
                     let ret_tok = dag.bv_const(RET_ADDR_SENTINEL);
                     callee_st.mem.store(dag, next_sp, ret_tok, 8);
                 }
-                let callee_exit = sym_exec(
+                env.active_addrs.push(*target_addr);
+                let callee_res = sym_exec(
                     dag,
                     env,
                     &callee_ops,
@@ -1218,7 +1577,9 @@ pub(super) fn sym_exec(
                     ret_reg,
                     budget.saturating_sub(1).max(1),
                     call_depth + 1,
-                )?;
+                );
+                env.active_addrs.pop();
+                let callee_exit = callee_res?;
                 st.regs = callee_exit.regs;
                 // Enforce ABI callee-saved register preservation
                 for &r in callee_saved_regs_for_abi(st.abi) {
@@ -1233,6 +1594,33 @@ pub(super) fn sym_exec(
                 cur += 1;
             }
             MicroOp::TailCall(target_addr) => {
+                if let Some(ret_sym) =
+                    env.try_apply_modular_summary(dag, &mut st, path_cond, *target_addr, ret_reg)
+                {
+                    if matches!(st.abi, CallingAbi::SysVAmd64 | CallingAbi::Win64) {
+                        let sp = sp_reg_for_abi(st.abi);
+                        let cur_sp = st.read_reg(dag, sp);
+                        if call_depth == 0 {
+                            let ret_addr = st.mem.load(dag, cur_sp, 8, false, true);
+                            let sentinel = dag.bv_const(RET_ADDR_SENTINEL);
+                            let bad_ret = dag.cmp(Cond::Ne, ret_addr, sentinel, true);
+                            let exp_sp = dag.bv_const(STACK_BASE);
+                            let bad_sp = dag.cmp(Cond::Ne, cur_sp, exp_sp, true);
+                            let any_bad = dag.bool_or(bad_ret, bad_sp);
+                            let trap = dag.bool_and(path_cond, any_bad);
+                            unwind_fail = dag.bool_or(unwind_fail, trap);
+                        }
+                        let eight = dag.bv_const(8);
+                        let next_sp = dag.bv_bin(AluKind::Add, cur_sp, eight, true);
+                        st.write_reg(dag, sp, next_sp, true);
+                    }
+                    return Ok(SymExit {
+                        ret_val: ret_sym,
+                        regs: st.regs,
+                        mem: st.mem,
+                        unwind_fail,
+                    });
+                }
                 if call_depth >= MAX_CALL_DEPTH {
                     return Err(format!(
                         "call depth > {MAX_CALL_DEPTH} at tail-call to {target_addr:#x}"
@@ -1240,7 +1628,8 @@ pub(super) fn sym_exec(
                 }
                 let callee_ops = env.resolve_callee(*target_addr)?;
                 st.backedges.clear();
-                let mut callee_exit = sym_exec(
+                env.active_addrs.push(*target_addr);
+                let callee_res = sym_exec(
                     dag,
                     env,
                     &callee_ops,
@@ -1250,7 +1639,9 @@ pub(super) fn sym_exec(
                     ret_reg,
                     budget.saturating_sub(1).max(1),
                     call_depth + 1,
-                )?;
+                );
+                env.active_addrs.pop();
+                let mut callee_exit = callee_res?;
                 callee_exit.unwind_fail = dag.bool_or(unwind_fail, callee_exit.unwind_fail);
                 return Ok(callee_exit);
             }

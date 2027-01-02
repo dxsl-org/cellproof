@@ -11,6 +11,12 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+/// Maximum number of propositional variables permitted in a single RUP certificate.
+pub const MAX_RUP_VARS: usize = 2_000_000;
+
+/// Maximum total clause count (`original_clauses + derived_clauses`) permitted in a single RUP certificate.
+pub const MAX_RUP_CLAUSES: usize = 8_000_000;
+
 /// A self-contained RUP (Reverse Unit Propagation) UNSAT proof certificate.
 ///
 /// Literals use standard DIMACS 1-based signed encoding (`+v` for positive, `-v` for negated,
@@ -20,6 +26,246 @@ pub struct RupCertificate {
     pub num_vars: usize,
     pub original_clauses: Vec<Vec<i32>>,
     pub derived_clauses: Vec<Vec<i32>>,
+}
+
+impl RupCertificate {
+    /// Export the original formula in standard DIMACS CNF format (`p cnf <vars> <clauses>`).
+    pub fn to_dimacs_cnf(&self) -> String {
+        use core::fmt::Write as _;
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "p cnf {} {}",
+            self.num_vars,
+            self.original_clauses.len()
+        );
+        for cl in &self.original_clauses {
+            for &lit in cl {
+                let _ = write!(out, "{lit} ");
+            }
+            out.push_str("0\n");
+        }
+        out
+    }
+
+    /// Export derived RUP/DRAT addition clauses in standard text DRAT format (`<lits...> 0\n`),
+    /// auditable by external checkers (`drat-trim`, `cake_lpr`).
+    pub fn to_drat_text(&self) -> String {
+        use core::fmt::Write as _;
+        let mut out = String::new();
+        for cl in &self.derived_clauses {
+            for &lit in cl {
+                let _ = write!(out, "{lit} ");
+            }
+            out.push_str("0\n");
+        }
+        out
+    }
+
+    /// Parse a DIMACS CNF formula and text DRAT/RUP proof into a `RupCertificate`.
+    ///
+    /// Enforces `MAX_RUP_VARS` and `MAX_RUP_CLAUSES` prior to large allocations.
+    /// DRAT comment lines (`c ...`) and deletion hint lines (`d <lits...> 0`) are skipped
+    /// (retaining clauses is monotonically sound for RUP UNSAT verification).
+    pub fn from_dimacs_and_drat(dimacs_cnf: &str, drat_proof: &str) -> Result<Self, RupError> {
+        let mut num_vars: Option<usize> = None;
+        let mut declared_clauses: Option<usize> = None;
+        let mut original_clauses: Vec<Vec<i32>> = Vec::new();
+        let mut cur_clause: Vec<i32> = Vec::new();
+
+        for (line_idx, raw_line) in dimacs_cnf.lines().enumerate() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('c') || line.starts_with('%') {
+                continue;
+            }
+            if line.starts_with('p') {
+                if num_vars.is_some() {
+                    return Err(RupError::new(
+                        "MalformedRupCertificate",
+                        line_idx,
+                        "duplicate DIMACS problem header 'p cnf'",
+                    ));
+                }
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() != 4 || parts[0] != "p" || parts[1] != "cnf" {
+                    return Err(RupError::new(
+                        "MalformedRupCertificate",
+                        line_idx,
+                        format!("invalid DIMACS header '{line}'"),
+                    ));
+                }
+                let nv = parts[2].parse::<usize>().map_err(|_| {
+                    RupError::new(
+                        "MalformedRupCertificate",
+                        line_idx,
+                        format!("invalid DIMACS num_vars '{}'", parts[2]),
+                    )
+                })?;
+                let nc = parts[3].parse::<usize>().map_err(|_| {
+                    RupError::new(
+                        "MalformedRupCertificate",
+                        line_idx,
+                        format!("invalid DIMACS num_clauses '{}'", parts[3]),
+                    )
+                })?;
+                if nv > MAX_RUP_VARS {
+                    return Err(RupError::new(
+                        "ResourceLimitExceeded",
+                        line_idx,
+                        format!("DIMACS num_vars={nv} exceeds MAX_RUP_VARS={MAX_RUP_VARS}"),
+                    ));
+                }
+                if nc > MAX_RUP_CLAUSES {
+                    return Err(RupError::new(
+                        "ResourceLimitExceeded",
+                        line_idx,
+                        format!(
+                            "DIMACS num_clauses={nc} exceeds MAX_RUP_CLAUSES={MAX_RUP_CLAUSES}"
+                        ),
+                    ));
+                }
+                num_vars = Some(nv);
+                declared_clauses = Some(nc);
+                continue;
+            }
+            let nv = num_vars.ok_or_else(|| {
+                RupError::new(
+                    "MalformedRupCertificate",
+                    line_idx,
+                    "DIMACS clause appeared before 'p cnf' header",
+                )
+            })?;
+            for tok in line.split_whitespace() {
+                let lit = tok.parse::<i32>().map_err(|_| {
+                    RupError::new(
+                        "MalformedRupCertificate",
+                        line_idx,
+                        format!("invalid DIMACS literal token '{tok}'"),
+                    )
+                })?;
+                if lit == 0 {
+                    if original_clauses.len() >= MAX_RUP_CLAUSES {
+                        return Err(RupError::new(
+                            "ResourceLimitExceeded",
+                            line_idx,
+                            format!("DIMACS clauses exceed MAX_RUP_CLAUSES={MAX_RUP_CLAUSES}"),
+                        ));
+                    }
+                    original_clauses.push(core::mem::take(&mut cur_clause));
+                } else {
+                    if lit == i32::MIN || (lit.unsigned_abs() as usize) > nv {
+                        return Err(RupError::new(
+                            "MalformedRupCertificate",
+                            line_idx,
+                            format!("DIMACS literal {lit} exceeds declared num_vars={nv}"),
+                        ));
+                    }
+                    cur_clause.push(lit);
+                }
+            }
+        }
+
+        let nv = num_vars.ok_or_else(|| {
+            RupError::new(
+                "MalformedRupCertificate",
+                0,
+                "missing DIMACS 'p cnf <vars> <clauses>' header",
+            )
+        })?;
+        if !cur_clause.is_empty() {
+            return Err(RupError::new(
+                "MalformedRupCertificate",
+                original_clauses.len(),
+                "unterminated DIMACS clause (missing trailing 0)",
+            ));
+        }
+        if let Some(expected_nc) = declared_clauses {
+            if original_clauses.len() != expected_nc {
+                return Err(RupError::new(
+                    "MalformedRupCertificate",
+                    original_clauses.len(),
+                    format!(
+                        "DIMACS clause count mismatch: header declared {expected_nc}, parsed {}",
+                        original_clauses.len()
+                    ),
+                ));
+            }
+        }
+
+        let mut derived_clauses: Vec<Vec<i32>> = Vec::new();
+        for (line_idx, raw_line) in drat_proof.lines().enumerate() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('c') {
+                continue;
+            }
+            let mut tokens = line.split_whitespace();
+            let Some(first) = tokens.next() else {
+                continue;
+            };
+            let is_delete = first == "d";
+            let mut clause: Vec<i32> = Vec::new();
+            let mut terminated = false;
+            let iter = if is_delete {
+                None.into_iter().chain(tokens)
+            } else {
+                Some(first).into_iter().chain(tokens)
+            };
+            for tok in iter {
+                if terminated {
+                    return Err(RupError::new(
+                        "MalformedRupCertificate",
+                        line_idx,
+                        format!("unexpected trailing token '{tok}' after 0 in DRAT line"),
+                    ));
+                }
+                let lit = tok.parse::<i32>().map_err(|_| {
+                    RupError::new(
+                        "MalformedRupCertificate",
+                        line_idx,
+                        format!("invalid DRAT literal token '{tok}'"),
+                    )
+                })?;
+                if lit == 0 {
+                    terminated = true;
+                } else {
+                    if lit == i32::MIN || (lit.unsigned_abs() as usize) > nv {
+                        return Err(RupError::new(
+                            "MalformedRupCertificate",
+                            line_idx,
+                            format!("DRAT literal {lit} exceeds declared num_vars={nv}"),
+                        ));
+                    }
+                    if !is_delete {
+                        clause.push(lit);
+                    }
+                }
+            }
+            if !terminated {
+                return Err(RupError::new(
+                    "MalformedRupCertificate",
+                    line_idx,
+                    "unterminated DRAT clause line (missing trailing 0)",
+                ));
+            }
+            if !is_delete {
+                let total = original_clauses.len().saturating_add(derived_clauses.len());
+                if total >= MAX_RUP_CLAUSES {
+                    return Err(RupError::new(
+                        "ResourceLimitExceeded",
+                        line_idx,
+                        format!("total CNF+DRAT clauses exceed MAX_RUP_CLAUSES={MAX_RUP_CLAUSES}"),
+                    ));
+                }
+                derived_clauses.push(clause);
+            }
+        }
+
+        Ok(Self {
+            num_vars: nv,
+            original_clauses,
+            derived_clauses,
+        })
+    }
 }
 
 /// Summary returned when an independent RUP check mathematically certifies UNSAT.
@@ -269,6 +515,29 @@ impl RupChecker {
 /// - Any derived clause fails Reverse Unit Propagation against prior clauses, or
 /// - The derivation does not conclude with the empty clause `[]`.
 pub fn verify_rup_unsat(cert: &RupCertificate) -> Result<RupVerifySummary, RupError> {
+    if cert.num_vars > MAX_RUP_VARS {
+        return Err(RupError::new(
+            "ResourceLimitExceeded",
+            0,
+            format!(
+                "RUP certificate num_vars={} exceeds MAX_RUP_VARS={MAX_RUP_VARS}",
+                cert.num_vars
+            ),
+        ));
+    }
+    let total_clauses = cert
+        .original_clauses
+        .len()
+        .saturating_add(cert.derived_clauses.len());
+    if total_clauses > MAX_RUP_CLAUSES {
+        return Err(RupError::new(
+            "ResourceLimitExceeded",
+            0,
+            format!(
+                "RUP certificate total clauses ({total_clauses}) exceeds MAX_RUP_CLAUSES={MAX_RUP_CLAUSES}"
+            ),
+        ));
+    }
     if cert.derived_clauses.is_empty() {
         return Err(RupError::new(
             "IncompleteRupProof",
@@ -439,6 +708,75 @@ mod tests {
         assert_eq!(
             verify_rup_unsat(&skipped).unwrap_err().code,
             "InvalidRupStep"
+        );
+    }
+
+    #[test]
+    fn rup_rejects_excessive_vars_before_allocation() {
+        let huge = RupCertificate {
+            num_vars: MAX_RUP_VARS + 1,
+            original_clauses: vec![vec![1]],
+            derived_clauses: vec![vec![]],
+        };
+        assert_eq!(
+            verify_rup_unsat(&huge).unwrap_err().code,
+            "ResourceLimitExceeded"
+        );
+    }
+
+    #[test]
+    fn dimacs_and_drat_export_roundtrip_and_deletion_lines() {
+        let cert = RupCertificate {
+            num_vars: 3,
+            original_clauses: vec![
+                vec![1, 2],
+                vec![-1, 3],
+                vec![-2, 3],
+                vec![-3, 1],
+                vec![-3, -1],
+            ],
+            derived_clauses: vec![vec![3], vec![]],
+        };
+        let cnf = cert.to_dimacs_cnf();
+        let drat = cert.to_drat_text();
+        assert!(cnf.starts_with("p cnf 3 5\n"));
+        assert!(drat.ends_with("0\n"));
+
+        let parsed = RupCertificate::from_dimacs_and_drat(&cnf, &drat).unwrap();
+        assert_eq!(parsed, cert);
+        assert!(verify_rup_unsat(&parsed).is_ok());
+
+        // DRAT proof containing comments and deletion hint lines (`d ... 0`)
+        let drat_with_deletions = "c drat-trim style proof\n3 0\nd 1 2 0\n0\n";
+        let parsed2 = RupCertificate::from_dimacs_and_drat(&cnf, drat_with_deletions).unwrap();
+        assert_eq!(parsed2.derived_clauses, vec![vec![3], vec![]]);
+        assert!(verify_rup_unsat(&parsed2).is_ok());
+
+        // Reject malformed DIMACS headers, non-integer tokens, OOB literals, and huge var counts
+        assert_eq!(
+            RupCertificate::from_dimacs_and_drat("1 2 0\n", "0\n")
+                .unwrap_err()
+                .code,
+            "MalformedRupCertificate"
+        );
+        assert_eq!(
+            RupCertificate::from_dimacs_and_drat("p cnf 2 1\n1 foo 0\n", "0\n")
+                .unwrap_err()
+                .code,
+            "MalformedRupCertificate"
+        );
+        assert_eq!(
+            RupCertificate::from_dimacs_and_drat("p cnf 2 1\n1 3 0\n", "0\n")
+                .unwrap_err()
+                .code,
+            "MalformedRupCertificate"
+        );
+        let huge_hdr = format!("p cnf {} 1\n1 0\n", MAX_RUP_VARS + 1);
+        assert_eq!(
+            RupCertificate::from_dimacs_and_drat(&huge_hdr, "0\n")
+                .unwrap_err()
+                .code,
+            "ResourceLimitExceeded"
         );
     }
 }

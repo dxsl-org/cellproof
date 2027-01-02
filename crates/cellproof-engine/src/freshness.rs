@@ -172,6 +172,27 @@ fn discover_local_deps(file: &Path, text: &str) -> Vec<PathBuf> {
                 }
                 pos = end;
             }
+            // Also resolve `#[path = "..."]` and `include!("...")` in original text
+            for line in text.lines() {
+                let code_line = line.split("//").next().unwrap_or("");
+                for marker in ["#[path", "include!("] {
+                    if let Some(idx) = code_line.find(marker) {
+                        let tail = &code_line[idx + marker.len()..];
+                        if let Some(q1) = tail.find('"') {
+                            let after = &tail[q1 + 1..];
+                            if let Some(q2) = after.find('"') {
+                                let rel = &after[..q2];
+                                if !rel.is_empty() {
+                                    let cand = dir.join(rel);
+                                    if cand.is_file() {
+                                        deps.push(cand);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" => {
             for line in text.lines() {
@@ -241,6 +262,72 @@ fn discover_local_deps(file: &Path, text: &str) -> Vec<PathBuf> {
                         deps.push(py_file);
                     } else if init_file.is_file() {
                         deps.push(init_file);
+                    }
+                }
+            }
+        }
+        "ts" | "mts" | "cts" => {
+            for line in text.lines() {
+                let code_line = line.split("//").next().unwrap_or("").trim();
+                let mut rest = code_line;
+                for kw in ["from ", "import "] {
+                    if let Some(pos) = rest.find(kw) {
+                        rest = rest[pos + kw.len()..].trim_start();
+                        if let Some(q) = rest
+                            .as_bytes()
+                            .first()
+                            .copied()
+                            .filter(|&b| b == b'\'' || b == b'"')
+                        {
+                            let after = &rest[1..];
+                            if let Some(end_q) = after.find(q as char) {
+                                let target = &after[..end_q];
+                                if target.starts_with("./") || target.starts_with("../") {
+                                    let cands = [
+                                        dir.join(target),
+                                        dir.join(format!("{target}.ts")),
+                                        dir.join(format!("{target}.tsx")),
+                                        dir.join(target).join("index.ts"),
+                                    ];
+                                    for cand in cands {
+                                        if cand.is_file() {
+                                            deps.push(cand);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "lean" => {
+            for line in text.lines() {
+                let code_line = line.split("--").next().unwrap_or("").trim();
+                if let Some(rest) = code_line.strip_prefix("import ") {
+                    let mod_path = rest.split_whitespace().next().unwrap_or("");
+                    if mod_path.is_empty()
+                        || mod_path.starts_with("Std.")
+                        || mod_path.starts_with("Init.")
+                        || mod_path.starts_with("Lean.")
+                        || matches!(mod_path, "Std" | "Init" | "Lean")
+                    {
+                        continue;
+                    }
+                    let rel = format!("{}.lean", mod_path.replace('.', "/"));
+                    let mut anc = Some(dir);
+                    for _ in 0..4 {
+                        if let Some(base) = anc {
+                            let cand = base.join(&rel);
+                            if cand.is_file() {
+                                deps.push(cand);
+                                break;
+                            }
+                            anc = base.parent();
+                        } else {
+                            break;
+                        }
                     }
                 }
             }
@@ -667,5 +754,47 @@ mod tests {
                 .code,
             "StaleSource"
         );
+    }
+
+    #[test]
+    fn freshness_discovers_rust_path_ts_and_lean_local_deps() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Rust `#[path = "..."]`
+        let rs_main = tmp.path().join("main.rs");
+        let rs_sub = tmp.path().join("custom_impl.rs");
+        std::fs::write(&rs_main, "#[path = \"custom_impl.rs\"]\nmod inner;\n").unwrap();
+        std::fs::write(&rs_sub, "pub fn f() -> u64 { 1 }\n").unwrap();
+        let rs_closure = discover_source_closure(&rs_main).unwrap();
+        assert_eq!(rs_closure.len(), 2);
+
+        // TypeScript relative import
+        let ts_main = tmp.path().join("entry.ts");
+        let ts_dep = tmp.path().join("util.ts");
+        std::fs::write(
+            &ts_main,
+            "import { add } from './util';\nexport const x = add(1n, 2n);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &ts_dep,
+            "export function add(a: bigint, b: bigint): bigint { return a + b; }\n",
+        )
+        .unwrap();
+        let ts_closure = discover_source_closure(&ts_main).unwrap();
+        assert_eq!(ts_closure.len(), 2);
+
+        // Lean `import MyPkg.Helper`
+        let lean_pkg = tmp.path().join("MyPkg");
+        std::fs::create_dir_all(&lean_pkg).unwrap();
+        let lean_main = tmp.path().join("Main.lean");
+        let lean_dep = lean_pkg.join("Helper.lean");
+        std::fs::write(
+            &lean_main,
+            "import MyPkg.Helper\nimport Std.Tactic.BVDecide\n",
+        )
+        .unwrap();
+        std::fs::write(&lean_dep, "def helperVal : Nat := 1\n").unwrap();
+        let lean_closure = discover_source_closure(&lean_main).unwrap();
+        assert_eq!(lean_closure.len(), 2);
     }
 }

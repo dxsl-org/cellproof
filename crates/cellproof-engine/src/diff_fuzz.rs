@@ -911,6 +911,349 @@ pub fn run_tri_arch_lifter_differential_fuzz(
     })
 }
 
+/// Harness 4 (Phase 4 / `v0.17.0`): Differential cross-check of:
+/// 1. Dynamic arbitrary-width contract lowering (`lower_contract_expr_dyn`) vs `vacuity_ast::eval_expr`
+///    + DIMACS CNF / DRAT round-trip RUP proof verification (`RupCertificate::from_dimacs_and_drat`),
+/// 2. Exact hardware carry/overflow flags (`FlagOp::AddX86`, `FlagOp::AddArm64`) & x86 `MulWide`
+///    across concrete simulation, Rust 128-bit reference arithmetic, and universal `B2` (`V3` + RUP),
+/// 3. Inductive `source_qfbv` loop-invariant total-correctness soundness & refutation.
+pub fn run_contract_and_isa_flags_differential_fuzz(
+    seed: u64,
+    cases: usize,
+) -> Result<DiffFuzzReport, String> {
+    use crate::qfbv_solver::{lower_contract_expr_dyn, ContractBvTerm};
+    use cellproof_core::rup::{verify_rup_unsat, RupCertificate};
+    use cellproof_core::vacuity_ast::{eval_expr, parse_predicate, Val};
+
+    let mut rng = SplitMix64::new(seed);
+    let mut subchecks = 0usize;
+
+    // Subcheck A: Dynamic-width contract math vs `eval_expr` + DIMACS/DRAT round-trip RUP check
+    let exprs = [
+        ("u64", "(a * b) + a - b"),
+        ("u64", "wrap64(a * b)"),
+        ("u64", "wrapping_add(a, b)"),
+        ("u64", "wrapping_sub(a, b)"),
+        ("u64", "wrapping_mul(a, b)"),
+        ("i64", "floor_div(a, b)"),
+        ("i64", "floor_mod(a, b)"),
+        ("i64", "a / b"),
+        ("i64", "a % b"),
+        ("i64", "min(a, b) + max(a, b)"),
+    ];
+
+    for c in 0..cases {
+        let (ty_name, expr_str) = exprs[c % exprs.len()];
+        let signed = ty_name == "i64";
+        let raw_a = rng.next_edge_or_rand(64);
+        let mut raw_b = rng.next_edge_or_rand(64);
+        if expr_str.contains("div")
+            || expr_str.contains("mod")
+            || expr_str.contains('/')
+            || expr_str.contains('%')
+        {
+            if raw_b == 0 {
+                raw_b = 7;
+            }
+            // Avoid i64::MIN / -1 signed overflow edge on division tests
+            if signed && raw_a == (1u64 << 63) && raw_b == u64::MAX {
+                raw_b = 3;
+            }
+        }
+        // Keep multiplication operands within 48 bits on some cases and full 64 bits on others
+        let (a_i128, b_i128) = if signed {
+            (raw_a as i64 as i128, raw_b as i64 as i128)
+        } else {
+            (i128::from(raw_a), i128::from(raw_b))
+        };
+
+        let ast = parse_predicate(expr_str).map_err(|e| format!("parse '{expr_str}': {e}"))?;
+        let env = BTreeMap::from([
+            (String::from("a"), Val::Int(a_i128)),
+            (String::from("b"), Val::Int(b_i128)),
+        ]);
+        let Val::Int(expected) = eval_expr(&ast, &env)
+            .map_err(|e| format!("eval_expr '{expr_str}' ({a_i128}, {b_i128}): {e}"))?
+        else {
+            return Err(format!("expected Int from eval_expr '{expr_str}'"));
+        };
+
+        let mut solver = BvSolver::new();
+        let a_bv = if signed {
+            solver.bv_const_i128(a_i128, 65)
+        } else {
+            solver.bv_const(raw_a as u128, 65)
+        };
+        let b_bv = if signed {
+            solver.bv_const_i128(b_i128, 65)
+        } else {
+            solver.bv_const(raw_b as u128, 65)
+        };
+        let vars = BTreeMap::from([
+            (
+                String::from("a"),
+                ContractBvTerm::Int {
+                    bv: a_bv,
+                    orig_width: 64,
+                    orig_signed: signed,
+                },
+            ),
+            (
+                String::from("b"),
+                ContractBvTerm::Int {
+                    bv: b_bv,
+                    orig_width: 64,
+                    orig_signed: signed,
+                },
+            ),
+        ]);
+
+        // Prove `expr == expected` by asserting `expr != expected` is UNSAT + RUP + DIMACS/DRAT!
+        let check_pred = format!("({expr_str}) != ({expected})");
+        let check_ast =
+            parse_predicate(&check_pred).map_err(|e| format!("parse '{check_pred}': {e}"))?;
+        let ContractBvTerm::Bool(neq_lit) = lower_contract_expr_dyn(&mut solver, &check_ast, &vars)
+            .map_err(|e| format!("lower_contract_expr_dyn '{check_pred}': {e}"))?
+        else {
+            return Err(String::from("neq predicate did not lower to Bool"));
+        };
+        solver.assert_true(neq_lit);
+        match solver.solve(DEFAULT_MAX_CONFLICTS, 5_000, None) {
+            SatOutcome::Unsat => {
+                let cert = solver
+                    .export_rup_certificate()
+                    .ok_or_else(|| format!("missing RUP certificate on case {c}"))?;
+                verify_rup_unsat(&cert).map_err(|e| format!("RUP failed on case {c}: {e}"))?;
+                if c % 4 == 0 {
+                    let cnf = cert.to_dimacs_cnf();
+                    let drat = cert.to_drat_text();
+                    let rt = RupCertificate::from_dimacs_and_drat(&cnf, &drat)
+                        .map_err(|e| format!("DRAT round-trip failed on case {c}: {e}"))?;
+                    verify_rup_unsat(&rt)
+                        .map_err(|e| format!("DRAT re-verify failed on case {c}: {e}"))?;
+                }
+                subchecks += 1;
+            }
+            other => {
+                return Err(format!(
+                    "dynamic contract mismatch on case {c} '{expr_str}' ({a_i128}, {b_i128}): expected={expected}, outcome={other:?}"
+                ));
+            }
+        }
+    }
+
+    // Subcheck B: Exact hardware carry/overflow flags & wide multiply across x86_64 and aarch64
+    let tmp = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+    let offline = MockRunner::new(Vec::<String>::new(), vec![]);
+    let limits = RunnerLimits::default();
+    let param_order = vec![String::from("a"), String::from("b")];
+
+    // 1. x86_64 `add rdi, rsi; setb al; movzx eax, al; ret` (unsigned carry CF=1)
+    let x86_add_cf: Vec<u8> = vec![0x48, 0x01, 0xf7, 0x0f, 0x92, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3];
+    // 2. x86_64 `add rdi, rsi; setl al; movzx eax, al; ret` (signed SF != OF -> mathematical a+b < 0)
+    let x86_add_slt: Vec<u8> = vec![0x48, 0x01, 0xf7, 0x0f, 0x9c, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3];
+    // 3. x86_64 `mov rax, rdi; mul rsi; mov rax, rdx; ret` (unsigned 128-bit high 64 bits)
+    let x86_mul_hi: Vec<u8> = vec![0x48, 0x89, 0xf8, 0x48, 0xf7, 0xe6, 0x48, 0x89, 0xd0, 0xc3];
+    let enc_arm64 =
+        |insns: &[u32]| -> Vec<u8> { insns.iter().flat_map(|w| w.to_le_bytes()).collect() };
+    // 4. aarch64 `adds x0, x0, x1; cset x0, cs; ret` (unsigned carry C=1)
+    let arm_add_cf = enc_arm64(&[0xab01_0000, 0x9a9f_37e0, 0xd65f_03c0]);
+    // 5. aarch64 `adds x0, x0, x1; cset x0, lt; ret` (signed N != V -> mathematical a+b < 0)
+    let arm_add_slt = enc_arm64(&[0xab01_0000, 0x9a9f_a7e0, 0xd65f_03c0]);
+
+    for _ in 0..16 {
+        let a = rng.next_edge_or_rand(64);
+        let b = rng.next_edge_or_rand(64);
+        let cf_ref = u64::from(a.overflowing_add(b).1);
+        let slt_ref = u64::from((i128::from(a as i64) + i128::from(b as i64)) < 0);
+        let hi_ref = ((u128::from(a) * u128::from(b)) >> 64) as u64;
+
+        let got_x86_cf = simulate_raw_machine_code(
+            BinaryArch::X86_64,
+            CallingAbi::SysVAmd64,
+            &x86_add_cf,
+            &[a, b],
+        )?;
+        let got_x86_slt = simulate_raw_machine_code(
+            BinaryArch::X86_64,
+            CallingAbi::SysVAmd64,
+            &x86_add_slt,
+            &[a, b],
+        )?;
+        let got_x86_hi = simulate_raw_machine_code(
+            BinaryArch::X86_64,
+            CallingAbi::SysVAmd64,
+            &x86_mul_hi,
+            &[a, b],
+        )?;
+        let got_arm_cf = simulate_raw_machine_code(
+            BinaryArch::Aarch64,
+            CallingAbi::Aapcs64,
+            &arm_add_cf,
+            &[a, b],
+        )?;
+        let got_arm_slt = simulate_raw_machine_code(
+            BinaryArch::Aarch64,
+            CallingAbi::Aapcs64,
+            &arm_add_slt,
+            &[a, b],
+        )?;
+
+        if got_x86_cf != cf_ref || got_arm_cf != cf_ref {
+            return Err(format!(
+                "carry flag mismatch for ({a:#x}, {b:#x}): ref={cf_ref} x86={got_x86_cf} arm={got_arm_cf}"
+            ));
+        }
+        if got_x86_slt != slt_ref || got_arm_slt != slt_ref {
+            return Err(format!(
+                "signed SF!=OF / N!=V flag mismatch for ({a:#x}, {b:#x}): ref={slt_ref} x86={got_x86_slt} arm={got_arm_slt}"
+            ));
+        }
+        if got_x86_hi != hi_ref {
+            return Err(format!(
+                "mul_hi mismatch for ({a:#x}, {b:#x}): ref={hi_ref:#x} x86={got_x86_hi:#x}"
+            ));
+        }
+        subchecks += 5;
+    }
+
+    // Universal B2 (`V3` + RUP) proofs for x86_64 & aarch64 carry/signed-overflow + x86_64 MulWide
+    type B2FlagCase<'a> = (&'a str, u16, &'a [u8], &'a str, &'a str, &'a str);
+    let b2_checks: [B2FlagCase<'_>; 5] = [
+        (
+            "x86_add_cf",
+            62,
+            &x86_add_cf,
+            "u64",
+            "true",
+            "((a + b >= 18446744073709551616) ==> (result == 1)) && ((a + b < 18446744073709551616) ==> (result == 0))",
+        ),
+        (
+            "x86_add_slt",
+            62,
+            &x86_add_slt,
+            "i64",
+            "true",
+            "((a + b < 0) ==> (result == 1)) && ((a + b >= 0) ==> (result == 0))",
+        ),
+        (
+            "x86_mul_hi",
+            62,
+            &x86_mul_hi,
+            "u64",
+            "a <= 17179869180 && b <= 17179869180",
+            "result == (a * b) / 18446744073709551616",
+        ),
+        (
+            "arm_add_cf",
+            183,
+            &arm_add_cf,
+            "u64",
+            "true",
+            "((a + b >= 18446744073709551616) ==> (result == 1)) && ((a + b < 18446744073709551616) ==> (result == 0))",
+        ),
+        (
+            "arm_add_slt",
+            183,
+            &arm_add_slt,
+            "i64",
+            "true",
+            "((a + b < 0) ==> (result == 1)) && ((a + b >= 0) ==> (result == 0))",
+        ),
+    ];
+
+    for (name, emach, bytes, pty, req, ens) in b2_checks {
+        let elf = build_elf64_for_fuzz(emach, name, bytes);
+        let path = tmp.path().join(format!("{name}.elf"));
+        std::fs::write(&path, &elf).map_err(|e| format!("write {name}.elf: {e}"))?;
+        let spec = ContractSpec {
+            function: String::from(name),
+            params: BTreeMap::from([
+                (String::from("a"), String::from(pty)),
+                (String::from("b"), String::from(pty)),
+            ]),
+            requires_expr: String::from(req),
+            ensures_expr: String::from(ens),
+        };
+        let res = verify_binary_b2_smt(
+            &offline,
+            &path,
+            &spec,
+            &param_order,
+            "u64",
+            false,
+            None,
+            &limits,
+        );
+        if res.status != AdapterStatus::Proved || res.assurance_level != "V3" {
+            return Err(format!(
+                "B2 flag/mul proof failed for {name}: status={:?} level={} raw={}",
+                res.status, res.assurance_level, res.raw_output
+            ));
+        }
+        subchecks += 1;
+    }
+
+    // Subcheck C: Inductive `source_qfbv` loop-invariant total-correctness soundness & refutation
+    let src_loop_ok = tmp.path().join("fuzz_inductive_ok.rs");
+    std::fs::write(
+        &src_loop_ok,
+        "pub fn scale_loop(n: u64) -> u64 {\n    let mut i: u64 = 0;\n    let mut acc: u64 = 0;\n    while i < n {\n        loop_invariant!(i <= n && acc == i * 2);\n        i += 1;\n        acc += 2;\n    }\n    acc\n}\n",
+    )
+    .map_err(|e| format!("write fuzz_inductive_ok.rs: {e}"))?;
+    let ctx_loop_ok = crate::adapters::VerifyRequestContext {
+        language: String::from("rust"),
+        entry_file: src_loop_ok.clone(),
+        function_name: String::from("scale_loop"),
+        contract: ContractSpec {
+            function: String::from("scale_loop"),
+            params: BTreeMap::from([(String::from("n"), String::from("u64"))]),
+            requires_expr: String::from("n <= 1000000"),
+            ensures_expr: String::from("result == n * 2"),
+        },
+        param_order: vec![String::from("n")],
+        return_type: String::from("u64"),
+        callee_contracts: BTreeMap::new(),
+        lean_model_path: None,
+        theorem_name: None,
+        v4_spec_path: None,
+        v4_spec_sha256: None,
+        v4_proof_path: None,
+        v4_auto: false,
+        x86_lean_pkg_dir: None,
+        binary_artifact: None,
+        unwind: 4,
+        strict_spec: true,
+        limits: limits.clone(),
+    };
+    let loop_ok_res = crate::adapters::AdapterRegistry::verify(&offline, &ctx_loop_ok);
+    if loop_ok_res.status != AdapterStatus::Proved || loop_ok_res.assurance_level != "V2" {
+        return Err(format!(
+            "inductive loop proof failed: {:?} {}",
+            loop_ok_res.status, loop_ok_res.raw_output
+        ));
+    }
+    subchecks += 1;
+
+    let mut ctx_loop_bad = ctx_loop_ok;
+    ctx_loop_bad.contract.ensures_expr = String::from("result == n * 2 + 1");
+    let loop_bad_res = crate::adapters::AdapterRegistry::verify(&offline, &ctx_loop_bad);
+    if loop_bad_res.status != AdapterStatus::Counterexample {
+        return Err(format!(
+            "mutated inductive postcondition must refute: {:?} {}",
+            loop_bad_res.status, loop_bad_res.raw_output
+        ));
+    }
+    subchecks += 1;
+
+    Ok(DiffFuzzReport {
+        harness: "contract_math_isa_flags_and_drat",
+        seed,
+        cases_checked: cases + 7,
+        subchecks_passed: subchecks,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -934,5 +1277,12 @@ mod tests {
         let rep = run_tri_arch_lifter_differential_fuzz(0xce11_0012_0003, 24).unwrap();
         assert_eq!(rep.cases_checked, 72);
         assert!(rep.subchecks_passed >= 72 * 8);
+    }
+
+    #[test]
+    fn diff_fuzz_contract_math_isa_flags_and_drat() {
+        let rep = run_contract_and_isa_flags_differential_fuzz(0xce11_0017_0004, 40).unwrap();
+        assert_eq!(rep.cases_checked, 47);
+        assert_eq!(rep.subchecks_passed, 40 + 80 + 5 + 2);
     }
 }

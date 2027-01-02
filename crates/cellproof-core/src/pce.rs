@@ -510,12 +510,45 @@ pub fn embed_binary_pce_v2(
     Ok(out)
 }
 
+fn extract_embedded_pce_v2_section(data: &[u8]) -> Option<&[u8]> {
+    if let Some(s) = extract_elf64_pce_v2_section(data) {
+        if PceNoteV2::unpack(s).is_ok() {
+            return Some(s);
+        }
+    }
+    if let Some(s) = extract_pe64_pce_v2_section(data) {
+        if PceNoteV2::unpack(s).is_ok() {
+            return Some(s);
+        }
+    }
+    if let Some(s) = extract_macho64_pce_v2_section(data) {
+        if PceNoteV2::unpack(s).is_ok() {
+            return Some(s);
+        }
+    }
+    None
+}
+
+/// Detect ambiguous dual `CPRF` v2 attestations (both a `CPRFSIG2` trailer AND an embedded
+/// ELF/PE/Mach-O section whose 192-byte payloads differ).
+pub fn has_conflicting_pce_v2(data: &[u8]) -> bool {
+    let (without_v2, trailer_note) = strip_pce_v2_trailer(data);
+    if let Some(tn) = trailer_note {
+        if let Some(sec) = extract_embedded_pce_v2_section(without_v2) {
+            return sec != tn.as_slice();
+        }
+    }
+    false
+}
+
 /// Extract a validated 192-byte `CPRF` v2 PCE note from:
 /// 1. Raw 192-byte payload,
 /// 2. Appended 208-byte `CPRFSIG2` trailer,
 /// 3. ELF64 `.note.cellproof.v2` section,
 /// 4. PE32+ `.cprfv2` section, or
 /// 5. Mach-O 64 `__cellproof_v2` section.
+///
+/// Returns `None` if a binary carries conflicting trailer and embedded section attestations.
 pub fn extract_binary_pce_v2(data: &[u8]) -> Option<[u8; NOTE_V2_SIZE]> {
     if data.len() == NOTE_V2_SIZE && data[0..4] == NOTE_V2_MAGIC && PceNoteV2::unpack(data).is_ok()
     {
@@ -523,30 +556,17 @@ pub fn extract_binary_pce_v2(data: &[u8]) -> Option<[u8; NOTE_V2_SIZE]> {
         out.copy_from_slice(data);
         return Some(out);
     }
+    if has_conflicting_pce_v2(data) {
+        return None;
+    }
     let (without_v2, trailer_note) = strip_pce_v2_trailer(data);
     if let Some(n) = trailer_note {
         return Some(n);
     }
-    if let Some(s) = extract_elf64_pce_v2_section(without_v2) {
-        if PceNoteV2::unpack(s).is_ok() {
-            let mut out = [0u8; NOTE_V2_SIZE];
-            out.copy_from_slice(s);
-            return Some(out);
-        }
-    }
-    if let Some(s) = extract_pe64_pce_v2_section(without_v2) {
-        if PceNoteV2::unpack(s).is_ok() {
-            let mut out = [0u8; NOTE_V2_SIZE];
-            out.copy_from_slice(s);
-            return Some(out);
-        }
-    }
-    if let Some(s) = extract_macho64_pce_v2_section(without_v2) {
-        if PceNoteV2::unpack(s).is_ok() {
-            let mut out = [0u8; NOTE_V2_SIZE];
-            out.copy_from_slice(s);
-            return Some(out);
-        }
+    if let Some(s) = extract_embedded_pce_v2_section(without_v2) {
+        let mut out = [0u8; NOTE_V2_SIZE];
+        out.copy_from_slice(s);
+        return Some(out);
     }
     None
 }
@@ -671,13 +691,19 @@ mod signing_pce {
             let num_sec = r_u16_le(base, coff + 2).unwrap_or(0) as usize;
             let opt_sz = r_u16_le(base, coff + 16).unwrap_or(0) as usize;
             let opt = coff + 20;
-            if opt + 72 > base.len() {
+            if opt + 72 > base.len() || opt.checked_add(opt_sz).is_none_or(|e| e > base.len()) {
                 return Err(BinaryError::new("MalformedPe", "truncated opt header"));
             }
             h.update(b"CELLPROOF-PE64-IMG-V2\0");
             h.update(&base[coff..coff + 2]); // machine
             h.update(&base[opt + 16..opt + 32]); // entry_rva + image_base
+            h.update(&base[opt + 60..opt + 64]); // SizeOfHeaders
             h.update(&base[opt + 70..opt + 72]); // dll_chars (NX/ASLR/CFG)
+            if opt_sz > 112 {
+                // Hash DataDirectory table (imports, exports, TLS callbacks, LoadConfig, etc.)
+                h.update(b"PEDD");
+                h.update(&base[opt + 112..opt + opt_sz]);
+            }
 
             let sec_start = opt + opt_sz;
             for i in 0..num_sec.min(128) {
@@ -686,16 +712,29 @@ mod signing_pce {
                     break;
                 }
                 let name = fixed_name(&base[s..s + 8]);
+                let chars = r_u32_le(base, s + 36).unwrap_or(0);
                 if name == b".cprf" || name == b".cprfv2" || name == b".note.ce" {
+                    if (chars & 0x2000_0000) != 0 {
+                        return Err(BinaryError::new(
+                            "SecurityRefused",
+                            "executable CPRF note section forbidden in PE32+",
+                        ));
+                    }
                     continue;
                 }
                 let vaddr = r_u32_le(base, s + 12).unwrap_or(0);
                 let raw_sz = r_u32_le(base, s + 16).unwrap_or(0) as usize;
                 let raw_ptr = r_u32_le(base, s + 20).unwrap_or(0) as usize;
-                let chars = r_u32_le(base, s + 36).unwrap_or(0);
-                let sec_bytes = base
-                    .get(raw_ptr..raw_ptr.saturating_add(raw_sz).min(base.len()))
-                    .unwrap_or(&[]);
+                let sec_bytes = if raw_sz > 0 {
+                    let end = raw_ptr.checked_add(raw_sz).ok_or_else(|| {
+                        BinaryError::new("MalformedPe", "PE section offset overflow")
+                    })?;
+                    base.get(raw_ptr..end).ok_or_else(|| {
+                        BinaryError::new("MalformedPe", "PE section raw data out of bounds")
+                    })?
+                } else {
+                    &[]
+                };
                 h.update(b"PESEC");
                 h.update(name);
                 h.update(vaddr.to_le_bytes());
@@ -803,6 +842,10 @@ mod signing_pce {
                 break;
             }
             if cmd == 0x19 && cmdsize >= 72 {
+                h.update(b"MSEG");
+                h.update(fixed_name(&slice[off + 8..off + 24])); // segname
+                h.update(&slice[off + 24..off + 40]); // vmaddr, vmsize
+                h.update(&slice[off + 56..off + 64]); // maxprot, initprot
                 let nsects = r_u32_le(slice, off + 64).unwrap_or(0) as usize;
                 let mut s_off = off + 72;
                 for _ in 0..nsects.min(256) {
@@ -811,18 +854,31 @@ mod signing_pce {
                     }
                     let sectname = fixed_name(&slice[s_off..s_off + 16]);
                     let segname = fixed_name(&slice[s_off + 16..s_off + 32]);
+                    let flags = r_u32_le(slice, s_off + 64).unwrap_or(0);
                     if sectname == b"__cellproof" || sectname == b"__cellproof_v2" {
+                        if (flags & 0x8000_0400) != 0 {
+                            return Err(BinaryError::new(
+                                "SecurityRefused",
+                                "executable instructions forbidden in __cellproof section",
+                            ));
+                        }
                         s_off += 80;
                         continue;
                     }
                     let addr = r_u64_le(slice, s_off + 32).unwrap_or(0);
                     let size = r_u64_le(slice, s_off + 40).unwrap_or(0) as usize;
                     let foff = r_u32_le(slice, s_off + 48).unwrap_or(0) as usize;
-                    let flags = r_u32_le(slice, s_off + 64).unwrap_or(0);
-                    let sec_bytes = if foff > 0 && foff < slice.len() {
-                        slice
-                            .get(foff..foff.saturating_add(size).min(slice.len()))
-                            .unwrap_or(&[])
+                    let is_zerofill = matches!(flags & 0xff, 0x01 | 0x12);
+                    let sec_bytes = if size > 0 && !is_zerofill {
+                        let end = foff.checked_add(size).ok_or_else(|| {
+                            BinaryError::new("MalformedMachO", "Mach-O section offset overflow")
+                        })?;
+                        slice.get(foff..end).ok_or_else(|| {
+                            BinaryError::new(
+                                "MalformedMachO",
+                                "Mach-O section file range out of bounds",
+                            )
+                        })?
                     } else {
                         &[]
                     };
@@ -835,6 +891,22 @@ mod signing_pce {
                     h.update(sec_bytes);
                     s_off += 80;
                 }
+            } else if matches!(
+                cmd,
+                0x05 | 0x0c
+                    | 0x0d
+                    | 0x0e
+                    | 0x20
+                    | 0x8000_0018
+                    | 0x8000_001f
+                    | 0x8000_0023
+                    | 0x8000_0028
+            ) {
+                // Hash LC_UNIXTHREAD, LC_MAIN, and dynamic linker/library load commands
+                h.update(b"MCMD");
+                h.update(cmd.to_le_bytes());
+                h.update((cmdsize as u32).to_le_bytes());
+                h.update(&slice[off + 8..off + cmdsize]);
             }
             off += cmdsize;
         }
@@ -898,6 +970,12 @@ mod signing_pce {
         min_assurance: Option<&str>,
         allow_partial: bool,
     ) -> Result<PceNoteV2, BinaryError> {
+        if has_conflicting_pce_v2(binary) {
+            return Err(BinaryError::new(
+                "AmbiguousPceAttestation",
+                "binary carries conflicting embedded section and CPRFSIG2 trailer attestations",
+            ));
+        }
         let raw = extract_binary_pce_v2(binary).ok_or_else(|| {
             BinaryError::new(
                 "MissingPceAttestation",
@@ -1232,6 +1310,94 @@ mod tests {
                 .unwrap_err()
                 .code,
             "RevokedPceSigner"
+        );
+    }
+
+    #[test]
+    fn pce_v2_rejects_conflicting_dual_attestation() {
+        let sk = SigningKey::from_bytes(&[0x51u8; 32]);
+        let pk = sk.verifying_key().to_bytes();
+        let v1_raw =
+            pack_elf_note_raw("V3", true, true, false, 1, 1, &[0x11; 32], &[0x22; 16]).unwrap();
+        let summary = unpack_elf_note(&v1_raw).unwrap();
+
+        // Build minimal ELF64 with .note.cellproof.v2 embedded via sign_binary_pce_v2
+        let mut elf = vec![0u8; 64];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[6] = 1;
+        elf[16..18].copy_from_slice(&3u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&62u16.to_le_bytes());
+        let signed = sign_binary_pce_v2(&elf, &summary, &sk).unwrap();
+        assert!(verify_pce_at_exec(&signed, &[pk], Some("V3"), false).is_ok());
+
+        // Append a conflicting forged CPRFSIG2 trailer when an embedded ELF note also exists
+        let mut dual = signed.clone();
+        let orig_len = dual.len() as u64;
+        let mut forged_note = [0u8; NOTE_V2_SIZE];
+        forged_note[0..4].copy_from_slice(b"CPRF");
+        forged_note[4] = NOTE_V2_VERSION;
+        dual.extend_from_slice(&forged_note);
+        dual.extend_from_slice(&PCE_TRAILER_MAGIC);
+        dual.extend_from_slice(&orig_len.to_le_bytes());
+
+        // When signed already used trailer (because elf had no shoff), test with ELF containing section header:
+        let _ = dual;
+        // Build ELF with valid section header so sign_binary_pce_v2 embeds `.note.cellproof.v2` section
+        let mut elf_sh = vec![0u8; 64 + 16 + 128];
+        elf_sh[0..4].copy_from_slice(b"\x7fELF");
+        elf_sh[4] = 2;
+        elf_sh[5] = 1;
+        elf_sh[6] = 1;
+        elf_sh[16..18].copy_from_slice(&3u16.to_le_bytes());
+        elf_sh[18..20].copy_from_slice(&62u16.to_le_bytes());
+        let shstr_off = 64u64;
+        elf_sh[64..75].copy_from_slice(b"\0.shstrtab\0");
+        let shoff = 80u64;
+        elf_sh[40..48].copy_from_slice(&shoff.to_le_bytes());
+        elf_sh[58..60].copy_from_slice(&64u16.to_le_bytes());
+        elf_sh[60..62].copy_from_slice(&2u16.to_le_bytes());
+        elf_sh[62..64].copy_from_slice(&1u16.to_le_bytes());
+        // Section 1: .shstrtab
+        let sh1 = shoff as usize + 64;
+        elf_sh[sh1..sh1 + 4].copy_from_slice(&1u32.to_le_bytes());
+        elf_sh[sh1 + 4..sh1 + 8].copy_from_slice(&3u32.to_le_bytes()); // SHT_STRTAB
+        elf_sh[sh1 + 24..sh1 + 32].copy_from_slice(&shstr_off.to_le_bytes());
+        elf_sh[sh1 + 32..sh1 + 40].copy_from_slice(&11u64.to_le_bytes());
+
+        let embedded = sign_binary_pce_v2(&elf_sh, &summary, &sk).unwrap();
+        assert!(verify_pce_at_exec(&embedded, &[pk], Some("V3"), false).is_ok());
+
+        // Construct a syntactically valid conflicting second CPRF v2 note (different key) and append as trailer
+        let sk2 = SigningKey::from_bytes(&[0x52u8; 32]);
+        let other_note = PceNoteV2 {
+            version: NOTE_V2_VERSION,
+            assurance_level: summary.assurance_level,
+            anticheat_passed: true,
+            vacuity_passed: true,
+            has_residuals: false,
+            proved_count: 1,
+            total_count: 1,
+            receipt_sha256: [0x99; 32],
+            spec_sha256_prefix: summary.spec_sha256_prefix,
+            code_image_sha256: [0x88; 32],
+            signer_pubkey: sk2.verifying_key().to_bytes(),
+            signature: [0x77; 64],
+        }
+        .pack()
+        .unwrap();
+
+        let mut conflicting = embedded.clone();
+        let emb_len = conflicting.len() as u64;
+        conflicting.extend_from_slice(&other_note);
+        conflicting.extend_from_slice(&PCE_TRAILER_MAGIC);
+        conflicting.extend_from_slice(&emb_len.to_le_bytes());
+        assert_eq!(
+            verify_pce_at_exec(&conflicting, &[pk], Some("V3"), false)
+                .unwrap_err()
+                .code,
+            "AmbiguousPceAttestation"
         );
     }
 }

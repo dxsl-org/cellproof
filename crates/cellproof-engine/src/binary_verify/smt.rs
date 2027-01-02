@@ -5,87 +5,114 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use cellproof_core::binary::{extract_readonly_sections_for_arch, BinaryArch, CallingAbi};
+use cellproof_core::binary::{
+    extract_readonly_sections_for_arch, inspect_binary_for_arch, symbol_matches, BinaryArch,
+    CallingAbi,
+};
 use cellproof_core::vacuity_ast::{
     expand_composite_params, expand_named_type, parse_composite_type, parse_predicate, type_bounds,
     BinaryOp, CompositeType, ContractSpec, Expr, UnaryOp,
 };
 
-use crate::qfbv_solver::{Bv, BvSolver, SatOutcome, DEFAULT_MAX_CONFLICTS, LIT_FALSE, LIT_TRUE};
+use crate::adapters::CalleeContractSummary;
+use crate::qfbv_solver::{
+    lower_contract_expr_dyn, Bv, BvSolver, ContractBvTerm, SatOutcome, DEFAULT_MAX_CONFLICTS,
+    LIT_FALSE, LIT_TRUE,
+};
 use crate::runner::RunnerLimits;
 
 use super::sym_dag::{
-    sym_exec, BoolNode, BvNode, SymBool, SymBv, SymDag, SymExecEnv, SymFlags, SymMemory, SymState,
+    sym_exec, BoolNode, BvNode, FlagOp, ModularCallSite, SymBool, SymBv, SymDag, SymExecEnv,
+    SymFlags, SymMemory, SymState,
 };
 use super::{
     arg_regs_for_abi, num_regs_for_abi, ret_reg_for_abi, secondary_ret_reg_for_abi, sp_reg_for_abi,
-    AluKind, Cond, MicroOp, ARG_MEM_BASE, MAX_SYM_BUDGET, STACK_BASE,
+    AluKind, Cond, MicroOp, ARG_MEM_BASE, MAX_SYM_BUDGET, RET_ADDR_SENTINEL, STACK_BASE,
 };
 
 // ---------------------------------------------------------------------------
-// Section 5: Dual Backend Lowering (Linear SMT-LIB2 for Z3 + Direct Pure-Rust BvSolver)
+// Section 5: Dual Backend Lowering (Linear 136-bit SMT-LIB2 for Z3 + Dynamic Pure-Rust BvSolver)
 // ---------------------------------------------------------------------------
 
-const CONTRACT_BV_WIDTH: usize = 68;
+const CONTRACT_SMT_WIDTH: usize = 136;
 
 fn bv_lit(v: u64) -> String {
     format!("#x{v:016x}")
 }
 
-fn i128_to_bv68_bits(v: i128) -> u128 {
-    let mask = (1u128 << CONTRACT_BV_WIDTH) - 1;
-    (v as u128) & mask
-}
-
-fn bv68_lit(v: i128) -> String {
-    format!("#x{:017x}", i128_to_bv68_bits(v))
+fn bv_smt_lit(v: i128) -> String {
+    let hi_byte: u8 = if v < 0 { 0xff } else { 0x00 };
+    format!("#x{hi_byte:02x}{:032x}", v as u128)
 }
 
 fn is_bool_ty(ty: &str) -> bool {
     matches!(ty.trim().to_ascii_lowercase().as_str(), "bool" | "boolean")
 }
 
-fn widen_smt64_to_bv68(expr64: &str, ty: &str) -> String {
+fn widen_smt64_to_contract(expr64: &str, ty: &str) -> String {
     match ty.trim().to_ascii_lowercase().as_str() {
-        "i8" => format!("((_ sign_extend 60) ((_ extract 7 0) {expr64}))"),
-        "u8" => format!("((_ zero_extend 60) ((_ extract 7 0) {expr64}))"),
-        "i16" => format!("((_ sign_extend 52) ((_ extract 15 0) {expr64}))"),
-        "u16" => format!("((_ zero_extend 52) ((_ extract 15 0) {expr64}))"),
-        "i32" => format!("((_ sign_extend 36) ((_ extract 31 0) {expr64}))"),
-        "u32" => format!("((_ zero_extend 36) ((_ extract 31 0) {expr64}))"),
-        t if is_signed_ty(t) => format!("((_ sign_extend 4) {expr64})"),
-        _ => format!("((_ zero_extend 4) {expr64})"),
+        "i8" => format!("((_ sign_extend 128) ((_ extract 7 0) {expr64}))"),
+        "u8" => format!("((_ zero_extend 128) ((_ extract 7 0) {expr64}))"),
+        "i16" => format!("((_ sign_extend 120) ((_ extract 15 0) {expr64}))"),
+        "u16" => format!("((_ zero_extend 120) ((_ extract 15 0) {expr64}))"),
+        "i32" => format!("((_ sign_extend 104) ((_ extract 31 0) {expr64}))"),
+        "u32" => format!("((_ zero_extend 104) ((_ extract 31 0) {expr64}))"),
+        t if is_signed_ty(t) => format!("((_ sign_extend 72) {expr64})"),
+        _ => format!("((_ zero_extend 72) {expr64})"),
     }
 }
 
-fn widen_bv64_to_contract(solver: &BvSolver, bv: &Bv, ty: &str) -> Bv {
+fn widen_bv64_to_dyn_contract(solver: &BvSolver, bv: &Bv, ty: &str) -> ContractBvTerm {
     match ty.trim().to_ascii_lowercase().as_str() {
-        "i8" => {
-            let lo = solver.bv_extract(bv, 7, 0);
-            solver.bv_sign_extend(&lo, CONTRACT_BV_WIDTH - 8)
-        }
+        "i8" => ContractBvTerm::Int {
+            bv: solver.bv_extract(bv, 7, 0),
+            orig_width: 8,
+            orig_signed: true,
+        },
         "u8" => {
             let lo = solver.bv_extract(bv, 7, 0);
-            solver.bv_zero_extend(&lo, CONTRACT_BV_WIDTH - 8)
+            ContractBvTerm::Int {
+                bv: solver.bv_zero_extend(&lo, 1),
+                orig_width: 8,
+                orig_signed: false,
+            }
         }
-        "i16" => {
-            let lo = solver.bv_extract(bv, 15, 0);
-            solver.bv_sign_extend(&lo, CONTRACT_BV_WIDTH - 16)
-        }
+        "i16" => ContractBvTerm::Int {
+            bv: solver.bv_extract(bv, 15, 0),
+            orig_width: 16,
+            orig_signed: true,
+        },
         "u16" => {
             let lo = solver.bv_extract(bv, 15, 0);
-            solver.bv_zero_extend(&lo, CONTRACT_BV_WIDTH - 16)
+            ContractBvTerm::Int {
+                bv: solver.bv_zero_extend(&lo, 1),
+                orig_width: 16,
+                orig_signed: false,
+            }
         }
-        "i32" => {
-            let lo = solver.bv_extract(bv, 31, 0);
-            solver.bv_sign_extend(&lo, CONTRACT_BV_WIDTH - 32)
-        }
+        "i32" => ContractBvTerm::Int {
+            bv: solver.bv_extract(bv, 31, 0),
+            orig_width: 32,
+            orig_signed: true,
+        },
         "u32" => {
             let lo = solver.bv_extract(bv, 31, 0);
-            solver.bv_zero_extend(&lo, CONTRACT_BV_WIDTH - 32)
+            ContractBvTerm::Int {
+                bv: solver.bv_zero_extend(&lo, 1),
+                orig_width: 32,
+                orig_signed: false,
+            }
         }
-        t if is_signed_ty(t) => solver.bv_sign_extend(bv, CONTRACT_BV_WIDTH - 64),
-        _ => solver.bv_zero_extend(bv, CONTRACT_BV_WIDTH - 64),
+        t if is_signed_ty(t) => ContractBvTerm::Int {
+            bv: bv.clone(),
+            orig_width: 64,
+            orig_signed: true,
+        },
+        _ => ContractBvTerm::Int {
+            bv: solver.bv_zero_extend(bv, 1),
+            orig_width: 64,
+            orig_signed: false,
+        },
     }
 }
 
@@ -231,6 +258,29 @@ fn emit_dag_smt_defs(dag: &SymDag) -> String {
                     format!("(bvand {core} #x00000000ffffffff)")
                 }
             }
+            BvNode::MulHi {
+                lhs,
+                rhs,
+                signed,
+                w64,
+            } => {
+                emit_bv(dag, *lhs, emitted_bv, emitted_bool, out);
+                emit_bv(dag, *rhs, emitted_bv, emitted_bool, out);
+                let l = format!("__bv{}", lhs.0);
+                let r = format!("__bv{}", rhs.0);
+                let ext = if *signed {
+                    "sign_extend"
+                } else {
+                    "zero_extend"
+                };
+                if *w64 {
+                    format!("((_ extract 127 64) (bvmul ((_ {ext} 64) {l}) ((_ {ext} 64) {r})))")
+                } else {
+                    format!(
+                        "((_ zero_extend 32) ((_ extract 63 32) (bvmul ((_ {ext} 32) ((_ extract 31 0) {l})) ((_ {ext} 32) ((_ extract 31 0) {r})))))"
+                    )
+                }
+            }
             BvNode::Ite { cond, t, f } => {
                 emit_bool(dag, *cond, emitted_bv, emitted_bool, out);
                 emit_bv(dag, *t, emitted_bv, emitted_bool, out);
@@ -349,21 +399,13 @@ fn emit_dag_smt_defs(dag: &SymDag) -> String {
     out
 }
 
-fn contract_expr_to_qfbv(
+fn contract_expr_to_qfbv_with_prefix(
     expr: &Expr,
     types: &BTreeMap<String, String>,
-    _signed_default: bool,
+    prefix: &str,
 ) -> Result<String, String> {
     match expr {
-        Expr::Int(v) => {
-            let max_mag = (1i128 << (CONTRACT_BV_WIDTH - 2)) - 1;
-            if *v < -max_mag || *v > max_mag {
-                return Err(format!(
-                    "integer literal {v} exceeds 68-bit mathematical contract range"
-                ));
-            }
-            Ok(bv68_lit(*v))
-        }
+        Expr::Int(v) => Ok(bv_smt_lit(*v)),
         Expr::Bool(b) => Ok(String::from(if *b { "true" } else { "false" })),
         Expr::Str(_) => Err(String::from("string predicates unsupported in QF_BV")),
         Expr::Var(name) => {
@@ -371,26 +413,28 @@ fn contract_expr_to_qfbv(
                 .get(name)
                 .ok_or_else(|| format!("unknown variable '{name}' in binary contract"))?;
             if is_bool_ty(ty) {
-                Ok(name.clone())
-            } else {
+                Ok(format!("{prefix}{name}"))
+            } else if prefix.is_empty() {
                 Ok(format!("__m_{name}"))
+            } else {
+                Ok(format!("{prefix}{name}"))
             }
         }
         Expr::Unary(UnaryOp::Not, inner) => Ok(format!(
             "(not {})",
-            contract_expr_to_qfbv(inner, types, true)?
+            contract_expr_to_qfbv_with_prefix(inner, types, prefix)?
         )),
         Expr::Unary(UnaryOp::Neg, inner) => Ok(format!(
             "(bvneg {})",
-            contract_expr_to_qfbv(inner, types, true)?
+            contract_expr_to_qfbv_with_prefix(inner, types, prefix)?
         )),
         Expr::Unary(UnaryOp::BitNot, inner) => Ok(format!(
             "(bvnot {})",
-            contract_expr_to_qfbv(inner, types, true)?
+            contract_expr_to_qfbv_with_prefix(inner, types, prefix)?
         )),
         Expr::Binary(op, l, r) => {
-            let ls = contract_expr_to_qfbv(l, types, true)?;
-            let rs = contract_expr_to_qfbv(r, types, true)?;
+            let ls = contract_expr_to_qfbv_with_prefix(l, types, prefix)?;
+            let rs = contract_expr_to_qfbv_with_prefix(r, types, prefix)?;
             let s = match op {
                 BinaryOp::Implies => format!("(=> {ls} {rs})"),
                 BinaryOp::Or => format!("(or {ls} {rs})"),
@@ -416,49 +460,73 @@ fn contract_expr_to_qfbv(
         }
         Expr::Call(name, args) => match name.as_str() {
             "min" if args.len() == 2 => {
-                let a = contract_expr_to_qfbv(&args[0], types, true)?;
-                let b = contract_expr_to_qfbv(&args[1], types, true)?;
+                let a = contract_expr_to_qfbv_with_prefix(&args[0], types, prefix)?;
+                let b = contract_expr_to_qfbv_with_prefix(&args[1], types, prefix)?;
                 Ok(format!("(ite (bvsle {a} {b}) {a} {b})"))
             }
             "max" if args.len() == 2 => {
-                let a = contract_expr_to_qfbv(&args[0], types, true)?;
-                let b = contract_expr_to_qfbv(&args[1], types, true)?;
+                let a = contract_expr_to_qfbv_with_prefix(&args[0], types, prefix)?;
+                let b = contract_expr_to_qfbv_with_prefix(&args[1], types, prefix)?;
                 Ok(format!("(ite (bvsge {a} {b}) {a} {b})"))
             }
             "abs" if args.len() == 1 => {
-                let a = contract_expr_to_qfbv(&args[0], types, true)?;
+                let a = contract_expr_to_qfbv_with_prefix(&args[0], types, prefix)?;
                 Ok(format!(
-                    "(ite (bvslt {a} #x00000000000000000) (bvneg {a}) {a})"
+                    "(ite (bvslt {a} {}) (bvneg {a}) {a})",
+                    bv_smt_lit(0)
                 ))
             }
+            "floor_div" | "floor_mod" if args.len() == 2 => {
+                let a = contract_expr_to_qfbv_with_prefix(&args[0], types, prefix)?;
+                let b = contract_expr_to_qfbv_with_prefix(&args[1], types, prefix)?;
+                let z = bv_smt_lit(0);
+                let one = bv_smt_lit(1);
+                let q = format!("(bvsdiv {a} {b})");
+                let rem = format!("(bvsrem {a} {b})");
+                let adj =
+                    format!("(and (not (= {rem} {z})) (not (= (bvslt {a} {z}) (bvslt {b} {z}))))");
+                if name == "floor_div" {
+                    Ok(format!("(ite {adj} (bvsub {q} {one}) {q})"))
+                } else {
+                    Ok(format!("(ite {adj} (bvadd {rem} {b}) {rem})"))
+                }
+            }
             "wrap64" if args.len() == 1 => {
-                let a = contract_expr_to_qfbv(&args[0], types, true)?;
-                Ok(format!("((_ zero_extend 4) ((_ extract 63 0) {a}))"))
+                let a = contract_expr_to_qfbv_with_prefix(&args[0], types, prefix)?;
+                Ok(format!("((_ zero_extend 72) ((_ extract 63 0) {a}))"))
             }
             "wrapping_add" if args.len() == 2 => {
-                let a = contract_expr_to_qfbv(&args[0], types, true)?;
-                let b = contract_expr_to_qfbv(&args[1], types, true)?;
+                let a = contract_expr_to_qfbv_with_prefix(&args[0], types, prefix)?;
+                let b = contract_expr_to_qfbv_with_prefix(&args[1], types, prefix)?;
                 Ok(format!(
-                    "((_ zero_extend 4) (bvadd ((_ extract 63 0) {a}) ((_ extract 63 0) {b})))"
+                    "((_ zero_extend 72) (bvadd ((_ extract 63 0) {a}) ((_ extract 63 0) {b})))"
                 ))
             }
             "wrapping_sub" if args.len() == 2 => {
-                let a = contract_expr_to_qfbv(&args[0], types, true)?;
-                let b = contract_expr_to_qfbv(&args[1], types, true)?;
+                let a = contract_expr_to_qfbv_with_prefix(&args[0], types, prefix)?;
+                let b = contract_expr_to_qfbv_with_prefix(&args[1], types, prefix)?;
                 Ok(format!(
-                    "((_ zero_extend 4) (bvsub ((_ extract 63 0) {a}) ((_ extract 63 0) {b})))"
+                    "((_ zero_extend 72) (bvsub ((_ extract 63 0) {a}) ((_ extract 63 0) {b})))"
                 ))
             }
             "wrapping_mul" if args.len() == 2 => {
-                let a = contract_expr_to_qfbv(&args[0], types, true)?;
-                let b = contract_expr_to_qfbv(&args[1], types, true)?;
+                let a = contract_expr_to_qfbv_with_prefix(&args[0], types, prefix)?;
+                let b = contract_expr_to_qfbv_with_prefix(&args[1], types, prefix)?;
                 Ok(format!(
-                    "((_ zero_extend 4) (bvmul ((_ extract 63 0) {a}) ((_ extract 63 0) {b})))"
+                    "((_ zero_extend 72) (bvmul ((_ extract 63 0) {a}) ((_ extract 63 0) {b})))"
                 ))
             }
             _ => Err(format!("builtin '{name}' unsupported in QF_BV")),
         },
     }
+}
+
+fn contract_expr_to_qfbv(
+    expr: &Expr,
+    types: &BTreeMap<String, String>,
+    _signed_default: bool,
+) -> Result<String, String> {
+    contract_expr_to_qfbv_with_prefix(expr, types, "")
 }
 
 pub(super) struct LiftedBinaryProblem {
@@ -468,6 +536,7 @@ pub(super) struct LiftedBinaryProblem {
     pub(super) ordered_params: Vec<String>,
     pub(super) expanded_params: Vec<(String, String)>,
     pub(super) post_bvs: BTreeMap<String, SymBv>,
+    pub(super) modular_calls: Vec<ModularCallSite>,
     pub(super) smt_script: String,
 }
 
@@ -481,15 +550,17 @@ fn scalar_byte_size(ty: &str) -> u8 {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn lift_binary_to_dag(
+pub(super) fn lift_binary_to_dag_with_callees(
     ops: &[MicroOp],
     binary_bytes: Option<&[u8]>,
+    self_addr: u64,
     arch: BinaryArch,
     abi: CallingAbi,
     contract: &ContractSpec,
     param_order: &[String],
     return_type: &str,
     smt_seed: u32,
+    callee_contracts: &BTreeMap<String, CalleeContractSummary>,
 ) -> Result<LiftedBinaryProblem, String> {
     let ordered_params: Vec<String> = if !param_order.is_empty() {
         param_order.to_vec()
@@ -512,7 +583,67 @@ pub(super) fn lift_binary_to_dag(
     let mut regs = vec![dag.zero; num_regs_for_abi(abi)];
     let sp_idx = sp_reg_for_abi(abi) as usize;
     regs[sp_idx] = dag.bv_const(STACK_BASE);
-    let mut init_mem = SymMemory::with_ro_sections(&dag, Arc::new(ro_vec));
+
+    let mut writable_ranges: Vec<(u64, u64)> = vec![(STACK_BASE - 0x10000, STACK_BASE + 8)];
+    let mut readable_ranges: Vec<(u64, u64)> = vec![(STACK_BASE - 0x10000, STACK_BASE + 8)];
+    let total_ro_bytes: usize = ro_vec.iter().map(|(_, b)| b.len()).sum();
+    if total_ro_bytes <= 512 {
+        for (vaddr, bytes) in &ro_vec {
+            if !bytes.is_empty() {
+                readable_ranges.push((*vaddr, vaddr.wrapping_add(bytes.len() as u64)));
+            }
+        }
+    }
+
+    // Multi-pointer aliasing guard: reject C/Zig raw pointer params when >= 2 pointer params exist
+    // and at least one is mutable (Rust `&mut` guarantees disjointness via borrow checker).
+    let mut ptr_param_count = 0usize;
+    let mut mut_ptr_count = 0usize;
+    let mut has_raw_star_ptr = false;
+    for p_name in &ordered_params {
+        let p_ty = contract
+            .params
+            .get(p_name)
+            .map(String::as_str)
+            .unwrap_or("u64");
+        if p_ty.contains('*') {
+            has_raw_star_ptr = true;
+        }
+        match parse_composite_type(p_ty) {
+            Some(CompositeType::MutScalar(_)) => {
+                ptr_param_count += 1;
+                mut_ptr_count += 1;
+            }
+            Some(CompositeType::FixedArray { mutable, .. }) => {
+                ptr_param_count += 1;
+                if mutable {
+                    mut_ptr_count += 1;
+                }
+            }
+            Some(CompositeType::Struct { mutable: true, .. }) => {
+                ptr_param_count += 1;
+                mut_ptr_count += 1;
+            }
+            _ => {}
+        }
+    }
+    if has_raw_star_ptr && ptr_param_count >= 2 && mut_ptr_count >= 1 {
+        return Err(String::from(
+            "SubsetRefused: raw pointer parameters may alias; B2 assumes disjoint memory regions (use Rust &mut or single mutable pointer)",
+        ));
+    }
+
+    let mut init_mem = SymMemory::with_ro_sections(
+        &dag,
+        Arc::new(ro_vec),
+        Arc::new(Vec::new()),
+        Arc::new(Vec::new()),
+    );
+    if matches!(abi, CallingAbi::SysVAmd64 | CallingAbi::Win64) {
+        let sp_bv = dag.bv_const(STACK_BASE);
+        let ret_tok = dag.bv_const(RET_ADDR_SENTINEL);
+        init_mem.store(&mut dag, sp_bv, ret_tok, 8);
+    }
 
     let mut expanded_params: Vec<(String, String)> = Vec::new();
     let mut post_mem_reads: Vec<(String, u64, u8, bool)> = Vec::new();
@@ -538,10 +669,12 @@ pub(super) fn lift_binary_to_dag(
                 let sz = scalar_byte_size(&inner);
                 let ptr_bv = dag.bv_const(ptr);
                 init_mem.store(&mut dag, ptr_bv, v, sz);
+                writable_ranges.push((ptr, ptr + u64::from(sz)));
+                readable_ranges.push((ptr, ptr + u64::from(sz)));
                 post_mem_reads.push((p_name.clone(), ptr, sz, is_signed_ty(&inner)));
                 expanded_params.push((p_name.clone(), inner));
             }
-            Some(CompositeType::FixedArray { elem, len, .. }) => {
+            Some(CompositeType::FixedArray { elem, len, mutable }) => {
                 uses_composite_or_mut = true;
                 if reg_cursor >= arg_regs.len() {
                     return Err(format!("exceeded register args for {}", abi.as_str()));
@@ -551,6 +684,11 @@ pub(super) fn lift_binary_to_dag(
                 reg_cursor += 1;
                 let sz = scalar_byte_size(&elem);
                 let esigned = is_signed_ty(&elem);
+                let total_len = (len as u64) * u64::from(sz);
+                if mutable {
+                    writable_ranges.push((ptr, ptr + total_len));
+                }
+                readable_ranges.push((ptr, ptr + total_len));
                 for k in 0..len {
                     let ename = format!("{p_name}[{k}]");
                     let v = dag.bv_var(&ename);
@@ -590,6 +728,10 @@ pub(super) fn lift_binary_to_dag(
                         expanded_params.push((vname, fty));
                         off += u64::from(sz);
                     }
+                    if mutable {
+                        writable_ranges.push((ptr, ptr + off));
+                    }
+                    readable_ranges.push((ptr, ptr + off));
                 }
             }
             Some(CompositeType::Tuple(elems)) => {
@@ -605,9 +747,11 @@ pub(super) fn lift_binary_to_dag(
                     return Err(String::from("tuple parameter > 2 fields not modeled in B2"));
                 }
             }
-            Some(CompositeType::Option(_)) | Some(CompositeType::Result { .. }) => {
+            Some(CompositeType::Option(_))
+            | Some(CompositeType::Result { .. })
+            | Some(CompositeType::BoundedSlice { .. }) => {
                 return Err(String::from(
-                    "Option/Result layout is unspecified in compiled binaries; use a #[repr(C)] struct for binary B2/V4",
+                    "Option/Result/BoundedSlice layout is unspecified in compiled binaries; use a fixed array or #[repr(C)] struct for binary B2/V4",
                 ));
             }
             None => {
@@ -626,6 +770,8 @@ pub(super) fn lift_binary_to_dag(
         }
     }
 
+    init_mem.writable_ranges = Arc::new(writable_ranges);
+    init_mem.readable_ranges = Arc::new(readable_ranges);
     let st = SymState {
         regs,
         mem: init_mem,
@@ -633,15 +779,53 @@ pub(super) fn lift_binary_to_dag(
             lhs: dag.zero,
             rhs: dag.zero,
             w64: true,
-            is_test: false,
+            op: FlagOp::Sub,
         },
         abi,
         backedges: BTreeMap::new(),
     };
+    let mut callee_summaries: BTreeMap<u64, CalleeContractSummary> = BTreeMap::new();
+    if !callee_contracts.is_empty() {
+        if let Some(bin) = binary_bytes {
+            if let Ok(info) = inspect_binary_for_arch(bin, Some(arch)) {
+                for sym in &info.symbols {
+                    if !sym.is_executable || sym.addr == 0 || sym.addr == self_addr {
+                        continue;
+                    }
+                    for (cname, summary) in callee_contracts {
+                        if cname == &contract.function {
+                            continue;
+                        }
+                        if symbol_matches(sym, cname) {
+                            let all_scalar = summary
+                                .contract
+                                .params
+                                .values()
+                                .all(|t| parse_composite_type(t).is_none())
+                                && parse_composite_type(&summary.return_type).is_none();
+                            if all_scalar {
+                                callee_summaries.insert(sym.addr, summary.clone());
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mut exec_env = SymExecEnv {
         binary_bytes,
         arch,
         decoded_cache: BTreeMap::new(),
+        callee_summaries,
+        modular_calls: Vec::new(),
+        call_counter: 0,
+        active_addrs: if self_addr != 0 {
+            vec![self_addr]
+        } else {
+            Vec::new()
+        },
     };
     let init_pc = dag.b_true;
     let exit = sym_exec(
@@ -655,6 +839,7 @@ pub(super) fn lift_binary_to_dag(
         MAX_SYM_BUDGET,
         0,
     )?;
+    let modular_calls = exec_env.modular_calls;
 
     let total_fail = dag.bool_or(exit.unwind_fail, exit.mem.rodata_fault);
 
@@ -727,33 +912,121 @@ pub(super) fn lift_binary_to_dag(
                 }
                 if !is_bool_ty(ty) {
                     script.push_str(&format!(
-                        "(define-fun __m_{p_name} () (_ BitVec 68) {})\n",
-                        widen_smt64_to_bv68(p_name, ty)
+                        "(define-fun __m_{p_name} () (_ BitVec {CONTRACT_SMT_WIDTH}) {})\n",
+                        widen_smt64_to_contract(p_name, ty)
                     ));
                 }
             }
-            script.push_str(&emit_dag_smt_defs(&dag));
-            if is_bool_ty(return_type) {
-                script.push_str(&format!(
-                    "(define-fun result () Bool (not (= (bvand __bv{} #x00000000000000ff) #x0000000000000000)))\n",
-                    exit.ret_val.0
-                ));
-            } else {
-                script.push_str(&format!(
-                    "(define-fun result () (_ BitVec 64) __bv{})\n",
-                    exit.ret_val.0
-                ));
-                script.push_str(&format!(
-                    "(define-fun __m_result () (_ BitVec 68) {})\n",
-                    widen_smt64_to_bv68("result", return_type)
-                ));
+            // Declare fresh symbolic return & caller-saved clobber variables introduced by modular call summaries
+            let mut extra_declared: std::collections::BTreeSet<&str> =
+                ordered_params.iter().map(String::as_str).collect();
+            for node in &dag.bvs {
+                if let BvNode::Var(vname) = node {
+                    if extra_declared.insert(vname.as_str()) {
+                        script.push_str(&format!("(declare-const {vname} (_ BitVec 64))\n"));
+                    }
+                }
             }
-            script.push_str(&format!("(assert {req_bv})\n"));
-            script.push_str(&format!(
-                "(assert (or __b{} (not {ens_bv})))\n",
-                total_fail.0
-            ));
-            script.push_str("(check-sat)\n(get-model)\n");
+            script.push_str(&emit_dag_smt_defs(&dag));
+            let mut mod_pre_fails: Vec<String> = Vec::new();
+            let mut mod_smt_ok = true;
+            for (mc_idx, mc) in modular_calls.iter().enumerate() {
+                let pref = format!("__mc{mc_idx}_");
+                let mut mc_types = mc.contract.params.clone();
+                mc_types.insert(String::from("result"), mc.return_type.clone());
+                if is_bool_ty(&mc.return_type) {
+                    script.push_str(&format!(
+                        "(assert (or (= {} #x0000000000000000) (= {} #x0000000000000001)))\n",
+                        mc.ret_var_name, mc.ret_var_name
+                    ));
+                    script.push_str(&format!(
+                        "(define-fun {pref}result () Bool (not (= (bvand {} #x00000000000000ff) #x0000000000000000)))\n",
+                        mc.ret_var_name
+                    ));
+                } else {
+                    if let Some((lo, hi)) = type_bounds(&mc.return_type) {
+                        if is_signed_ty(&mc.return_type)
+                            && (lo > i64::MIN as i128 || hi < i64::MAX as i128)
+                        {
+                            script.push_str(&format!(
+                                "(assert (and (bvsge {} {}) (bvsle {} {})))\n",
+                                mc.ret_var_name,
+                                bv_lit(lo as i64 as u64),
+                                mc.ret_var_name,
+                                bv_lit(hi as i64 as u64)
+                            ));
+                        } else if !is_signed_ty(&mc.return_type) && hi < u64::MAX as i128 {
+                            script.push_str(&format!(
+                                "(assert (bvule {} {}))\n",
+                                mc.ret_var_name,
+                                bv_lit(hi as u64)
+                            ));
+                        }
+                    }
+                    script.push_str(&format!(
+                        "(define-fun {pref}result () (_ BitVec {CONTRACT_SMT_WIDTH}) {})\n",
+                        widen_smt64_to_contract(&mc.ret_var_name, &mc.return_type)
+                    ));
+                }
+                for (pname, &arg_sym) in &mc.args {
+                    let pty = mc
+                        .contract
+                        .params
+                        .get(pname)
+                        .map(String::as_str)
+                        .unwrap_or("u64");
+                    if is_bool_ty(pty) {
+                        script.push_str(&format!(
+                            "(define-fun {pref}{pname} () Bool (not (= (bvand __bv{} #x00000000000000ff) #x0000000000000000)))\n",
+                            arg_sym.0
+                        ));
+                    } else {
+                        script.push_str(&format!(
+                            "(define-fun {pref}{pname} () (_ BitVec {CONTRACT_SMT_WIDTH}) {})\n",
+                            widen_smt64_to_contract(&format!("__bv{}", arg_sym.0), pty)
+                        ));
+                    }
+                }
+                match (
+                    parse_predicate(&mc.contract.requires_expr)
+                        .and_then(|a| contract_expr_to_qfbv_with_prefix(&a, &mc_types, &pref)),
+                    parse_predicate(&mc.contract.ensures_expr)
+                        .and_then(|a| contract_expr_to_qfbv_with_prefix(&a, &mc_types, &pref)),
+                ) {
+                    (Ok(mc_req), Ok(mc_ens)) => {
+                        script.push_str(&format!("(assert (=> __b{} {mc_ens}))\n", mc.path_cond.0));
+                        mod_pre_fails.push(format!("(and __b{} (not {mc_req}))", mc.path_cond.0));
+                    }
+                    _ => {
+                        mod_smt_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !mod_smt_ok {
+                script.clear();
+            } else {
+                if is_bool_ty(return_type) {
+                    script.push_str(&format!(
+                        "(define-fun result () Bool (not (= (bvand __bv{} #x00000000000000ff) #x0000000000000000)))\n",
+                        exit.ret_val.0
+                    ));
+                } else {
+                    script.push_str(&format!(
+                        "(define-fun result () (_ BitVec 64) __bv{})\n",
+                        exit.ret_val.0
+                    ));
+                    script.push_str(&format!(
+                        "(define-fun __m_result () (_ BitVec {CONTRACT_SMT_WIDTH}) {})\n",
+                        widen_smt64_to_contract("result", return_type)
+                    ));
+                }
+                script.push_str(&format!("(assert {req_bv})\n"));
+                let mut fail_disj = vec![format!("__b{}", total_fail.0), format!("(not {ens_bv})")];
+                fail_disj.extend(mod_pre_fails);
+                script.push_str(&format!("(assert (or {}))\n", fail_disj.join(" ")));
+                script.push_str("(check-sat)\n(get-model)\n");
+            }
         }
     }
 
@@ -764,297 +1037,9 @@ pub(super) fn lift_binary_to_dag(
         ordered_params,
         expanded_params,
         post_bvs,
+        modular_calls,
         smt_script: script,
     })
-}
-
-#[derive(Clone)]
-enum QfBvTerm {
-    Bv(Bv),
-    Bool(i32),
-}
-
-fn lower_contract_expr_to_bv_solver(
-    solver: &mut BvSolver,
-    expr: &Expr,
-    vars: &BTreeMap<String, QfBvTerm>,
-) -> Result<QfBvTerm, String> {
-    match expr {
-        Expr::Int(v) => {
-            let max_mag = (1i128 << (CONTRACT_BV_WIDTH - 2)) - 1;
-            if *v < -max_mag || *v > max_mag {
-                return Err(format!(
-                    "integer literal {v} exceeds 68-bit mathematical contract range"
-                ));
-            }
-            Ok(QfBvTerm::Bv(
-                solver.bv_const(i128_to_bv68_bits(*v), CONTRACT_BV_WIDTH),
-            ))
-        }
-        Expr::Bool(b) => Ok(QfBvTerm::Bool(if *b { LIT_TRUE } else { LIT_FALSE })),
-        Expr::Str(_) => Err(String::from("string predicates unsupported in QF_BV")),
-        Expr::Var(name) => match vars.get(name) {
-            Some(QfBvTerm::Bv(b)) => Ok(QfBvTerm::Bv(b.clone())),
-            Some(QfBvTerm::Bool(l)) => Ok(QfBvTerm::Bool(*l)),
-            None => Err(format!("unknown variable '{name}' in binary contract")),
-        },
-        Expr::Unary(UnaryOp::Not, inner) => {
-            let QfBvTerm::Bool(b) = lower_contract_expr_to_bv_solver(solver, inner, vars)? else {
-                return Err(String::from("logical not requires boolean"));
-            };
-            Ok(QfBvTerm::Bool(solver.not(b)))
-        }
-        Expr::Unary(UnaryOp::Neg, inner) => {
-            let QfBvTerm::Bv(v) = lower_contract_expr_to_bv_solver(solver, inner, vars)? else {
-                return Err(String::from("unary neg requires bitvector"));
-            };
-            Ok(QfBvTerm::Bv(solver.bv_neg(&v)))
-        }
-        Expr::Unary(UnaryOp::BitNot, inner) => {
-            let QfBvTerm::Bv(v) = lower_contract_expr_to_bv_solver(solver, inner, vars)? else {
-                return Err(String::from("bitnot requires bitvector"));
-            };
-            Ok(QfBvTerm::Bv(solver.bv_not(&v)))
-        }
-        Expr::Binary(op, l, r) => {
-            let lv = lower_contract_expr_to_bv_solver(solver, l, vars)?;
-            let rv = lower_contract_expr_to_bv_solver(solver, r, vars)?;
-            match (op, lv, rv) {
-                (BinaryOp::Implies, QfBvTerm::Bool(a), QfBvTerm::Bool(b)) => {
-                    Ok(QfBvTerm::Bool(solver.implies(a, b)))
-                }
-                (BinaryOp::Or, QfBvTerm::Bool(a), QfBvTerm::Bool(b)) => {
-                    Ok(QfBvTerm::Bool(solver.or(a, b)))
-                }
-                (BinaryOp::And, QfBvTerm::Bool(a), QfBvTerm::Bool(b)) => {
-                    Ok(QfBvTerm::Bool(solver.and(a, b)))
-                }
-                (BinaryOp::Eq, QfBvTerm::Bool(a), QfBvTerm::Bool(b)) => {
-                    Ok(QfBvTerm::Bool(solver.iff(a, b)))
-                }
-                (BinaryOp::Ne, QfBvTerm::Bool(a), QfBvTerm::Bool(b)) => {
-                    Ok(QfBvTerm::Bool(solver.xor(a, b)))
-                }
-                (BinaryOp::Eq, QfBvTerm::Bv(a), QfBvTerm::Bv(b)) => {
-                    Ok(QfBvTerm::Bool(solver.bv_eq(&a, &b)))
-                }
-                (BinaryOp::Ne, QfBvTerm::Bv(a), QfBvTerm::Bv(b)) => {
-                    let eq = solver.bv_eq(&a, &b);
-                    Ok(QfBvTerm::Bool(solver.not(eq)))
-                }
-                (BinaryOp::Lt, QfBvTerm::Bv(a), QfBvTerm::Bv(b)) => {
-                    Ok(QfBvTerm::Bool(solver.bv_slt(&a, &b)))
-                }
-                (BinaryOp::Le, QfBvTerm::Bv(a), QfBvTerm::Bv(b)) => {
-                    Ok(QfBvTerm::Bool(solver.bv_sle(&a, &b)))
-                }
-                (BinaryOp::Gt, QfBvTerm::Bv(a), QfBvTerm::Bv(b)) => {
-                    Ok(QfBvTerm::Bool(solver.bv_slt(&b, &a)))
-                }
-                (BinaryOp::Ge, QfBvTerm::Bv(a), QfBvTerm::Bv(b)) => {
-                    Ok(QfBvTerm::Bool(solver.bv_sle(&b, &a)))
-                }
-                (BinaryOp::Add, QfBvTerm::Bv(a), QfBvTerm::Bv(b)) => {
-                    Ok(QfBvTerm::Bv(solver.bv_add(&a, &b)))
-                }
-                (BinaryOp::Sub, QfBvTerm::Bv(a), QfBvTerm::Bv(b)) => {
-                    Ok(QfBvTerm::Bv(solver.bv_sub(&a, &b)))
-                }
-                (BinaryOp::Mul, QfBvTerm::Bv(a), QfBvTerm::Bv(b)) => {
-                    Ok(QfBvTerm::Bv(solver.bv_mul(&a, &b)))
-                }
-                (BinaryOp::Div, QfBvTerm::Bv(a), QfBvTerm::Bv(b)) => {
-                    Ok(QfBvTerm::Bv(solver.bv_sdiv_srem(&a, &b).0))
-                }
-                (BinaryOp::Mod, QfBvTerm::Bv(a), QfBvTerm::Bv(b)) => {
-                    Ok(QfBvTerm::Bv(solver.bv_sdiv_srem(&a, &b).1))
-                }
-                (BinaryOp::BitAnd, QfBvTerm::Bv(a), QfBvTerm::Bv(b)) => {
-                    Ok(QfBvTerm::Bv(solver.bv_and(&a, &b)))
-                }
-                (BinaryOp::BitOr, QfBvTerm::Bv(a), QfBvTerm::Bv(b)) => {
-                    Ok(QfBvTerm::Bv(solver.bv_or(&a, &b)))
-                }
-                (BinaryOp::BitXor, QfBvTerm::Bv(a), QfBvTerm::Bv(b)) => {
-                    Ok(QfBvTerm::Bv(solver.bv_xor(&a, &b)))
-                }
-                (BinaryOp::Shl, QfBvTerm::Bv(a), QfBvTerm::Bv(b)) => {
-                    Ok(QfBvTerm::Bv(solver.bv_shl(&a, &b)))
-                }
-                (BinaryOp::Shr, QfBvTerm::Bv(a), QfBvTerm::Bv(b)) => {
-                    Ok(QfBvTerm::Bv(solver.bv_ashr(&a, &b)))
-                }
-                _ => Err(String::from("type mismatch in QF_BV binary predicate")),
-            }
-        }
-        Expr::Call(name, args) => match name.as_str() {
-            "min" if args.len() == 2 => {
-                let QfBvTerm::Bv(a) = lower_contract_expr_to_bv_solver(solver, &args[0], vars)?
-                else {
-                    return Err(String::from("min requires bitvectors"));
-                };
-                let QfBvTerm::Bv(b) = lower_contract_expr_to_bv_solver(solver, &args[1], vars)?
-                else {
-                    return Err(String::from("min requires bitvectors"));
-                };
-                let c = solver.bv_sle(&a, &b);
-                Ok(QfBvTerm::Bv(solver.bv_ite(c, &a, &b)))
-            }
-            "max" if args.len() == 2 => {
-                let QfBvTerm::Bv(a) = lower_contract_expr_to_bv_solver(solver, &args[0], vars)?
-                else {
-                    return Err(String::from("max requires bitvectors"));
-                };
-                let QfBvTerm::Bv(b) = lower_contract_expr_to_bv_solver(solver, &args[1], vars)?
-                else {
-                    return Err(String::from("max requires bitvectors"));
-                };
-                let c = solver.bv_sle(&b, &a);
-                Ok(QfBvTerm::Bv(solver.bv_ite(c, &a, &b)))
-            }
-            "abs" if args.len() == 1 => {
-                let QfBvTerm::Bv(a) = lower_contract_expr_to_bv_solver(solver, &args[0], vars)?
-                else {
-                    return Err(String::from("abs requires bitvector"));
-                };
-                let zero = solver.bv_const(0, CONTRACT_BV_WIDTH);
-                let neg_c = solver.bv_slt(&a, &zero);
-                let neg_a = solver.bv_neg(&a);
-                Ok(QfBvTerm::Bv(solver.bv_ite(neg_c, &neg_a, &a)))
-            }
-            "wrap64" if args.len() == 1 => {
-                let QfBvTerm::Bv(a) = lower_contract_expr_to_bv_solver(solver, &args[0], vars)?
-                else {
-                    return Err(String::from("wrap64 requires bitvector"));
-                };
-                let lo64 = solver.bv_extract(&a, 63, 0);
-                Ok(QfBvTerm::Bv(
-                    solver.bv_zero_extend(&lo64, CONTRACT_BV_WIDTH - 64),
-                ))
-            }
-            "wrapping_add" if args.len() == 2 => {
-                let QfBvTerm::Bv(a) = lower_contract_expr_to_bv_solver(solver, &args[0], vars)?
-                else {
-                    return Err(String::from("wrapping_add requires bitvectors"));
-                };
-                let QfBvTerm::Bv(b) = lower_contract_expr_to_bv_solver(solver, &args[1], vars)?
-                else {
-                    return Err(String::from("wrapping_add requires bitvectors"));
-                };
-                let a64 = solver.bv_extract(&a, 63, 0);
-                let b64 = solver.bv_extract(&b, 63, 0);
-                let sum64 = solver.bv_add(&a64, &b64);
-                Ok(QfBvTerm::Bv(
-                    solver.bv_zero_extend(&sum64, CONTRACT_BV_WIDTH - 64),
-                ))
-            }
-            "wrapping_sub" if args.len() == 2 => {
-                let QfBvTerm::Bv(a) = lower_contract_expr_to_bv_solver(solver, &args[0], vars)?
-                else {
-                    return Err(String::from("wrapping_sub requires bitvectors"));
-                };
-                let QfBvTerm::Bv(b) = lower_contract_expr_to_bv_solver(solver, &args[1], vars)?
-                else {
-                    return Err(String::from("wrapping_sub requires bitvectors"));
-                };
-                let a64 = solver.bv_extract(&a, 63, 0);
-                let b64 = solver.bv_extract(&b, 63, 0);
-                let diff64 = solver.bv_sub(&a64, &b64);
-                Ok(QfBvTerm::Bv(
-                    solver.bv_zero_extend(&diff64, CONTRACT_BV_WIDTH - 64),
-                ))
-            }
-            "wrapping_mul" if args.len() == 2 => {
-                let QfBvTerm::Bv(a) = lower_contract_expr_to_bv_solver(solver, &args[0], vars)?
-                else {
-                    return Err(String::from("wrapping_mul requires bitvectors"));
-                };
-                let QfBvTerm::Bv(b) = lower_contract_expr_to_bv_solver(solver, &args[1], vars)?
-                else {
-                    return Err(String::from("wrapping_mul requires bitvectors"));
-                };
-                let a64 = solver.bv_extract(&a, 63, 0);
-                let b64 = solver.bv_extract(&b, 63, 0);
-                let prod64 = solver.bv_mul(&a64, &b64);
-                Ok(QfBvTerm::Bv(
-                    solver.bv_zero_extend(&prod64, CONTRACT_BV_WIDTH - 64),
-                ))
-            }
-            "old" if args.len() == 1 => {
-                let mut old_vars = vars.clone();
-                for (k, v) in vars {
-                    if let Some(stripped) = k.strip_prefix("old::") {
-                        old_vars.insert(String::from(stripped), v.clone());
-                    }
-                }
-                lower_contract_expr_to_bv_solver(solver, &args[0], &old_vars)
-            }
-            "index" if args.len() == 2 => {
-                let Expr::Var(base) = &args[0] else {
-                    return Err(String::from("index() requires array variable"));
-                };
-                let QfBvTerm::Bv(idx_bv) =
-                    lower_contract_expr_to_bv_solver(solver, &args[1], vars)?
-                else {
-                    return Err(String::from("index() subscript must be bitvector"));
-                };
-                let mut elems: Vec<(usize, &QfBvTerm)> = Vec::new();
-                for k in 0..64usize {
-                    if let Some(v) = vars.get(&format!("{base}[{k}]")) {
-                        elems.push((k, v));
-                    } else {
-                        break;
-                    }
-                }
-                if elems.is_empty() {
-                    return Err(format!("unknown binary spec array '{base}'"));
-                }
-                match elems[0].1 {
-                    QfBvTerm::Bv(first_bv) => {
-                        let mut acc = first_bv.clone();
-                        for (k, term) in elems.into_iter().skip(1) {
-                            let QfBvTerm::Bv(ebv) = term else {
-                                return Err(String::from("mixed element types in spec array"));
-                            };
-                            let k_bv = solver.bv_const(k as u128, CONTRACT_BV_WIDTH);
-                            let eq = solver.bv_eq(&idx_bv, &k_bv);
-                            acc = solver.bv_ite(eq, ebv, &acc);
-                        }
-                        Ok(QfBvTerm::Bv(acc))
-                    }
-                    QfBvTerm::Bool(first_b) => {
-                        let mut acc = *first_b;
-                        for (k, term) in elems.into_iter().skip(1) {
-                            let QfBvTerm::Bool(eb) = term else {
-                                return Err(String::from("mixed element types in spec array"));
-                            };
-                            let k_bv = solver.bv_const(k as u128, CONTRACT_BV_WIDTH);
-                            let eq = solver.bv_eq(&idx_bv, &k_bv);
-                            acc = solver.mux(eq, *eb, acc);
-                        }
-                        Ok(QfBvTerm::Bool(acc))
-                    }
-                }
-            }
-            "len" if args.len() == 1 => {
-                let Expr::Var(base) = &args[0] else {
-                    return Err(String::from("len() requires array variable"));
-                };
-                let mut count = 0usize;
-                while vars.contains_key(&format!("{base}[{count}]")) {
-                    count += 1;
-                }
-                if count > 0 {
-                    Ok(QfBvTerm::Bv(
-                        solver.bv_const(count as u128, CONTRACT_BV_WIDTH),
-                    ))
-                } else {
-                    Err(format!("unknown array length for '{base}'"))
-                }
-            }
-            _ => Err(format!("builtin '{name}' unsupported in QF_BV")),
-        },
-    }
 }
 
 fn bitblast_sym_dag_bv(
@@ -1183,6 +1168,41 @@ fn bitblast_sym_dag_bv(
             } else {
                 let lo = solver.bv_extract(&core, 31, 0);
                 solver.bv_zero_extend(&lo, 32)
+            }
+        }
+        BvNode::MulHi {
+            lhs,
+            rhs,
+            signed,
+            w64,
+        } => {
+            let l = bitblast_sym_dag_bv(dag, *lhs, solver, bv_memo, bool_memo);
+            let r = bitblast_sym_dag_bv(dag, *rhs, solver, bv_memo, bool_memo);
+            if *w64 {
+                let (le, re) = if *signed {
+                    (solver.bv_sign_extend(&l, 64), solver.bv_sign_extend(&r, 64))
+                } else {
+                    (solver.bv_zero_extend(&l, 64), solver.bv_zero_extend(&r, 64))
+                };
+                let prod = solver.bv_mul(&le, &re);
+                solver.bv_extract(&prod, 127, 64)
+            } else {
+                let l32 = solver.bv_extract(&l, 31, 0);
+                let r32 = solver.bv_extract(&r, 31, 0);
+                let (le, re) = if *signed {
+                    (
+                        solver.bv_sign_extend(&l32, 32),
+                        solver.bv_sign_extend(&r32, 32),
+                    )
+                } else {
+                    (
+                        solver.bv_zero_extend(&l32, 32),
+                        solver.bv_zero_extend(&r32, 32),
+                    )
+                };
+                let prod = solver.bv_mul(&le, &re);
+                let hi32 = solver.bv_extract(&prod, 63, 32);
+                solver.bv_zero_extend(&hi32, 32)
             }
         }
         BvNode::Ite { cond, t, f } => {
@@ -1324,7 +1344,7 @@ pub(super) fn solve_lifted_with_builtin_qfbv(
 ) -> BuiltinSolveResult {
     let start = std::time::Instant::now();
     let mut solver = BvSolver::new();
-    let mut pre_vars: BTreeMap<String, QfBvTerm> = BTreeMap::new();
+    let mut pre_vars: BTreeMap<String, ContractBvTerm> = BTreeMap::new();
 
     let mut all_types = expand_composite_params(&contract.params);
     expand_named_type("result", return_type, &mut all_types);
@@ -1336,8 +1356,8 @@ pub(super) fn solve_lifted_with_builtin_qfbv(
             let z8 = solver.bv_const(0, 8);
             let is_z = solver.bv_eq(&low8, &z8);
             let b_lit = solver.not(is_z);
-            pre_vars.insert(p_name.clone(), QfBvTerm::Bool(b_lit));
-            pre_vars.insert(format!("old::{p_name}"), QfBvTerm::Bool(b_lit));
+            pre_vars.insert(p_name.clone(), ContractBvTerm::Bool(b_lit));
+            pre_vars.insert(format!("old::{p_name}"), ContractBvTerm::Bool(b_lit));
         } else {
             if let Some((lo, hi)) = type_bounds(ty) {
                 if is_signed_ty(ty) && (lo > i64::MIN as i128 || hi < i64::MAX as i128) {
@@ -1353,9 +1373,9 @@ pub(super) fn solve_lifted_with_builtin_qfbv(
                     solver.assert_true(le);
                 }
             }
-            let math_bv = widen_bv64_to_contract(&solver, &bv, ty);
-            pre_vars.insert(p_name.clone(), QfBvTerm::Bv(math_bv.clone()));
-            pre_vars.insert(format!("old::{p_name}"), QfBvTerm::Bv(math_bv));
+            let math_term = widen_bv64_to_dyn_contract(&solver, &bv, ty);
+            pre_vars.insert(p_name.clone(), math_term.clone());
+            pre_vars.insert(format!("old::{p_name}"), math_term);
         }
     }
 
@@ -1390,10 +1410,10 @@ pub(super) fn solve_lifted_with_builtin_qfbv(
             let low8 = solver.bv_extract(&bv, 7, 0);
             let z8 = solver.bv_const(0, 8);
             let is_z = solver.bv_eq(&low8, &z8);
-            post_vars.insert(k.clone(), QfBvTerm::Bool(solver.not(is_z)));
+            post_vars.insert(k.clone(), ContractBvTerm::Bool(solver.not(is_z)));
         } else {
-            let math_bv = widen_bv64_to_contract(&solver, &bv, k_ty);
-            post_vars.insert(k.clone(), QfBvTerm::Bv(math_bv));
+            let math_term = widen_bv64_to_dyn_contract(&solver, &bv, k_ty);
+            post_vars.insert(k.clone(), math_term);
         }
     }
 
@@ -1401,10 +1421,13 @@ pub(super) fn solve_lifted_with_builtin_qfbv(
         let low8 = solver.bv_extract(&ret_bv, 7, 0);
         let z8 = solver.bv_const(0, 8);
         let is_z = solver.bv_eq(&low8, &z8);
-        post_vars.insert(String::from("result"), QfBvTerm::Bool(solver.not(is_z)));
+        post_vars.insert(
+            String::from("result"),
+            ContractBvTerm::Bool(solver.not(is_z)),
+        );
     } else {
-        let math_ret = widen_bv64_to_contract(&solver, &ret_bv, return_type);
-        post_vars.insert(String::from("result"), QfBvTerm::Bv(math_ret));
+        let math_ret = widen_bv64_to_dyn_contract(&solver, &ret_bv, return_type);
+        post_vars.insert(String::from("result"), math_ret);
     }
 
     let (req_ast, ens_ast) = match (
@@ -1414,24 +1437,122 @@ pub(super) fn solve_lifted_with_builtin_qfbv(
         (Ok(r), Ok(e)) => (r, e),
         (Err(_), _) | (_, Err(_)) => return BuiltinSolveResult::Unknown,
     };
-    let req_lit = match lower_contract_expr_to_bv_solver(&mut solver, &req_ast, &pre_vars) {
-        Ok(QfBvTerm::Bool(l)) => l,
+    let req_lit = match lower_contract_expr_dyn(&mut solver, &req_ast, &pre_vars) {
+        Ok(ContractBvTerm::Bool(l)) => l,
         _ => return BuiltinSolveResult::Unknown,
     };
-    let ens_lit = match lower_contract_expr_to_bv_solver(&mut solver, &ens_ast, &post_vars) {
-        Ok(QfBvTerm::Bool(l)) => l,
+    let ens_lit = match lower_contract_expr_dyn(&mut solver, &ens_ast, &post_vars) {
+        Ok(ContractBvTerm::Bool(l)) => l,
         _ => return BuiltinSolveResult::Unknown,
     };
 
-    // Assert: requires && (unwind_fail || !ensures)
+    // Modular inter-procedural call-site precondition checks & postcondition assumptions
+    let mut all_fail = unwind_lit;
+    for mc in &problem.modular_calls {
+        let pc_lit = bitblast_sym_dag_bool(
+            &problem.dag,
+            mc.path_cond,
+            &mut solver,
+            &mut bv_memo,
+            &mut bool_memo,
+        );
+        let mc_ret_bv = bitblast_sym_dag_bv(
+            &problem.dag,
+            mc.ret_sym,
+            &mut solver,
+            &mut bv_memo,
+            &mut bool_memo,
+        );
+        let mut mc_vars: BTreeMap<String, ContractBvTerm> = BTreeMap::new();
+        for (pname, &arg_sym) in &mc.args {
+            let arg_bv = bitblast_sym_dag_bv(
+                &problem.dag,
+                arg_sym,
+                &mut solver,
+                &mut bv_memo,
+                &mut bool_memo,
+            );
+            let pty = mc
+                .contract
+                .params
+                .get(pname)
+                .map(String::as_str)
+                .unwrap_or("u64");
+            if is_bool_ty(pty) {
+                let low8 = solver.bv_extract(&arg_bv, 7, 0);
+                let z8 = solver.bv_const(0, 8);
+                let is_z = solver.bv_eq(&low8, &z8);
+                let b_lit = solver.not(is_z);
+                mc_vars.insert(pname.clone(), ContractBvTerm::Bool(b_lit));
+                mc_vars.insert(format!("old::{pname}"), ContractBvTerm::Bool(b_lit));
+            } else {
+                let term = widen_bv64_to_dyn_contract(&solver, &arg_bv, pty);
+                mc_vars.insert(pname.clone(), term.clone());
+                mc_vars.insert(format!("old::{pname}"), term);
+            }
+        }
+        if is_bool_ty(&mc.return_type) {
+            let one64 = solver.bv_const(1, 64);
+            let le1 = solver.bv_ule(&mc_ret_bv, &one64);
+            solver.assert_true(le1);
+            let low8 = solver.bv_extract(&mc_ret_bv, 7, 0);
+            let z8 = solver.bv_const(0, 8);
+            let is_z = solver.bv_eq(&low8, &z8);
+            mc_vars.insert(
+                String::from("result"),
+                ContractBvTerm::Bool(solver.not(is_z)),
+            );
+        } else {
+            if let Some((lo, hi)) = type_bounds(&mc.return_type) {
+                if is_signed_ty(&mc.return_type) && (lo > i64::MIN as i128 || hi < i64::MAX as i128)
+                {
+                    let lo_bv = solver.bv_const(u128::from(lo as i64 as u64), 64);
+                    let hi_bv = solver.bv_const(u128::from(hi as i64 as u64), 64);
+                    let ge = solver.bv_sle(&lo_bv, &mc_ret_bv);
+                    let le = solver.bv_sle(&mc_ret_bv, &hi_bv);
+                    solver.assert_true(ge);
+                    solver.assert_true(le);
+                } else if !is_signed_ty(&mc.return_type) && hi < u64::MAX as i128 {
+                    let hi_bv = solver.bv_const(u128::from(hi as u64), 64);
+                    let le = solver.bv_ule(&mc_ret_bv, &hi_bv);
+                    solver.assert_true(le);
+                }
+            }
+            let r_term = widen_bv64_to_dyn_contract(&solver, &mc_ret_bv, &mc.return_type);
+            mc_vars.insert(String::from("result"), r_term);
+        }
+        let (mc_req_ast, mc_ens_ast) = match (
+            parse_predicate(&mc.contract.requires_expr),
+            parse_predicate(&mc.contract.ensures_expr),
+        ) {
+            (Ok(r), Ok(e)) => (r, e),
+            _ => return BuiltinSolveResult::Unknown,
+        };
+        let mc_req_lit = match lower_contract_expr_dyn(&mut solver, &mc_req_ast, &mc_vars) {
+            Ok(ContractBvTerm::Bool(l)) => l,
+            _ => return BuiltinSolveResult::Unknown,
+        };
+        let mc_ens_lit = match lower_contract_expr_dyn(&mut solver, &mc_ens_ast, &mc_vars) {
+            Ok(ContractBvTerm::Bool(l)) => l,
+            _ => return BuiltinSolveResult::Unknown,
+        };
+        let not_pc = solver.not(pc_lit);
+        let imp = solver.or(not_pc, mc_ens_lit);
+        solver.assert_true(imp);
+        let not_mc_req = solver.not(mc_req_lit);
+        let mc_fail = solver.and(pc_lit, not_mc_req);
+        all_fail = solver.or(all_fail, mc_fail);
+    }
+
+    // Assert: requires && (all_fail || !ensures)
     let not_ens = solver.not(ens_lit);
-    let violated = solver.or(unwind_lit, not_ens);
+    let violated = solver.or(all_fail, not_ens);
     solver.assert_true(req_lit);
     solver.assert_true(violated);
 
     let outcome = solver.solve(
         DEFAULT_MAX_CONFLICTS,
-        limits.timeout_ms.min(8_000),
+        limits.timeout_ms.min(25_000),
         limits.cancel_token.as_ref(),
     );
     let elapsed_ms = start.elapsed().as_millis() as u64;

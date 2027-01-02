@@ -1,4 +1,4 @@
-# CellProof v0.2.0 Zero-LLVM Native Tier-2 Toolchain Blueprint
+# CellProof v0.20.0 Zero-LLVM Native Tier-2 Toolchain Blueprint
 # Demonstrates an ultra-lean LLVM-free compiler suite (TinyCC + QBE + cproc + Cranelift/Wild)
 # suitable for CellOS Tier-2 native packaging without a 250 MB LLVM/C++ VM.
 # Build with: docker build -f docker/Dockerfile.zero-llvm -t cellproof-zero-llvm:latest .
@@ -21,7 +21,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN mkdir -p /opt/cellproof/toolchains/bin /tmp/src
 
 # 1. Build QBE (~12k LOC pure C99 SSA backend targeting x86_64, arm64, riscv64)
-RUN git clone --depth 1 git://c9x.me/qbe.git /tmp/src/qbe \
+RUN git clone --depth 1 https://c9x.me/qbe.git /tmp/src/qbe \
     && make -C /tmp/src/qbe -j"$(nproc)" \
     && install -m 0755 /tmp/src/qbe/qbe /opt/cellproof/toolchains/bin/qbe
 

@@ -399,3 +399,94 @@ pub(super) fn extract_elf64_readonly_sections<'a>(
 
     None
 }
+
+/// Fail closed if an ELF64 relocatable object (`ET_REL`, `e_type == 1`) contains any unapplied
+/// `SHT_RELA` / `SHT_REL` relocation targeting the byte range of symbol `sym_file_offset..+sym_size`.
+pub(super) fn check_elf64_symbol_relocations(
+    data: &[u8],
+    sym_file_offset: usize,
+    sym_size: usize,
+) -> Result<(), BinaryError> {
+    if data.len() < 64 || &data[0..4] != b"\x7fELF" || data[4] != 2 || data[5] != 1 {
+        return Ok(());
+    }
+    let e_type = read_u16_le(data, 0x10).unwrap_or(0);
+    if e_type != 1 {
+        return Ok(()); // Only ET_REL has unapplied link-time relocations in .text
+    }
+    let e_shoff = read_u64_le(data, 0x28).unwrap_or(0) as usize;
+    let e_shentsize = read_u16_le(data, 0x3a).unwrap_or(0) as usize;
+    let e_shnum = read_u16_le(data, 0x3c).unwrap_or(0) as usize;
+    if e_shoff == 0 || e_shentsize < 64 || e_shnum == 0 {
+        return Ok(());
+    }
+    // Locate which section contains `sym_file_offset`
+    let mut target_shndx: Option<u32> = None;
+    let mut target_sec_off = 0usize;
+    for idx in 0..e_shnum {
+        let Some(h) = e_shoff.checked_add(idx.saturating_mul(e_shentsize)) else {
+            break;
+        };
+        if h + 64 > data.len() {
+            break;
+        }
+        let sh_type = read_u32_le(data, h + 4).unwrap_or(0);
+        let sh_flags = read_u64_le(data, h + 8).unwrap_or(0);
+        let sh_offset = read_u64_le(data, h + 24).unwrap_or(0) as usize;
+        let sh_size = read_u64_le(data, h + 32).unwrap_or(0) as usize;
+        if sh_type == 1
+            && (sh_flags & 0x4) != 0
+            && sym_file_offset >= sh_offset
+            && sym_file_offset.saturating_add(sym_size) <= sh_offset.saturating_add(sh_size)
+        {
+            target_shndx = Some(idx as u32);
+            target_sec_off = sh_offset;
+            break;
+        }
+    }
+    let Some(shndx) = target_shndx else {
+        return Ok(());
+    };
+    let rel_start = (sym_file_offset - target_sec_off) as u64;
+    let rel_end = rel_start.saturating_add(sym_size as u64);
+
+    for idx in 0..e_shnum {
+        let Some(h) = e_shoff.checked_add(idx.saturating_mul(e_shentsize)) else {
+            break;
+        };
+        if h + 64 > data.len() {
+            break;
+        }
+        let sh_type = read_u32_le(data, h + 4).unwrap_or(0);
+        if sh_type != 4 && sh_type != 9 {
+            continue; // SHT_RELA (4) or SHT_REL (9)
+        }
+        let sh_info = read_u32_le(data, h + 44).unwrap_or(0);
+        if sh_info != shndx {
+            continue;
+        }
+        let sh_offset = read_u64_le(data, h + 24).unwrap_or(0) as usize;
+        let sh_size = read_u64_le(data, h + 32).unwrap_or(0) as usize;
+        let entsize =
+            read_u64_le(data, h + 56).unwrap_or(if sh_type == 4 { 24 } else { 16 }) as usize;
+        if entsize < 16 || sh_size == 0 {
+            continue;
+        }
+        let count = sh_size / entsize;
+        for r in 0..count {
+            let Some(off) = sh_offset.checked_add(r.saturating_mul(entsize)) else {
+                break;
+            };
+            let Some(r_offset) = read_u64_le(data, off) else {
+                break;
+            };
+            if r_offset >= rel_start && r_offset < rel_end {
+                return Err(BinaryError::new(
+                    "UnrelocatedObject",
+                    "ET_REL object symbol contains unapplied relocations; link final binary before verification",
+                ));
+            }
+        }
+    }
+    Ok(())
+}

@@ -186,6 +186,43 @@ impl VerifierAdapter for ZeanLeanAdapter {
                 msg,
             );
         }
+        // Reject trivial `: True` or unbound theorem statements in `.zean.lean`
+        let stripped_lean = cellproof_core::lexer::strip_lean_noncode(&lean_text);
+        let thm_pat = format!("theorem {theorem_name}");
+        let lemma_pat = format!("lemma {theorem_name}");
+        let hdr_opt = stripped_lean
+            .find(&thm_pat)
+            .map(|p| &stripped_lean[p + thm_pat.len()..])
+            .or_else(|| {
+                stripped_lean
+                    .find(&lemma_pat)
+                    .map(|p| &stripped_lean[p + lemma_pat.len()..])
+            })
+            .map(|rest| rest[..rest.find(":=").unwrap_or(rest.len())].trim());
+        let Some(thm_hdr) = hdr_opt else {
+            return AdapterVerifyResult::blocked(
+                AdapterStatus::AntiCheatBlocked,
+                "zean+lean4",
+                format!(".zean.lean does not declare theorem '{theorem_name}'"),
+            );
+        };
+        let compact_hdr: String = thm_hdr.chars().filter(|c| !c.is_whitespace()).collect();
+        let references_fn_or_param = thm_hdr.contains(&ctx.function_name)
+            || ctx
+                .contract
+                .params
+                .keys()
+                .any(|p| thm_hdr.contains(p.as_str()));
+        if compact_hdr == ":True" || compact_hdr.ends_with(":True") || !references_fn_or_param {
+            return AdapterVerifyResult::blocked(
+                AdapterStatus::AntiCheatBlocked,
+                "zean+lean4",
+                format!(
+                    ".zean.lean theorem '{theorem_name}' is trivial or does not bind function '{}' / contract parameters",
+                    ctx.function_name
+                ),
+            );
+        }
 
         let Ok(tmp) = tempfile::tempdir() else {
             return AdapterVerifyResult::blocked(
@@ -332,7 +369,7 @@ impl VerifierAdapter for ZeanLeanAdapter {
 
         AdapterVerifyResult {
             status: AdapterStatus::Proved,
-            assurance_level: String::from("V3"),
+            assurance_level: String::from("V2"),
             obligations: vec![
                 ObligationRecord {
                     detail: format!("witness={:?}", vac.witness),

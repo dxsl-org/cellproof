@@ -2,7 +2,7 @@
 
 CellProof is a standalone, zero-C-FFI (`#![forbid(unsafe_code)]`) formal verification library, multi-format binary verifier, and hybrid cross-platform compiler orchestrator built for **CellOS**, **Haily Desktop**, **Omy**, and **universal AI coding agents** (Claude Code, OpenCode, Cursor, Codex, Antigravity).
 
-See [docs/architecture-v0.2.md](docs/architecture-v0.2.md) for the full v0.2 system architecture.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the canonical `v0.20.0` architecture reference, [docs/SPECIFICATION_V1.md](docs/SPECIFICATION_V1.md) for frozen format/semantics specs, and [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) for security boundaries.
 
 ---
 
@@ -10,9 +10,9 @@ See [docs/architecture-v0.2.md](docs/architecture-v0.2.md) for the full v0.2 sys
 
 | Tier | Crate | Environment | Purpose |
 |---|---|---|---|
-| **Tier 1** | `cellproof-core` | `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, `default = []` (**0 external deps**) | `CPW1` binary wire codec (verify + cross-build jobs), multi-language line-preserving lexer + Anti-Cheat, `< 1 ms` Verifiable Subset preflight, AST Non-Vacuity & `WeakSpec`, **multi-format binary parser** (`ELF64`, `PE32+`, `Mach-O 64` + Universal/Fat, `x86_64`/`aarch64`/`riscv64`, hardening audit & cross-format 64B `CPRF` proof-note codec), and configurable `SpecRoot` + `SignedSpecLock`. |
-| **Tier 2** | `cellproof-engine` | `std`, Pure Safe Rust, Linux / macOS / Windows / CellOS userspace, **0 static C/C++ FFI** | Cross-platform `CommandRunner` (`LocalSandboxedRunner`, path-mapped `WslRunner`, workspace-mounted `ContainerRunner`, `Cpw1Client` daemon offload), `RT-03` `bundle_guard`, SMT-LIB2 `z3 -in` Non-Vacuity & `WeakSpec` Mutation Sanity Gate, **Multi-Layer Binary Verifier (`B1` + `B2` SMT `QF_BV` + Multi-Format `V4` Lean 4)**, and **Hybrid Cross-Platform Compiler (`CrossCompiler`)**. |
-| **Tier 3** | `cellproof-cli` | Standalone static binary (`cellproof`) | CLI-first workflow (`init`, `keygen`, `lock-spec --sign`, `verify-lock`, `scan`, `verify [--binary]`, `build [--all-platforms]`, `inspect-bin`, `explain-spec`, `receipt`), Rust `CPW1` worker `daemon` (TCP + VirtIO `--watch-dir`), **Rust-native cross-platform `gate`** (`pre-tool`, `stop`, `pre-commit`), **Universal `agent install`** (CellOS, Haily, Omy, OpenCode, Claude, Codex, Cursor, Antigravity, Git), and optional host-pinned MCP (`--features mcp`). |
+| **Tier 1** | `cellproof-core` | `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, `default = []` (**0 external deps**) | `CPW1` binary wire codec (verify + cross-build jobs), multi-language line-preserving lexer + Anti-Cheat, `< 1 ms` Verifiable Subset preflight, AST Non-Vacuity & `WeakSpec`, independent RUP UNSAT proof verifier, **multi-format binary parser + DWARF `.debug_line` mapper** (`ELF64`, `PE32+`, `Mach-O 64` + Universal/Fat, `x86_64`/`aarch64`/`riscv64`, hardening audit & cross-format `CPRF` v1/v2 PCE codec), and configurable `SpecRoot` + `SignedSpecLock`. |
+| **Tier 2** | `cellproof-engine` | `std`, Pure Safe Rust, Linux / macOS / Windows / CellOS userspace, **0 static C/C++ FFI** | Cross-platform `CommandRunner` (`LocalSandboxedRunner`, path-mapped `WslRunner`, workspace-mounted `ContainerRunner`, `Cpw1Client` daemon offload), structured-TOML `RT-03` `bundle_guard`, SMT-LIB2 `z3 -in` + built-in `cellproof-qfbv-cdcl+rup` Non-Vacuity & `WeakSpec` Gate, modular inter-procedural call summaries, **Multi-Layer Binary Verifier (`B1` + `B2` SMT `QF_BV` + Multi-Format `V4` Lean 4)**, and **Hybrid Cross-Platform Compiler (`CrossCompiler`)**. |
+| **Tier 3** | `cellproof-cli` | Standalone static binary (`cellproof`) | CLI-first workflow (`init`, `keygen`, `lock-spec --sign`, `verify-lock`, `revoke-key`, `scan`, **`hunt`**, **`fuzz`**, `verify [--binary]`, `build [--all-platforms]`, `check [--changed] [--cache-dir]`, `doctor`, `cegis`, `inspect-bin`, `sign-bin`, `verify-bin`, `explain-spec`, `receipt`, **`sandbox`**, **`lsp`**), Rust `CPW1` worker `daemon` (TCP + VirtIO `--watch-dir`), **Rust-native cross-platform `gate`** (`pre-tool`, `stop`, `pre-commit`), **Universal `agent install`**, and optional host-pinned MCP (`--features mcp`). |
 
 ---
 
@@ -69,7 +69,25 @@ cellproof agent install --target all
 
 - **CellOS:** Embeds `cellproof-core` (`default-features = false`, 0 external deps) and talks `CPW1` (`SubmitJob` + `SubmitBuildJob`) to `cellproof daemon` over VirtIO `--watch-dir` or TCP.
 - **Haily / Omy / Claude Code / OpenCode / Codex / Cursor / Antigravity:** Single-binary Rust gates (`cellproof gate pre-tool`, `cellproof gate stop`, `cellproof gate pre-commit`) enforce human-signed `spec.lock` (passphrase-encrypted Ed25519 or OpenSSH/FIDO2) identically across Windows, macOS, Linux, and CellOS.
-- **Optional Host-Pinned MCP (`--features mcp`):** Exposes strictly 8 host-pinned, workspace-confined read/verify/diagnose tools (`proof_scan`, `proof_verify`, `proof_check_receipt`, `proof_explain_spec`, `proof_check`, `proof_cegis_diagnose`, `proof_infer_spec`, `proof_inspect_bin`); blocks path traversal/symlink escapes and never exposes `lock-spec`, `keygen`, or `sign-bin`.
+- **Optional Host-Pinned MCP (`--features mcp`):** Exposes strictly 9 host-pinned, workspace-confined read/verify/diagnose/hunt tools (`proof_scan`, `proof_verify`, `proof_check_receipt`, `proof_explain_spec`, `proof_check`, `proof_cegis_diagnose`, `proof_infer_spec`, `proof_inspect_bin`, `proof_hunt`); blocks path traversal/symlink escapes and never exposes `lock-spec`, `keygen`, `fuzz`, or `sign-bin`.
+
+---
+
+## Source-Layer Bug Detection & Verification (`v0.18.0` – `v0.20.0`)
+
+```bash
+# 1. Zero-Spec Symbolic Bug Hunter (0 .spec.toml needed, exact crashing line + concrete inputs, SARIF 2.1.0)
+cellproof hunt src/ --format text
+cellproof hunt src/ --format sarif > cellproof-hunt.sarif
+
+# 2. Hybrid Dynamic Spec-Guided Property Fuzzer + ASAN/UBSAN (probabilistic V1 max; catches heap/pointer/Vec bugs)
+cellproof fuzz src/parser.c --fn parse_packet --runs 2000 --sanitizer address,undefined --json
+cellproof fuzz src/app.rs --spec .agents/specs/app.spec.toml --fn process_batch --runs 1000
+```
+
+- **Zero-Spec Bug Hunter (`cellproof hunt`, `v0.18.0`):** Automatically scans Rust, Zig, C, C++, Python, and TypeScript sources without any spec file, proving safety via 2-stage incremental `cellproof-qfbv-cdcl+rup` (`VerifiedSafe`) or pinpointing exact crashing lines (`BugFound` with 0% false positives) across panics (`panic!`, `.expect()`, `unreachable!`, `@panic`, `abort()`, `raise`, `throw`), overflows, div-by-zero, shift UB, and array/slice OOB.
+- **Application-Level `source_qfbv` & Spec Language v2.1 (`v0.19.0`):** Adds symbolic bounded slices (`&[T]`, `&mut [T]`, `[T; <= N]`, `[]const T`, `list[T]`, `T[]`, subslicing `s[a..b]`, `.is_empty()`, `.first()`, `.last()`, `.get(i)`), loop `break`/`continue`/`loop`/`for x in slice`, automatic module-local `struct` discovery + Rust `impl` methods, tuple destructuring, and integer/bitwise/Option/Result intrinsics (`.checked_*`, `.overflowing_*`, `.clamp`, `.count_ones`, `.leading_zeros`, `.is_power_of_two`, Zig `@*`, C `__builtin_*`).
+- **Hybrid Dynamic Property Fuzzer + `ASAN`/`UBSAN` (`cellproof fuzz`, `v0.20.0`):** Seeds boundary witnesses from `.spec.toml` and executes C/C++ under `-fsanitize=address,undefined`, Rust under `-C overflow-checks=on` + `catch_unwind`, Zig under `-OReleaseSafe`, and Python under `python3`. Strictly capped at `V1` (`DynamicPassed`) or `V0` (`Counterexample`) — NEVER grants `V2+`.
 
 ---
 
@@ -196,6 +214,20 @@ cellproof agent install --target all
   - Supports multi-key `.cellproof/maintainer.pub`, `lock-spec --cosign` (`# cosig_ed25519:`), `verify-lock --threshold <M> --revoked <file>`, `verify-bin --revoked <file>`, `cellproof revoke-key` (blocked in `gate pre-tool`), and `[workspace] threshold` / `revoked` in `cellproof.toml`.
 - **Modularization, `cellproof doctor`, MSRV `1.89` & `SPECIFICATION_V1`:**
   - Split oversized modules (`cli_tests.rs`, `binary/{mod,elf64,pe64,macho64}.rs`, `adapters/lean_v4/{mod,lifters,auto_driver}.rs`, `binary_verify/{mod,sym_dag,smt}.rs`) with 100% public API compatibility, added `cellproof doctor`, pinned `rust-version = "1.89"`, and published [docs/SPECIFICATION_V1.md](docs/SPECIFICATION_V1.md) and [CHANGELOG.md](CHANGELOG.md).
+
+---
+
+## v0.14.0 – v0.17.0 Phases 12–15 — Trust-Chain Closure, Mathematical/ISA Soundness, Modularity & Pre-1.0 LTS Readiness
+
+- **Security & Trust-Chain Closure (`v0.14.0`):** Pre-allocation `rup.rs` ceilings, `AmbiguousPceAttestation` dual-note refusal, full PE32+/Mach-O header & load-command digesting, structured-TOML `bundle_guard`, fail-closed `spec.lock` (`MissingPubKey` / `UnpinnedSpec` / `threshold` / `revoked`), hardened `CPW1` daemon & MCP, and expanded `gate`/`doctor` trust-root coverage.
+- **Mathematical & ISA Soundness (`v0.15.0`):** Dynamic arbitrary-width contract lowering (`lower_contract_expr_dyn` up to 256 bits), 132-bit `source_qfbv`, `floor_div`/`floor_mod` vs truncated `/` `%`, C `< 32`-bit promotion, `ET_REL` relocation refusal, exact `FlagOp` carry/overflow & `MulWide` + `#DE` traps + `SymMemory` bounds in `B2`, and fail-closed `V4` / external adapter harnesses.
+- **Modular Summaries, OS Sandbox, `#![no_std]` DWARF & Tri-Arch `V4` (`v0.16.0`):** `O(1)` `CalleeContractSummary` inter-procedural proofs (`V2` & `V3`), OS-level `cellproof sandbox` (`bwrap` / `sandbox-exec` + pre/post attestation), `#![no_std]` DWARF v2–v5 `.debug_line` source-line mapping on `B2` counterexamples, and `CellProofArm64`/`CellProofRiscv64` stack/rodata/ADDS/SUBS parity.
+- **Pre-1.0 LTS Readiness & Developer Experience (`v0.17.0`):**
+  - **Zero-Dep Language Server (`cellproof lsp`):** Stdio LSP 3.17 server (`Content-Length` framed, 0 extra deps) delivering `< 1 ms` live Anti-Cheat, Subset, `.spec.toml` Vacuity/WeakSpec/lock-drift diagnostics and Markdown contract/receipt `hover` cards.
+  - **Incremental Monorepo & Shared Proof Cache (`cellproof check --changed [--base <rev>] --cache-dir <dir>`):** Git-diff target filtering with trust-root invalidation + `CELLPROOF-PROOF-CACHE-V1` content-addressed receipt cache (`CELLPROOF_CACHE_DIR`), re-verifying freshness on every hit.
+  - **Total-Correctness Inductive Loop Invariants (`source_qfbv`):** Unbounded `while` loop verification via `loop_invariant(...)` / `loop_invariant!(...)` + mandatory verified `loop_decreases(...)` termination measure.
+  - **External DRAT/DIMACS Proof Export (`cellproof_core::rup`):** `#![no_std]` `to_dimacs_cnf`, `to_drat_text`, and `from_dimacs_and_drat` for external SAT proof checkers (`drat-trim`, `cake_lpr`), verified by the expanded 4th differential fuzzing harness (`diff_fuzz.rs`).
+  - **Supply-Chain, Static Musl Releases & Canonical Docs:** `cargo-deny` CI job, static Linux `x86_64`/`aarch64` musl release binaries, SLSA build provenance attestation (`actions/attest-build-provenance@v2`), container-safe Cargo/Zig scratch & env mapping, and canonical [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
 

@@ -10,6 +10,7 @@
 //!   full optimizing pipelines (`-OReleaseSafe`, `-O2`/`-O3`, full C++17) locally or offloaded
 //!   over `CPW1` to a `cellproof daemon`.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use cellproof_core::binary::{
@@ -20,9 +21,12 @@ use cellproof_core::receipt::{sha256_hex, ObligationRecord, ProofReceipt};
 use cellproof_core::vacuity_ast::ContractSpec;
 use serde::{Deserialize, Serialize};
 
-use crate::adapters::{AdapterRegistry, AdapterStatus, VerifyRequestContext};
+use crate::adapters::{
+    AdapterRegistry, AdapterStatus, CalleeContractSummary, VerifyRequestContext,
+};
 use crate::binary_verify::{
-    inspection_to_dto, verify_binary_b1, verify_binary_b2_smt, BinaryCheckOptions, BinaryInspectDto,
+    inspection_to_dto, verify_binary_b1, verify_binary_b2_smt_with_callees, BinaryCheckOptions,
+    BinaryInspectDto,
 };
 use crate::freshness::{compute_closure_digest, sha256_file};
 use crate::runner::{CommandRunner, CommandSpec, RunStatus, RunnerLimits};
@@ -1059,6 +1063,17 @@ pub fn compile_single_target(
             "SourceOnlyLanguage: '{language}' is source-verified only and cannot be compiled into a native binary"
         ));
     }
+    if let Some(audit_root) = crate::bundle_guard::find_audit_root(entry_path) {
+        if let Err(vios) = crate::bundle_guard::audit_workspace_dir(&audit_root) {
+            return Err(format!(
+                "SecurityRefused (bundle-guard): {}",
+                vios.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ));
+        }
+    }
     let is_shared = detect_is_shared_lib(entry_path, language, kind);
     let stem = entry_path
         .file_stem()
@@ -1070,7 +1085,11 @@ pub fn compile_single_target(
         .map_err(|e| format!("mkdir {}: {e}", target_dir.display()))?;
     let out_file = target_dir.join(target.artifact_filename(stem, is_shared));
 
-    let scratch = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+    let scratch = tempfile::Builder::new()
+        .prefix(".cp-scratch-")
+        .tempdir_in(&target_dir)
+        .or_else(|_| tempfile::tempdir())
+        .map_err(|e| format!("tempdir: {e}"))?;
     let (cmd, compiler_used, zero_llvm_active) = plan_compile_command(
         runner,
         language,
@@ -1255,12 +1274,28 @@ pub fn build_and_verify(
     }
     all_contracts.extend(opts.extra_contracts.clone());
 
+    let all_callee_summaries: BTreeMap<String, CalleeContractSummary> = all_contracts
+        .iter()
+        .map(|ft| {
+            (
+                ft.contract.function.clone(),
+                CalleeContractSummary {
+                    contract: ft.contract.clone(),
+                    param_order: ft.param_order.clone(),
+                    return_type: ft.return_type.clone(),
+                },
+            )
+        })
+        .collect();
+
     // 1. Optional Source Verification (covers all specified functions)
     let mut best_assurance = String::from("V1");
     if opts.verify_source && !all_contracts.is_empty() {
         let mut any_proved = false;
         let mut min_rank = u8::MAX;
         for ftarget in &all_contracts {
+            let mut sibs = all_callee_summaries.clone();
+            sibs.remove(&ftarget.contract.function);
             let ctx = VerifyRequestContext {
                 language: opts.build.language.clone(),
                 entry_file: opts.build.entry_path.clone(),
@@ -1278,6 +1313,7 @@ pub fn build_and_verify(
                 v4_auto: false,
                 x86_lean_pkg_dir: None,
                 binary_artifact: None,
+                callee_contracts: sibs,
                 limits: opts.build.limits.clone(),
             };
             let src_res = AdapterRegistry::verify(runner, &ctx);
@@ -1351,7 +1387,9 @@ pub fn build_and_verify(
                 let mut bin_min_rank = u8::MAX;
                 let mut bin_failed = false;
                 for ftarget in &all_contracts {
-                    let bin_res = verify_binary_b2_smt(
+                    let mut sibs = all_callee_summaries.clone();
+                    sibs.remove(&ftarget.contract.function);
+                    let bin_res = verify_binary_b2_smt_with_callees(
                         runner,
                         &out_file,
                         &ftarget.contract,
@@ -1360,6 +1398,7 @@ pub fn build_and_verify(
                         opts.strict_spec,
                         Some(target),
                         &opts.build.limits,
+                        &sibs,
                     );
                     if bin_res.status != AdapterStatus::Proved {
                         report.errors.push(format!(
@@ -1389,11 +1428,9 @@ pub fn build_and_verify(
                 }
                 let bin_level =
                     cellproof_core::receipt::assurance_from_code(bin_min_rank).unwrap_or("V2");
-                let cur_r = cellproof_core::receipt::assurance_code(&target_assurance).unwrap_or(2);
-                if bin_min_rank > cur_r {
-                    target_assurance = String::from(bin_level);
-                }
+                target_assurance = String::from(bin_level);
             } else {
+                target_assurance = String::from("V1");
                 match verify_binary_b1(
                     &out_file,
                     &BinaryCheckOptions {

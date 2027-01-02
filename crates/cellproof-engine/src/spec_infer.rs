@@ -157,6 +157,7 @@ fn test_contract_qfbv(
         v4_auto: false,
         x86_lean_pkg_dir: None,
         binary_artifact: None,
+        callee_contracts: BTreeMap::new(),
         limits: ic.limits.clone(),
     };
     match verify_source_function_qfbv(ic.src_text, ic.lang, &ctx, &vac, None) {

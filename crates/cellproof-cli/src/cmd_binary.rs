@@ -242,6 +242,7 @@ pub fn run_verify_bin(opts: VerifyBinOpts) -> ExitCode {
 
 /// Run `B1` (structural/hardening/CPRF) or `B1+B2` (when `opts.spec` is set) binary inspection
 /// and return the structured JSON representation.
+#[cfg_attr(not(feature = "mcp"), allow(dead_code))]
 pub fn execute_inspect_bin(opts: &InspectBinOpts) -> Result<serde_json::Value, String> {
     let expected_target = match &opts.target {
         Some(t) => Some(TargetTriple::parse(t).map_err(String::from)?),

@@ -231,6 +231,8 @@ fn mcp_exposes_eight_pinned_tools_blocks_overrides_and_confines_paths() {
         project_root: tmp.path().to_path_buf(),
         lock: lock_path,
         pubkey: pub_path,
+        revoked: None,
+        threshold: None,
         strict_spec: true,
     };
     let list_resp = mcp::handle_mcp_request(
@@ -250,7 +252,8 @@ fn mcp_exposes_eight_pinned_tools_blocks_overrides_and_confines_paths() {
             "proof_check",
             "proof_cegis_diagnose",
             "proof_infer_spec",
-            "proof_inspect_bin"
+            "proof_inspect_bin",
+            "proof_hunt"
         ]
     );
 
@@ -343,6 +346,39 @@ fn mcp_exposes_eight_pinned_tools_blocks_overrides_and_confines_paths() {
         .as_str()
         .unwrap()
         .contains("\"verified_v2\": true"));
+
+    // Read-only `proof_hunt` works inside project_root and refuses path escapes
+    let hunt_resp = mcp::handle_mcp_request(
+        &cfg,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "tools/call",
+            "params": { "name": "proof_hunt", "arguments": { "paths": ["src/ops.py"] } }
+        }),
+    )
+    .unwrap();
+    assert_eq!(hunt_resp["result"]["isError"].as_bool(), Some(false));
+    assert!(hunt_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("\"files_scanned\": 1"));
+
+    let hunt_escape = mcp::handle_mcp_request(
+        &cfg,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "tools/call",
+            "params": { "name": "proof_hunt", "arguments": { "paths": ["../escape.py"] } }
+        }),
+    )
+    .unwrap();
+    assert_eq!(hunt_escape["result"]["isError"].as_bool(), Some(true));
+    assert!(hunt_escape["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("PathEscape"));
 
     let cegis_resp = mcp::handle_mcp_request(
         &cfg,
@@ -1358,6 +1394,9 @@ fn check_suite_runs_offline_across_languages_and_hits_incremental_cache() {
         passphrase_stdin: false,
         allow_partial: false,
         strict_spec: true,
+        changed: false,
+        base: None,
+        cache_dir: None,
         jobs: Some(2),
         format: String::from("text"),
         watch: false,
@@ -1587,6 +1626,9 @@ fn cellos_reference_suite_verifies_in_parallel_emits_sarif_junit_and_passes_stop
         passphrase_stdin: false,
         allow_partial: false,
         strict_spec: true,
+        changed: false,
+        base: None,
+        cache_dir: None,
         jobs: Some(4),
         format: String::from("sarif"),
         watch: false,
@@ -2337,4 +2379,408 @@ fn doctor_cli_reports_healthy_workspace_and_detects_tampered_spec() {
         .checks
         .iter()
         .any(|c| c.id == "spec_guard_lock" && c.status == "fail"));
+}
+
+#[test]
+fn v014_v016_fail_closed_lock_multifn_explain_cegis_and_sandbox() {
+    use cellproof_core::receipt::hex_encode;
+    use cellproof_core::spec_guard::SignedSpecLock;
+    use ed25519_dalek::SigningKey;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let specs = tmp.path().join(".agents/specs");
+    let cfg = tmp.path().join(".cellproof");
+    std::fs::create_dir_all(&specs).unwrap();
+    std::fs::create_dir_all(&cfg).unwrap();
+
+    let spec_a = specs.join("multi.spec.toml");
+    let spec_unpinned = specs.join("rogue.spec.toml");
+    let src_py = tmp.path().join("multi.py");
+    std::fs::write(
+        &src_py,
+        "def inc(x: int) -> int:\n    return x + 1\n\ndef dec(x: int) -> int:\n    return x + 99\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &spec_a,
+        r#"target = "multi"
+language = "python"
+
+[[functions]]
+function = "inc"
+return_type = "int"
+requires = "x >= 0 && x <= 10"
+ensures = "result == x + 1"
+[functions.params]
+x = "int"
+
+[[functions]]
+function = "dec"
+return_type = "int"
+requires = "x >= 1 && x <= 10"
+ensures = "result == x - 1"
+[functions.params]
+x = "int"
+"#,
+    )
+    .unwrap();
+    std::fs::write(&spec_unpinned, "function = \"inc\"\n").unwrap();
+
+    let sk = SigningKey::from_bytes(&[0x91u8; 32]);
+    let pk = sk.verifying_key().to_bytes();
+    let lock = SignedSpecLock::sign_ed25519(
+        std::collections::BTreeMap::from([(
+            String::from(".agents/specs/multi.spec.toml"),
+            sha256_file(&spec_a).unwrap(),
+        )]),
+        &sk,
+    );
+    let lock_path = specs.join("spec.lock");
+    std::fs::write(&lock_path, lock.format()).unwrap();
+
+    // 1. Missing `.cellproof/maintainer.pub` MUST fail closed (`MissingPubKey`)!
+    let err_missing_pk =
+        cmd_lock::verify_lock_file_with_policy(&lock_path, None, None, None, 1, tmp.path())
+            .unwrap_err();
+    assert!(
+        err_missing_pk.contains("MissingPubKey"),
+        "expected MissingPubKey, got: {err_missing_pk}"
+    );
+
+    // Install maintainer.pub -> pinned spec passes, unpinned spec fails with UnpinnedSpec!
+    std::fs::write(cfg.join("maintainer.pub"), format!("{}\n", hex_encode(&pk))).unwrap();
+    assert!(cmd_lock::enforce_workspace_lock_policy(
+        tmp.path(),
+        Some(&lock_path),
+        None,
+        None,
+        None,
+        &[spec_a.as_path()],
+    )
+    .is_ok());
+    let err_unpinned = cmd_lock::enforce_workspace_lock_policy(
+        tmp.path(),
+        Some(&lock_path),
+        None,
+        None,
+        None,
+        &[spec_unpinned.as_path()],
+    )
+    .unwrap_err();
+    assert!(
+        err_unpinned.contains("UnpinnedSpec"),
+        "expected UnpinnedSpec, got: {err_unpinned}"
+    );
+
+    // 2. Multi-function `explain-spec` returns all functions and respects `--fn` filter
+    let mock = MockRunner::new(Vec::<String>::new(), vec![]);
+    let ex_all = cmd_explain::explain_spec_with_runner(&mock, &spec_a, 2).unwrap();
+    assert_eq!(ex_all.functions.len(), 2);
+    assert_eq!(ex_all.functions[0].function, "inc");
+    assert_eq!(ex_all.functions[1].function, "dec");
+    let ex_one =
+        cmd_explain::explain_spec_with_runner_filtered(&mock, &spec_a, Some("dec"), 2).unwrap();
+    assert_eq!(ex_one.functions.len(), 1);
+    assert_eq!(ex_one.function, "dec");
+
+    // 3. Multi-function `cegis diagnose` catches bug in SECOND function `dec` even though `inc` passes!
+    let pkt = cmd_cegis::execute_cegis_diagnose_with_runner_in_root(
+        &mock,
+        &cmd_cegis::CegisDiagnoseCliOpts {
+            entry: src_py,
+            spec: spec_a.clone(),
+            binary: None,
+            lock: Some(lock_path.clone()),
+            pubkey: None,
+            lang: Some(String::from("python")),
+            function: None,
+            strict_spec: false,
+            iteration: 1,
+            max_iters: 3,
+            json: true,
+        },
+        tmp.path(),
+    )
+    .unwrap();
+    assert_eq!(
+        pkt.status,
+        cellproof_engine::cegis::CegisFailureClass::Counterexample
+    );
+    assert_eq!(pkt.function, "dec");
+
+    // 4. `cellproof sandbox`: clean command passes; command tampering protected file fails closed!
+    let clean_rep = cmd_sandbox::execute_sandbox(&cmd_sandbox::SandboxCliOpts {
+        root: tmp.path().to_path_buf(),
+        strict: false,
+        json: true,
+        command: vec![String::from("true")],
+    })
+    .unwrap();
+    assert!(
+        clean_rep.ok && clean_rep.violation.is_none(),
+        "{clean_rep:?}"
+    );
+
+    // Attempt to create a rogue file inside `.agents/specs` under sandbox
+    let rogue_cmd = if cfg!(windows) {
+        vec![
+            String::from("cmd"),
+            String::from("/C"),
+            String::from("echo pwn > .agents\\specs\\injected.spec.toml"),
+        ]
+    } else {
+        vec![
+            String::from("sh"),
+            String::from("-c"),
+            String::from("echo pwn > .agents/specs/injected.spec.toml"),
+        ]
+    };
+    let tamper_rep = cmd_sandbox::execute_sandbox(&cmd_sandbox::SandboxCliOpts {
+        root: tmp.path().to_path_buf(),
+        strict: false,
+        json: true,
+        command: rogue_cmd,
+    })
+    .unwrap();
+    // Either OS bwrap/sandbox-exec blocked the write (exit != 0, ok == false) OR post-run attestation flagged ProtectedPathMutated!
+    assert!(
+        !tamper_rep.ok || tamper_rep.violation.is_some(),
+        "sandbox must block or catch mutation under .agents/specs: {tamper_rep:?}"
+    );
+}
+
+#[test]
+fn check_changed_git_diff_and_shared_proof_cache_work_fail_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache_tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join(".agents/specs")).unwrap();
+
+    std::fs::write(
+        root.join("src/a.py"),
+        "def inc_a(x: int) -> int:\n    return x + 1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/b.py"),
+        "def inc_b(x: int) -> int:\n    return x + 2\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join(".agents/specs/a.spec.toml"),
+        "target = \"a\"\nlanguage = \"python\"\nentry = \"src/a.py\"\nfunction = \"inc_a\"\nreturn_type = \"int\"\nrequires = \"x >= 0 && x <= 100\"\nensures = \"result == x + 1\"\n\n[params]\nx = \"int\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join(".agents/specs/b.spec.toml"),
+        "target = \"b\"\nlanguage = \"python\"\nentry = \"src/b.py\"\nfunction = \"inc_b\"\nreturn_type = \"int\"\nrequires = \"x >= 0 && x <= 100\"\nensures = \"result == x + 2\"\n\n[params]\nx = \"int\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("cellproof.toml"),
+        "[workspace]\nname = \"cas-changed-test\"\nrequire = \"V2\"\nstrict_spec = true\n\n[[target]]\nname = \"a\"\nentry = \"src/a.py\"\nspec = \".agents/specs/a.spec.toml\"\nlanguage = \"python\"\n\n[[target]]\nname = \"b\"\nentry = \"src/b.py\"\nspec = \".agents/specs/b.spec.toml\"\nlanguage = \"python\"\n",
+    )
+    .unwrap();
+
+    let mock = MockRunner::new(Vec::<String>::new(), vec![]);
+    let base_opts = cmd_check::CheckCliOpts {
+        manifest: None,
+        root: root.to_path_buf(),
+        require: None,
+        force: false,
+        sign: false,
+        key: None,
+        passphrase_env: None,
+        passphrase_stdin: false,
+        allow_partial: false,
+        strict_spec: true,
+        changed: false,
+        base: None,
+        cache_dir: Some(cache_tmp.path().to_path_buf()),
+        jobs: Some(2),
+        format: String::from("json"),
+        watch: false,
+        poll_ms: 100,
+        max_cycles: None,
+        json: true,
+    };
+
+    // 1. Cold run populates shared CAS proof cache
+    let rep1 = cmd_check::execute_check_with_runner(&mock, &base_opts, None).unwrap();
+    assert!(rep1.ok, "cold run failed: {:?}", rep1.targets);
+    assert_eq!(rep1.cached_targets, 0);
+
+    // 2. Delete local receipts; shared CAS cache restores BOTH targets cleanly (< 1 ms)
+    std::fs::remove_dir_all(root.join(".agents/receipts")).unwrap();
+    let rep_cas = cmd_check::execute_check_with_runner(&mock, &base_opts, None).unwrap();
+    assert!(rep_cas.ok, "CAS restore failed: {:?}", rep_cas.targets);
+    assert_eq!(rep_cas.cached_targets, 2);
+    assert!(
+        rep_cas.targets[0].detail.contains("shared proof-cache hit"),
+        "{}",
+        rep_cas.targets[0].detail
+    );
+
+    // 3. Initialize git repo, commit workspace + receipts, modify only `src/a.py`
+    let git_ok = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["init", "-q"])
+        .status()
+        .is_ok_and(|s| s.success());
+    if git_ok {
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["config", "user.email", "ci@cellproof.local"])
+            .status();
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["config", "user.name", "CellProof CI"])
+            .status();
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["add", "."])
+            .status();
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["commit", "-q", "-m", "initial"])
+            .status();
+
+        // Modify only `src/a.py` (still satisfies `result == x + 1`), run `--changed --force`:
+        // target `a` MUST re-verify (`cached == false`), unaffected target `b` MUST stay cached!
+        std::fs::write(
+            root.join("src/a.py"),
+            "def inc_a(x: int) -> int:\n    y = x + 1\n    return y\n",
+        )
+        .unwrap();
+        let changed_opts = cmd_check::CheckCliOpts {
+            force: true,
+            changed: true,
+            base: Some(String::from("HEAD")),
+            cache_dir: None,
+            ..base_opts
+        };
+        let rep_ch = cmd_check::execute_check_with_runner(&mock, &changed_opts, None).unwrap();
+        assert!(rep_ch.ok, "changed run failed: {:?}", rep_ch.targets);
+        assert_eq!(rep_ch.targets[0].name, "a");
+        assert!(
+            !rep_ch.targets[0].cached,
+            "modified target a must re-verify"
+        );
+        assert_eq!(rep_ch.targets[1].name, "b");
+        assert!(
+            rep_ch.targets[1].cached,
+            "unchanged target b must stay cached"
+        );
+
+        // 4. Reject git option-injection `--base -bad`
+        let bad_base_opts = cmd_check::CheckCliOpts {
+            base: Some(String::from("--output=/tmp/pwn")),
+            ..changed_opts
+        };
+        assert!(
+            cmd_check::execute_check_with_runner(&mock, &bad_base_opts, None).is_err(),
+            "flag-like --base must be rejected"
+        );
+    }
+}
+
+#[test]
+fn cli_hunt_and_fuzz_end_to_end_sarif_and_v1_cap() {
+    use cellproof_engine::bug_hunt::render_hunt_sarif;
+    use cellproof_engine::source_fuzz::FuzzVerdict;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let rs_file = tmp.path().join("demo.rs");
+    std::fs::write(
+        &rs_file,
+        concat!(
+            "pub fn safe_double(x: u32) -> u64 {\n",
+            "    (x as u64) * 2\n",
+            "}\n",
+            "pub fn buggy_div(a: u64, b: u64) -> u64 {\n",
+            "    a / b\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+
+    // 1. `cellproof hunt`: finds `buggy_div` at exact line 5, proves `safe_double`, emits SARIF 2.1.0
+    let hunt_rep = cmd_hunt::execute_hunt(&cmd_hunt::HuntCliOpts {
+        paths: vec![rs_file],
+        lang: None,
+        function: None,
+        unwind: 16,
+        timeout_ms: 8_000,
+        jobs: Some(1),
+        format: String::from("sarif"),
+        json: false,
+    })
+    .unwrap();
+    assert!(!hunt_rep.ok);
+    assert_eq!(hunt_rep.verified_safe, 1);
+    assert_eq!(hunt_rep.bugs_found, 1);
+    assert_eq!(hunt_rep.findings[0].function, "buggy_div");
+    assert_eq!(hunt_rep.findings[0].line, 5);
+    assert_eq!(hunt_rep.findings[0].bug_class, "DivisionByZero");
+
+    let sarif: serde_json::Value = serde_json::from_str(&render_hunt_sarif(&hunt_rep)).unwrap();
+    assert_eq!(sarif["version"].as_str(), Some("2.1.0"));
+    assert_eq!(sarif["runs"][0]["results"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["region"]["startLine"]
+            .as_u64(),
+        Some(5)
+    );
+
+    // 2. `cellproof fuzz`: Python spec-guided fuzzing passes strictly at `V1` (NEVER `V2+`),
+    //    and catches postcondition violations at `V0`.
+    let py_ok = tmp.path().join("ok_math.py");
+    std::fs::write(&py_ok, "def add1(x: int) -> int:\n    return x + 1\n").unwrap();
+    let py_spec = tmp.path().join("ok_math.spec.toml");
+    std::fs::write(
+        &py_spec,
+        "target = \"ok_math\"\nlanguage = \"python\"\nfunction = \"add1\"\nreturn_type = \"int\"\nrequires = \"x >= 0 && x <= 1000\"\nensures = \"result == x + 1\"\n[params]\nx = \"int\"\n",
+    )
+    .unwrap();
+    let fuzz_ok = cmd_fuzz::execute_fuzz(&cmd_fuzz::FuzzCliOpts {
+        entry: py_ok,
+        spec: Some(py_spec.clone()),
+        function: Some(String::from("add1")),
+        lang: Some(String::from("python")),
+        runs: 100,
+        seed: 0xce11_0020,
+        sanitizer: String::from("auto"),
+        json: true,
+    })
+    .unwrap();
+    if fuzz_ok.verdict != FuzzVerdict::SkippedToolUnavailable {
+        assert!(fuzz_ok.ok);
+        assert_eq!(fuzz_ok.assurance_level, "V1");
+        assert_eq!(fuzz_ok.verdict, FuzzVerdict::DynamicPassed);
+    }
+
+    let py_bad = tmp.path().join("bad_math.py");
+    std::fs::write(&py_bad, "def add1(x: int) -> int:\n    return x + 2\n").unwrap();
+    let fuzz_bad = cmd_fuzz::execute_fuzz(&cmd_fuzz::FuzzCliOpts {
+        entry: py_bad,
+        spec: Some(py_spec),
+        function: Some(String::from("add1")),
+        lang: Some(String::from("python")),
+        runs: 50,
+        seed: 0xce11_0020,
+        sanitizer: String::from("auto"),
+        json: true,
+    })
+    .unwrap();
+    if fuzz_bad.verdict != FuzzVerdict::SkippedToolUnavailable {
+        assert!(!fuzz_bad.ok);
+        assert_eq!(fuzz_bad.assurance_level, "V0");
+        assert_eq!(fuzz_bad.verdict, FuzzVerdict::Counterexample);
+    }
 }

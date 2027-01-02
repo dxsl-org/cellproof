@@ -574,9 +574,21 @@ pub fn verify_lock_file_with_policy(
                 "InvalidSpecLockSignature: OpenSSH signature rejected",
             ));
         }
-    } else if let Some(pk_path) = pubkey_path {
-        let trusted = read_trusted_pubkeys(pk_path)?;
-        let revoked = read_revoked_pubkeys(revoked_path, Some(pk_path), root)?;
+    } else {
+        let default_pk = root.join(".cellproof/maintainer.pub");
+        let resolved_pk = match pubkey_path {
+            Some(p) => p,
+            None if default_pk.is_file() => default_pk.as_path(),
+            None => {
+                return Err(format!(
+                    "MissingPubKey: cannot verify {} without --pubkey, --ssh-allowed-signers, or {}",
+                    lock_path.display(),
+                    default_pk.display()
+                ));
+            }
+        };
+        let trusted = read_trusted_pubkeys(resolved_pk)?;
+        let revoked = read_revoked_pubkeys(revoked_path, Some(resolved_pk), root)?;
         let parsed =
             SignedSpecLock::parse(&text).map_err(|e| format!("MalformedSpecLock: {e:?}"))?;
         let policy = KeyPolicy {
@@ -617,6 +629,115 @@ pub fn verify_lock_file_with_policy(
         }
     }
     Ok(entries)
+}
+
+/// Verify that every spec in `required_specs` is pinned by path and live SHA-256 inside `entries`.
+pub fn ensure_specs_pinned_in_lock(
+    root: &Path,
+    lock_path: &Path,
+    entries: &BTreeMap<String, String>,
+    required_specs: &[&Path],
+) -> Result<(), String> {
+    for &spec_p in required_specs {
+        let live_sha = cellproof_engine::freshness::sha256_file(spec_p)
+            .map_err(|e| format!("MissingSpec: cannot hash {}: {e}", spec_p.display()))?;
+        let norm_spec = crate::cmd_gate::normalize_rel_to_root(&spec_p.to_string_lossy(), root);
+        let pinned = entries.iter().any(|(locked_spec, locked_sha)| {
+            locked_sha.eq_ignore_ascii_case(&live_sha)
+                && crate::cmd_gate::spec_paths_match(
+                    &norm_spec,
+                    &crate::cmd_gate::normalize_rel_to_root(locked_spec, root),
+                )
+        });
+        if !pinned {
+            return Err(format!(
+                "UnpinnedSpec: '{}' ({live_sha}) is not pinned in signed {}",
+                spec_p.display(),
+                lock_path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn path_is_inside_root(path: &Path, root: &Path) -> bool {
+    if let (Ok(cp), Ok(cr)) = (std::fs::canonicalize(path), std::fs::canonicalize(root)) {
+        return cp.starts_with(&cr);
+    }
+    path.is_relative()
+}
+
+/// Unified workspace lock-policy enforcer:
+/// - Reads optional `cellproof.toml` defaults (`lock`, `pubkey`, `revoked`, `threshold`) under `root`.
+/// - Enforces signed `spec.lock` whenever `explicit_lock` is given OR a workspace `spec.lock` is
+///   present and `required_specs` live inside `root`.
+/// - Verifies every spec in `required_specs` is pinned in `spec.lock` (`UnpinnedSpec` on mismatch).
+pub fn enforce_workspace_lock_policy(
+    root: &Path,
+    explicit_lock: Option<&Path>,
+    explicit_pubkey: Option<&Path>,
+    explicit_revoked: Option<&Path>,
+    explicit_threshold: Option<usize>,
+    required_specs: &[&Path],
+) -> Result<Option<BTreeMap<String, String>>, String> {
+    let manifest_val = std::fs::read_to_string(root.join("cellproof.toml"))
+        .ok()
+        .and_then(|s| toml::from_str::<toml::Value>(&s).ok());
+    let ws = manifest_val.as_ref().and_then(|v| v.get("workspace"));
+    let resolve_ws_path = |key: &str| -> Option<PathBuf> {
+        let s = ws?.get(key)?.as_str()?;
+        let p = Path::new(s);
+        Some(if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            root.join(p)
+        })
+    };
+    let ws_threshold = ws
+        .and_then(|w| w.get("threshold"))
+        .and_then(toml::Value::as_integer)
+        .and_then(|n| usize::try_from(n).ok());
+
+    let specs_in_root =
+        required_specs.is_empty() || required_specs.iter().any(|p| path_is_inside_root(p, root));
+
+    let active_lock: Option<PathBuf> = if let Some(lp) = explicit_lock {
+        Some(lp.to_path_buf())
+    } else if specs_in_root {
+        resolve_ws_path("lock").or_else(|| {
+            let def = root.join(".agents/specs/spec.lock");
+            def.is_file().then_some(def)
+        })
+    } else {
+        None
+    };
+
+    let Some(lock_path) = active_lock else {
+        return Ok(None);
+    };
+
+    let active_pubkey: Option<PathBuf> = explicit_pubkey
+        .map(PathBuf::from)
+        .or_else(|| resolve_ws_path("pubkey"))
+        .or_else(|| {
+            let def = root.join(".cellproof/maintainer.pub");
+            def.is_file().then_some(def)
+        });
+    let active_revoked: Option<PathBuf> = explicit_revoked
+        .map(PathBuf::from)
+        .or_else(|| resolve_ws_path("revoked"));
+    let active_threshold = explicit_threshold.or(ws_threshold).unwrap_or(1).max(1);
+
+    let entries = verify_lock_file_with_policy(
+        &lock_path,
+        active_pubkey.as_deref(),
+        None,
+        active_revoked.as_deref(),
+        active_threshold,
+        root,
+    )?;
+    ensure_specs_pinned_in_lock(root, &lock_path, &entries, required_specs)?;
+    Ok(Some(entries))
 }
 
 /// Fail-closed verification of `spec.lock` signature (Ed25519 or OpenSSH) and live disk digests,

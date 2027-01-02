@@ -86,6 +86,13 @@ impl AdapterVerifyResult {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CalleeContractSummary {
+    pub contract: ContractSpec,
+    pub param_order: Vec<String>,
+    pub return_type: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct VerifyRequestContext {
     pub language: String,
@@ -104,6 +111,7 @@ pub struct VerifyRequestContext {
     pub v4_auto: bool,
     pub x86_lean_pkg_dir: Option<PathBuf>,
     pub binary_artifact: Option<PathBuf>,
+    pub callee_contracts: BTreeMap<String, CalleeContractSummary>,
     pub limits: RunnerLimits,
 }
 
@@ -119,8 +127,8 @@ pub struct AdapterRegistry;
 
 impl AdapterRegistry {
     pub fn verify(runner: &dyn CommandRunner, ctx: &VerifyRequestContext) -> AdapterVerifyResult {
-        if let Some(parent) = ctx.entry_file.parent() {
-            if let Err(vios) = crate::bundle_guard::audit_workspace_dir(parent) {
+        if let Some(audit_root) = crate::bundle_guard::find_audit_root(&ctx.entry_file) {
+            if let Err(vios) = crate::bundle_guard::audit_workspace_dir(&audit_root) {
                 return AdapterVerifyResult::blocked(
                     AdapterStatus::SecurityRefused,
                     "bundle-guard",

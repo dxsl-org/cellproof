@@ -239,18 +239,41 @@ pub fn evaluate_doctor(root: &Path) -> DoctorReport {
         });
     }
 
-    // 4. Agent & Git Spec-Guard hooks
+    // 4. Agent & Git Spec-Guard hooks (aligned with `cellproof agent install`)
     let mut installed_hooks = Vec::new();
-    for (label, rel) in [
-        ("git-pre-commit", ".git/hooks/pre-commit"),
-        ("claude", ".claude/settings.json"),
-        ("cursor", ".cursor/hooks.json"),
-        ("omy", ".omy/hooks.json"),
-        ("opencode", ".opencode/plugins/cellproof-spec-guard.js"),
-        ("cellos", ".cellproof/cellos-spec-guard.toml"),
-    ] {
-        if root.join(rel).is_file() {
-            installed_hooks.push(label);
+    let hook_groups: &[(&str, &[&str])] = &[
+        ("git-pre-commit", &[".git/hooks/pre-commit"]),
+        ("haily", &[".agents/hooks/haily-hooks.json"]),
+        (
+            "claude",
+            &[
+                ".claude/settings.json",
+                ".claude/hooks/cellproof-settings.json",
+            ],
+        ),
+        (
+            "cursor",
+            &[".cursor/hooks.json", ".cursor/rules/cellproof.mdc"],
+        ),
+        ("omy", &[".omy/hooks/cellproof.json", ".omy/hooks.json"]),
+        (
+            "opencode",
+            &[
+                ".opencode/hooks/cellproof.json",
+                ".opencode/plugins/cellproof-spec-guard.js",
+            ],
+        ),
+        (
+            "cellos",
+            &[
+                ".cellproof/cellos.toml",
+                ".cellproof/cellos-spec-guard.toml",
+            ],
+        ),
+    ];
+    for (label, candidates) in hook_groups {
+        if candidates.iter().any(|rel| root.join(rel).is_file()) {
+            installed_hooks.push(*label);
         }
     }
     if installed_hooks.is_empty() {

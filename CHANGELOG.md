@@ -3,6 +3,96 @@
 All notable changes to **CellProof** (`cellproof-core`, `cellproof-engine`, `cellproof`) are
 documented in this file.
 
+## [0.20.0] — Source-Layer Phase 3 (Hybrid Dynamic Spec-Guided Property Fuzzer + `ASAN`/`UBSAN`)
+
+### Dynamic Bug Discovery Beyond the Static Subset (`source_fuzz.rs`, `cmd_fuzz.rs`)
+- **Hybrid Dynamic Spec-Guided Property Fuzzer (`cellproof fuzz <entry> [--spec <spec.toml>] [--fn <name>] [--runs N] [--seed S] [--sanitizer auto|address,undefined|none] [--json]`):**
+  - Covers real-world functions using heap allocation (`Vec<T>`, `String`, `malloc`/`free`), deep loops, or C/C++ raw pointers outside the static `source_qfbv` subset across **C**, **C++**, **Rust**, **Zig**, and **Python**.
+  - Extracts boundary witnesses from `.spec.toml` via `explain_spec_witnesses_qfbv` to seed edge-case inputs alongside deterministic SplitMix64 fuzzing, checks `requires`/`ensures` dynamically, and runs C/C++ drivers under live `-fsanitize=address,undefined -fno-sanitize-recover=all -fno-inline` (volatile return sinks prevent DCE from masking pure-function bugs), Rust under `rustc -C overflow-checks=on` + `catch_unwind`, Zig under `zig run -OReleaseSafe`, and Python under `python3`.
+  - **Fail-Closed TCB Boundary:** Dynamic fuzzing is probabilistic and **NEVER** grants `V2`, `V3`, or `V4` — clean runs emit strictly `V1` (`DynamicPassed`); any crash, panic, AddressSanitizer/UBSan violation, or postcondition failure emits `V0` (`Counterexample`) with reproducing inputs and captured sanitizer diagnostics.
+
+## [0.19.0] — Source-Layer Phase 2 (Bounded Slices, Control-Flow, Local Structs/`impl`, Tuples & Std Intrinsics)
+
+### Application-Level Language Coverage (`vacuity_ast.rs`, `qfbv_solver.rs`, `source_qfbv`)
+- **Symbolic Bounded Slices (`Spec Language v2.1`):**
+  - Added `CompositeType::BoundedSlice { elem, max_len, mutable }` (`DEFAULT_SPEC_SLICE_MAX_LEN = 8`) parsing Rust `&[T]`/`&mut [T]`/`[T; <= N]`, Zig `[]const T`/`[]T`, Python `list[T]`, and TypeScript `T[]`/`readonly T[]`, with symbolic `len(s)` (`0 <= s.len <= max_len`), subslicing (`s[a..b]`/`s[a:b]` with bounds & ordering traps), `.is_empty()`, `.first()`, `.last()`, and `.get(i)`.
+- **Expanded Control Flow & Local Types (`source_qfbv`):**
+  - Added loop `break`, `continue`, `loop { ... }`, `for x in slice` iteration, automatic module-local `struct` discovery + Rust `impl StructName { ... }` method dispatch (`&self`/`&mut self`), and tuple destructuring (`let (a, b) = ...`, Python tuple unpacking).
+- **Standard Arithmetic, Bitwise & `Option`/`Result` Intrinsics:**
+  - Modeled Rust `.checked_*`, `.overflowing_*`, `.saturating_mul`, `.clamp`, `.count_ones`, `.leading_zeros`, `.trailing_zeros`, `.is_power_of_two`, `.swap_bytes`, `.rotate_left`/`.rotate_right`, `.expect`, `.unwrap_or_default`, `.ok`, Zig `@addWithOverflow`/`@subWithOverflow`/`@mulWithOverflow`/`@clz`/`@ctz`/`@popCount`/`@min`/`@max`, and C `__builtin_clz*`/`__builtin_ctz*`/`__builtin_popcount*`.
+
+## [0.18.0] — Source-Layer Phase 1 (Zero-Spec Symbolic Bug Hunter `cellproof hunt`, Exact Line Attribution & Explicit Panics)
+
+### Zero-Spec Bug Detection & Exact Source Attribution (`bug_hunt.rs`, `cmd_hunt.rs`, `source_qfbv`, `mcp.rs`)
+- **Zero-Spec Symbolic Bug Hunter (`cellproof hunt [paths...] [--lang] [--fn] [--unwind] [-j] [--format text|json|sarif]`):**
+  - Recursively scans Rust, Zig, C, C++, Python, and TypeScript sources **without requiring any `.spec.toml`** and classifies each function via 2-stage incremental `solve_with_assumptions` + `#![no_std]` RUP UNSAT proof checking into `VerifiedSafe`, `BugFound` (concrete crashing inputs, 0% false positives), `UnwindInconclusive`, or `SkippedUnsupported`, with native SARIF 2.1.0 output for GitHub Code Scanning.
+- **Exact Source-Line Counterexample Attribution & Explicit Panic Modeling:**
+  - Added parallel line tracking (`lex_code` -> `Stmt::Line(u32)`) and per-site `SafetySite` classification (`DivisionByZero`, `ArithmeticOverflow`, `IndexOutOfBounds`, `ShiftOverflow`, `UnwrapOnNoneOrErr`, `ExplicitPanicOrAssert`, `SliceBoundsError`) pinning every counterexample to the exact failing source line.
+  - Modeled explicit panics/traps (`panic!`, `unreachable!`, `todo!`, `.expect(...)`, Zig `@panic`/`unreachable`, C `abort()`, Python `raise`, TypeScript `throw`).
+- **Read-Only MCP Tool `proof_hunt` (`mcp.rs`):**
+  - Added host-pinned, path-confined (`resolve_confined_path`, `MAX_MCP_SCAN_FILES`) read-only `proof_hunt` tool (9 pinned MCP tools total).
+
+## [0.17.0] — Phase 15 (Pre-1.0 LTS Readiness: Zero-Dep LSP, Git-Diff `--changed` + Shared Proof Cache, Inductive Loop Invariants, DRAT Export & Supply-Chain Attestation)
+
+### Developer Experience & Incremental Scale
+- **Zero-Dependency Pure Safe-Rust Language Server (`cellproof lsp`, `cmd_lsp.rs`):**
+  - Added LSP 3.17 stdio server (`Content-Length` framed with strict 8 MiB payload ceilings, 0 new dependencies) supporting `initialize`, `didOpen`/`didChange`/`didSave`/`didClose`, `hover`, `shutdown`, and `exit`.
+  - Emits `< 1 ms` live `textDocument/publishDiagnostics` for source files (Anti-Cheat Layer-1 + Verifiable Subset findings) and `.spec.toml` files (TOML/predicate syntax, vacuity, `WeakSpec`, and `spec.lock` drift) plus Markdown contract/receipt `hover` cards.
+- **Git-Diff Incremental `check --changed [--base <rev>]` & Content-Addressed Proof Cache (`--cache-dir` / `CELLPROOF_CACHE_DIR`):**
+  - `--changed` (and optional `--base <rev>`, rejecting flag-injection refs starting with `-`) filters workspace targets via transitive `discover_source_closure` + spec intersections with global trust-root invalidation (`cellproof.toml`, `spec.lock`, `.cellproof/*`), failing closed if an unaffected target lacks a fresh receipt.
+  - Shared CAS proof cache (`CELLPROOF-PROOF-CACHE-V1\0`) restores validated `ProofReceipt`s across monorepo/CI checkouts in `< 1 ms` after re-checking `verify_receipt_freshness` against live workspace files.
+
+### Soundness, Proof Portability & Supply-Chain Hardening
+- **Total-Correctness Inductive Loop Invariants (`source_qfbv`):**
+  - Added `loop_invariant(...)` / `loop_invariant!(...)` / `invariant!(...)` and `loop_decreases(...)` / `decreases!(...)` across Rust, Zig, C, C++, Python, and TypeScript for unbounded `while` loop verification at `V2`.
+  - Uses independent `step_havoc_env` and `!safety_fail`-guarded `exit_havoc_env` states with mandatory verified 134-bit decreasing measures so non-terminating loops cannot mask failures or restrict input parameters.
+- **Canonical DIMACS CNF / DRAT Export & `#![no_std]` Importer (`cellproof_core::rup`):**
+  - Added `RupCertificate::to_dimacs_cnf`, `to_drat_text`, and `from_dimacs_and_drat` (skipping `d ... 0` deletion hints and enforcing pre-allocation ceilings) so every `cellproof-qfbv-cdcl+rup` UNSAT proof can be audited by external checkers (`drat-trim`, `cake_lpr`).
+- **Expanded 4th Differential Fuzzing Harness (`diff_fuzz.rs`):**
+  - Added `run_contract_and_isa_flags_differential_fuzz` cross-checking dynamic-width contract lowering vs `vacuity_ast::eval_expr` + DIMACS/DRAT RUP round-trips, `x86_64`/`aarch64` carry & signed-overflow flags + `MulWide` against 128-bit reference arithmetic and universal `B2` (`V3` + RUP), and inductive loop soundness/refutation.
+- **Container Scratch Fix, Supply-Chain CI, Static Musl Releases & Canonical Architecture Docs:**
+  - Moved `compile_single_target` scratch/Cargo `--target-dir` into `out_dir` (auto-cleaned) and mapped `extra_env` paths in `ContainerRunner::run` into `/work`.
+  - Added `cargo-deny` `supply-chain` job to `.github/workflows/ci.yml`, static `x86_64`/`aarch64` Linux musl targets + `actions/attest-build-provenance@v2` SLSA attestation to `.github/workflows/release.yml`, and published canonical [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) alongside updated [docs/SPECIFICATION_V1.md](docs/SPECIFICATION_V1.md) and [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
+
+## [0.16.0] — Phase 14 (Modular Summaries, OS Spec-Guard Sandbox, `#![no_std]` DWARF & Tri-Arch Lean V4 Parity)
+
+### Modular Inter-Procedural Verification & Diagnostics
+- **Modular Call Summaries (`source_qfbv`, `binary_verify`, `adapters`):**
+  - Added `CalleeContractSummary` and `VerifyRequestContext::callee_contracts`, automatically populated from sibling `[[functions]]` across `verify`, `build`, `check`, `cegis`, and `daemon`.
+  - Both `source_qfbv` (`V2`) and `binary_verify` (`V3`, Z3 136-bit SMT-LIB2 + built-in `BvSolver`) abstract non-recursive callees in `O(1)` by asserting callee `requires` at each call site, havocking caller-saved registers, and assuming `path ==> callee.ensures` (preventing unsound self/cyclic summaries).
+- **OS-Level Spec-Guard Sandbox (`cellproof sandbox`):**
+  - Added pure Safe-Rust `cellproof sandbox [--root <dir>] [--strict] [--json] -- <cmd...>` enforcing read-only protected trust-root mounts via Linux `bwrap` or macOS `sandbox-exec`, with `--strict` fail-closed mode, temporary read-only fallback, and mandatory pre/post SHA-256 protected-path + `spec.lock` attestation (exit `2` on mutation).
+- **Pure `#![no_std]` DWARF `.debug_line` Source-Line Mapper (`cellproof_core::binary::dwarf`):**
+  - Implemented 0-dependency DWARF v2–v5 `.debug_line` / `__debug_line` parsing for ELF64, PE32+, and Mach-O 64 (`resolve_binary_addr_line`, `resolve_debug_line_addr`), populating exact `(file, line)` locations on `B2` binary counterexamples.
+- **Tri-Arch Lean 4 `V4` Parity (`CellProofArm64`, `CellProofRiscv64`, `lifters.rs`):**
+  - Extended `CellProofArm64` and `CellProofRiscv64` with `entryState`, abstract `stack`/`memBase`/`memSlice`, `fetchByte`, `pushReg`/`popReg`/`loadByteChecked`, `.ret` stack-emptiness checks, and ARM64 `addFlags`/`adds*`/`subs*`/`cmn*` decoding.
+- **Multi-Function CLI, Freshness & Toolchain Hardening:**
+  - `cegis diagnose`/`run` verify all `[[functions]]` entries; `explain-spec` supports `--fn` filtering and `functions[]` output; `check`/`build` extract ABI `param_order` from source.
+  - `freshness.rs` resolves Rust `#[path = "..."]`/`include!`, TypeScript relative `import`/`export`, and Lean `import Mod.Sub` local dependencies.
+  - `ContainerRunner` caches container `command -v` probes, maps exit `127` to `ToolUnavailable`, and passes `--user uid:gid` on Unix (0 `unsafe`).
+  - Hardened `docker/Dockerfile.{zero-llvm,toolchains}` (HTTPS QBE clone, `v0.16.0`) and GitHub Actions workflows (least-privilege `permissions`, `--require-hardening` release self-audit, CI `doctor` + `sandbox` smoke checks).
+
+## [0.15.0] — Phase 13 (Mathematical & ISA Soundness Closure)
+
+### Solver, Language Semantics & `B2` Machine-Code Soundness
+- **Dynamic Arbitrary-Width Contract Math & Exact 132-Bit `source_qfbv` (`qfbv_solver.rs`, `source_qfbv`):**
+  - Fixed `shift_overflow_mask` width truncation, added `bv_const_i128`, and unified dynamic-width `lower_contract_expr_dyn` (up to 256-bit signed exact widening + RUP UNSAT verification in vacuity/weak-spec checks).
+  - Raised `source_qfbv` `MATH_WIDTH` to 132 with exact widened `checked_mul` overflow tracking, C/C++ `< 32`-bit integer promotion to `i32`, and shift-count bounds safety checks (`Rust`/`Zig`/`C`/`C++`).
+  - Added `floor_div` / `floor_mod` across `vacuity_ast`, `vacuity_smt`, `qfbv_solver`, `binary_verify`, and Lean `V4` `auto_driver`; fixed SMT-LIB2 `/` and `%` to truncated-toward-zero semantics.
+- **`B2` Binary Verifier & `ET_REL` Hardening (`binary/elf64.rs`, `binary_verify`):**
+  - Refused `ET_REL` symbols with unapplied relocations (`UnrelocatedObject`).
+  - Implemented exact `FlagOp::{Sub, AddX86, AddArm64, Logic}` carry/overflow semantics, `MulWide`/`BvNode::MulHi`, `#DE` divide trap checks, non-REX high-byte refusal + `MovLow8`, `SymMemory` read/write bounds + large `.rodata` protection, top-level `Ret` stack/return-address checks, raw-pointer multi-pointer aliasing refusal, and 136-bit Z3 + dynamic `BvSolver` contract lowering.
+  - Removed unsound `isa-boundary-sim` auto-`Proved` fallback and stopped `MAX(source, binary)` assurance inflation in `compiler.rs`/`cmd_verify.rs`.
+- **Lean `V4` & External Adapter Fail-Closed Closure:**
+  - Upgraded `auto_driver.rs` to exact `BitVec 132` contract math + sub-64 ABI input guards; Mode B and `zig_zean` refuse trivial `: True` or unbound theorems; `c_cn` keeps `.spec.toml` authoritative; `ts_pure_smt` checks exact function boundaries & `SafeInt53` return bounds; `Verus`/`Kani`/`ESBMC`/`CrossHair` fail closed if contract harness synthesis fails, and `KaniAdapter` runs full subset/vacuity/weak-spec gates.
+
+## [0.14.0] — Phase 12 (Security & Trust-Chain Closure)
+
+### Cryptographic, Trust-Root, MCP & Daemon Hardening
+- **Tier-1 `rup.rs` & `pce.rs` Hardening:** Added pre-allocation ceilings (`MAX_RUP_VARS`, `MAX_RUP_CLAUSES`), rejected conflicting dual trailer + embedded `CPRF v2` attestations (`AmbiguousPceAttestation`), and hardened PE32+ (`DataDirectory`, non-exec `.cprf`, OOB sections) and Mach-O 64 (segment metadata, non-exec `__cellproof*`, `LC_MAIN`/`LC_LOAD_DYLIB*`) image digests.
+- **Structured `bundle_guard` & Mandatory Lock Enforcement:** Replaced substring Cargo checks with structured `toml::Value` parsing, wired workspace-root discovery into `AdapterRegistry::verify` and `compiler.rs`, made `spec.lock` auto-discover `.cellproof/maintainer.pub` failing closed (`MissingPubKey`) + enforcing `UnpinnedSpec` across `verify`, `build`, `cegis`, `check`, `receipt`, and `mcp`.
+- **MCP, Daemon & Gate Closure:** Pinned `threshold`/`revoked` on `McpPinnedConfig` with `ArgAction::Set` and 2 MiB stdin line bounds; fixed daemon/build path traversal, 64-bit CSPRNG `job_id`s, `--transport both` watch-dir polling, and error propagation; protected `cellproof.toml`/`.agents/hooks`/`.git/config`, symlinks, malformed PreToolUse JSON, and tracked trust-root git cleanliness in `cmd_gate`/`cmd_agent`/`cmd_doctor`.
+
 ## [0.13.0] — Phase 11 (Pre-1.0 Architecture, Soundness, Governance & Modularization)
 
 ### Security & Soundness

@@ -16,8 +16,11 @@ use crate::cmd_receipt::check_receipt_target;
 
 const PROTECTED_SEGMENTS: &[&str] = &[
     ".agents/specs",
+    ".agents/hooks",
     ".cellproof",
+    "cellproof.toml",
     ".git/hooks",
+    ".git/config",
     ".claude",
     ".omy",
     ".opencode",
@@ -308,6 +311,36 @@ fn contains_shell_mutation(cmd: &str) -> bool {
     false
 }
 
+/// Resolve symlinks on existing paths or their nearest existing ancestor so writes through
+/// a symlink into protected directories (e.g. `src/link -> ../.agents/specs/foo.spec.toml`)
+/// are caught by `contains_protected_segment`.
+fn resolve_candidate_with_symlinks(raw_path: &str) -> Option<String> {
+    let p = Path::new(raw_path);
+    if p.exists() {
+        return std::fs::canonicalize(p)
+            .ok()
+            .map(|c| c.to_string_lossy().replace('\\', "/"));
+    }
+    let mut tail = Vec::new();
+    let mut cur = p;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if !parent.as_os_str().is_empty() && parent.exists() {
+            if let Ok(mut canon) = std::fs::canonicalize(parent) {
+                for seg in tail.into_iter().rev() {
+                    canon.push(seg);
+                }
+                return Some(canon.to_string_lossy().replace('\\', "/"));
+            }
+            break;
+        }
+        cur = parent;
+    }
+    None
+}
+
 /// Evaluate a single PreToolUse JSON payload from any agent harness (Haily, Omy, Claude Code,
 /// Codex, OpenCode, Cursor, Antigravity). Returns `Ok(())` when allowed or `Err(reason)` when blocked.
 pub fn evaluate_pre_tool_payload(raw_json: &str) -> Result<(), String> {
@@ -315,9 +348,11 @@ pub fn evaluate_pre_tool_payload(raw_json: &str) -> Result<(), String> {
     if trimmed.is_empty() {
         return Ok(());
     }
-    let Ok(data) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-        return Ok(());
-    };
+    let data = serde_json::from_str::<serde_json::Value>(trimmed).map_err(|e| {
+        format!(
+            "SpecGuardViolation: malformed non-empty PreToolUse JSON payload (fail-closed): {e}"
+        )
+    })?;
     let tool = data
         .get("tool_name")
         .or_else(|| data.get("tool"))
@@ -337,7 +372,9 @@ pub fn evaluate_pre_tool_payload(raw_json: &str) -> Result<(), String> {
         let mut paths = Vec::new();
         collect_mutated_paths(inp, is_patch, &mut paths);
         for path in paths {
-            if contains_protected_segment(&path) {
+            let resolved_protected = resolve_candidate_with_symlinks(&path)
+                .is_some_and(|resolved| contains_protected_segment(&resolved));
+            if contains_protected_segment(&path) || resolved_protected {
                 return Err(format!(
                     "SpecGuardViolation: tool '{tool}' is blocked from modifying protected path '{path}'. Human maintainer must edit and sign specs via `cellproof lock-spec --sign`."
                 ));
@@ -483,6 +520,42 @@ fn read_workspace_lock_threshold(root: &Path) -> usize {
         .unwrap_or(1)
 }
 
+fn check_tracked_trust_root_clean(root: &Path) -> Result<(), String> {
+    if !root.join(".git").exists() {
+        return Ok(());
+    }
+    let Ok(out) = std::process::Command::new("git")
+        .args([
+            "-C",
+            &root.to_string_lossy(),
+            "status",
+            "--porcelain",
+            "--",
+            ".cellproof/maintainer.pub",
+            ".cellproof/revoked.pub",
+            "cellproof.toml",
+        ])
+        .output()
+    else {
+        return Ok(());
+    };
+    if !out.status.success() {
+        return Ok(());
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let dirty: Vec<&str> = stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with("??"))
+        .collect();
+    if !dirty.is_empty() {
+        return Err(format!(
+            "STOP GATE REFUSED: SpecGuardViolation: tracked trust-root file(s) modified in working tree: {}",
+            dirty.join("; ")
+        ));
+    }
+    Ok(())
+}
+
 pub fn evaluate_stop_gate(
     root: &Path,
     lock: Option<&Path>,
@@ -490,6 +563,7 @@ pub fn evaluate_stop_gate(
     receipts_dir: Option<&Path>,
     min_assurance: &str,
 ) -> Result<String, String> {
+    check_tracked_trust_root_clean(root)?;
     let lock_path = lock
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join(".agents/specs/spec.lock"));

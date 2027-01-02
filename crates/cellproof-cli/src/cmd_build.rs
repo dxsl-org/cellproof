@@ -30,7 +30,7 @@ use cellproof_engine::runner::{CommandRunner, RunnerLimits};
 use ed25519_dalek::SigningKey;
 
 use crate::cmd_binary::resign_macho_adhoc_if_needed;
-use crate::cmd_lock::{unlock_signing_key, verify_lock_file};
+use crate::cmd_lock::{enforce_workspace_lock_policy, unlock_signing_key};
 use crate::cmd_scan::infer_language;
 use crate::cmd_verify::load_spec_toml;
 
@@ -198,7 +198,7 @@ pub(crate) fn build_daemon_bundle(
             .to_string();
         if fn_name.is_empty() {
             if let Ok(doc) = load_spec_toml(sp) {
-                fn_name = doc.function.or(doc.target).unwrap_or_default();
+                fn_name = doc.function.unwrap_or_default();
             }
         }
         let hex = sha256_file(sp).map_err(|e| e.to_string())?;
@@ -234,6 +234,11 @@ fn run_build_via_daemon(
         .or_else(|| std::env::var("CELLPROOF_WORKER_KEY").ok())
         .filter(|k| !k.trim().is_empty())
         .map(String::into_bytes);
+    if signing_key.is_some() && resolved_key.is_none() {
+        return Err(String::from(
+            "SecurityRefused: --sign with --runner daemon requires --worker-key or CELLPROOF_WORKER_KEY to authenticate daemon replies",
+        ));
+    }
     let client = if let Some(dir) = &opts.watch_dir {
         Cpw1Client::watch_dir(dir.clone())
     } else {
@@ -252,9 +257,12 @@ fn run_build_via_daemon(
     let mut results = Vec::new();
     let mut all_ok = true;
 
-    for (idx, target) in targets.iter().enumerate() {
+    for target in targets {
+        let mut jb = [0u8; 8];
+        getrandom::fill(&mut jb).map_err(|e| format!("CSPRNG error: {e}"))?;
+        let job_id = u64::from_le_bytes(jb).max(1);
         let req = BuildJobRequest {
-            job_id: (idx as u64) + 1,
+            job_id,
             language: wire_lang,
             verify_source: opts.verify_source,
             verify_binary: true,
@@ -276,11 +284,24 @@ fn run_build_via_daemon(
         let target_dir = opts.out_dir.join(target.canonical_slug());
         std::fs::create_dir_all(&target_dir)
             .map_err(|e| format!("mkdir {}: {e}", target_dir.display()))?;
-        let out_file = target_dir.join(if rep.artifact_name.is_empty() {
+        let safe_name = if rep.artifact_name.is_empty() {
             target.artifact_filename("app", is_shared)
         } else {
-            rep.artifact_name.clone()
-        });
+            let n = &rep.artifact_name;
+            if n.contains('/')
+                || n.contains('\\')
+                || n.contains('\0')
+                || n == "."
+                || n == ".."
+                || Path::new(n).file_name().and_then(|f| f.to_str()) != Some(n.as_str())
+            {
+                return Err(format!(
+                    "SecurityRefused: invalid daemon artifact_name '{n}'"
+                ));
+            }
+            n.clone()
+        };
+        let out_file = target_dir.join(safe_name);
         let mut cprf_valid = false;
         let mut pce_v2_signed = false;
         if !rep.artifact_bytes.is_empty() {
@@ -333,11 +354,17 @@ fn run_build_via_daemon(
 }
 
 pub fn run_build(opts: BuildCliOpts) -> ExitCode {
-    if let Some(lock_path) = &opts.lock {
-        if let Err(e) = verify_lock_file(lock_path, opts.pubkey.as_deref(), None, Path::new(".")) {
-            eprintln!("cellproof build: {e}");
-            return ExitCode::from(1);
-        }
+    let required_specs: Vec<&Path> = opts.spec.as_deref().into_iter().collect();
+    if let Err(e) = enforce_workspace_lock_policy(
+        Path::new("."),
+        opts.lock.as_deref(),
+        opts.pubkey.as_deref(),
+        None,
+        None,
+        &required_specs,
+    ) {
+        eprintln!("cellproof build: {e}");
+        return ExitCode::from(1);
     }
 
     let lang = match opts
@@ -478,20 +505,39 @@ pub fn run_build(opts: BuildCliOpts) -> ExitCode {
     };
 
     let (contract, param_order, return_type, extra_contracts) = if let Some(sp) = &opts.spec {
+        let src_text_opt = opts
+            .entry
+            .is_file()
+            .then(|| std::fs::read_to_string(&opts.entry).ok())
+            .flatten();
+        let resolve_po = |f_name: &str, spec_po: Vec<String>| -> Vec<String> {
+            if let Some(src) = &src_text_opt {
+                let extracted =
+                    cellproof_core::subsets::extract_function_param_order(src, &lang, f_name);
+                if !extracted.is_empty() {
+                    return extracted;
+                }
+            }
+            spec_po
+        };
         match load_spec_toml(sp).and_then(|doc| doc.resolved_functions(opts.function.as_deref())) {
             Ok(mut fns) if !fns.is_empty() => {
                 let first = fns.remove(0);
+                let first_po = resolve_po(&first.function, first.param_order);
                 let extras = fns
                     .into_iter()
-                    .map(|f| FunctionVerifyTarget {
-                        contract: ContractSpec {
-                            function: f.function,
-                            params: f.params,
-                            requires_expr: f.requires,
-                            ensures_expr: f.ensures,
-                        },
-                        param_order: f.param_order,
-                        return_type: f.return_type,
+                    .map(|f| {
+                        let po = resolve_po(&f.function, f.param_order);
+                        FunctionVerifyTarget {
+                            contract: ContractSpec {
+                                function: f.function,
+                                params: f.params,
+                                requires_expr: f.requires,
+                                ensures_expr: f.ensures,
+                            },
+                            param_order: po,
+                            return_type: f.return_type,
+                        }
                     })
                     .collect();
                 (
@@ -501,7 +547,7 @@ pub fn run_build(opts: BuildCliOpts) -> ExitCode {
                         requires_expr: first.requires,
                         ensures_expr: first.ensures,
                     }),
-                    first.param_order,
+                    first_po,
                     first.return_type,
                     extras,
                 )

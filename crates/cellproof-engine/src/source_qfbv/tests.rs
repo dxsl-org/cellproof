@@ -42,6 +42,7 @@ fn make_ctx(
         v4_auto: false,
         x86_lean_pkg_dir: None,
         binary_artifact: None,
+        callee_contracts: BTreeMap::new(),
         limits: RunnerLimits::default(),
     }
 }
@@ -686,5 +687,663 @@ uint64_t status_weight(uint64_t s) {
         AdapterStatus::Proved,
         "C enum switch failed: {}",
         r_cenum.raw_output
+    );
+}
+
+#[test]
+fn source_qfbv_c_promotion_shift_bounds_and_modular_callee_summaries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let empty_mock = MockRunner::new(Vec::<String>::new(), vec![]);
+
+    // 1. C integer promotion: `uint8_t a + uint8_t b` promotes to `int` (i32) -> 200 + 200 == 400 (no u8 wrap)
+    let c_prom = tmp.path().join("prom.c");
+    std::fs::write(
+        &c_prom,
+        r#"
+#include <stdint.h>
+int32_t sum_bytes(uint8_t a, uint8_t b) {
+    return a + b;
+}
+int32_t neg_byte(uint8_t a) {
+    return -a;
+}
+"#,
+    )
+    .unwrap();
+    let r_prom = AdapterRegistry::verify(
+        &empty_mock,
+        &make_ctx(
+            "c",
+            c_prom.clone(),
+            "sum_bytes",
+            &[("a", "u8"), ("b", "u8")],
+            "i32",
+            "true",
+            "result == a + b",
+        ),
+    );
+    assert_eq!(
+        r_prom.status,
+        AdapterStatus::Proved,
+        "raw={}",
+        r_prom.raw_output
+    );
+    let r_neg = AdapterRegistry::verify(
+        &empty_mock,
+        &make_ctx(
+            "c",
+            c_prom,
+            "neg_byte",
+            &[("a", "u8")],
+            "i32",
+            "true",
+            "result == -a",
+        ),
+    );
+    assert_eq!(
+        r_neg.status,
+        AdapterStatus::Proved,
+        "raw={}",
+        r_neg.raw_output
+    );
+
+    // 2. Shift-count bounds safety check: `1u32 << sh` MUST fail when sh >= 32 is allowed, and pass when sh < 32
+    let rs_sh = tmp.path().join("sh.rs");
+    std::fs::write(&rs_sh, "pub fn bit_mask(sh: u32) -> u32 { 1u32 << sh }\n").unwrap();
+    let r_sh_bad = AdapterRegistry::verify(
+        &empty_mock,
+        &make_ctx(
+            "rust",
+            rs_sh.clone(),
+            "bit_mask",
+            &[("sh", "u32")],
+            "u32",
+            "sh <= 32",
+            "result == (1 << sh)",
+        ),
+    );
+    assert_eq!(
+        r_sh_bad.status,
+        AdapterStatus::Counterexample,
+        "expected shift overflow counterexample at sh=32, got: {}",
+        r_sh_bad.raw_output
+    );
+    let r_sh_ok = AdapterRegistry::verify(
+        &empty_mock,
+        &make_ctx(
+            "rust",
+            rs_sh,
+            "bit_mask",
+            &[("sh", "u32")],
+            "u32",
+            "sh < 32",
+            "result == (1 << sh)",
+        ),
+    );
+    assert_eq!(
+        r_sh_ok.status,
+        AdapterStatus::Proved,
+        "raw={}",
+        r_sh_ok.raw_output
+    );
+
+    // 3. Modular inter-procedural call summary: `caller` calls external/summarized `clamp_budget`
+    //    WITHOUT needing `clamp_budget` body inlined (O(1) summary), catches violated callee requires!
+    let rs_mod = tmp.path().join("modular.rs");
+    std::fs::write(
+        &rs_mod,
+        "pub fn alloc_budget(req: u64, lim: u64) -> u64 { clamp_budget(req, lim) }\n",
+    )
+    .unwrap();
+    let summary = crate::adapters::CalleeContractSummary {
+        contract: ContractSpec {
+            function: String::from("clamp_budget"),
+            params: BTreeMap::from([
+                (String::from("x"), String::from("u64")),
+                (String::from("cap"), String::from("u64")),
+            ]),
+            requires_expr: String::from("cap <= 1000"),
+            ensures_expr: String::from("result == min(x, cap)"),
+        },
+        param_order: vec![String::from("x"), String::from("cap")],
+        return_type: String::from("u64"),
+    };
+    let mut ctx_ok = make_ctx(
+        "rust",
+        rs_mod.clone(),
+        "alloc_budget",
+        &[("req", "u64"), ("lim", "u64")],
+        "u64",
+        "lim <= 1000",
+        "result == min(req, lim)",
+    );
+    ctx_ok
+        .callee_contracts
+        .insert(String::from("clamp_budget"), summary.clone());
+    let r_mod_ok = AdapterRegistry::verify(&empty_mock, &ctx_ok);
+    assert_eq!(
+        r_mod_ok.status,
+        AdapterStatus::Proved,
+        "modular summary proof failed: {}",
+        r_mod_ok.raw_output
+    );
+
+    // Relax caller precondition to `lim <= 2000` -> violates callee's `cap <= 1000` precondition!
+    let mut ctx_bad = make_ctx(
+        "rust",
+        rs_mod,
+        "alloc_budget",
+        &[("req", "u64"), ("lim", "u64")],
+        "u64",
+        "lim <= 2000",
+        "result == min(req, lim)",
+    );
+    ctx_bad
+        .callee_contracts
+        .insert(String::from("clamp_budget"), summary);
+    let r_mod_bad = AdapterRegistry::verify(&empty_mock, &ctx_bad);
+    assert_eq!(
+        r_mod_bad.status,
+        AdapterStatus::Counterexample,
+        "expected callee precondition violation counterexample, got: {}",
+        r_mod_bad.raw_output
+    );
+}
+
+#[test]
+fn inductive_loop_invariant_proves_unbounded_loops_and_refutes_non_termination() {
+    let tmp = tempfile::tempdir().unwrap();
+    let empty_mock = MockRunner::new(Vec::<String>::new(), vec![]);
+
+    // 1. Unbounded Rust while loop (n up to 1_000_000 with unwind=4!) proved inductively at V2.
+    let rs_unbounded = tmp.path().join("inductive_ok.rs");
+    std::fs::write(
+        &rs_unbounded,
+        r#"pub fn triple_loop(n: u64) -> u64 {
+    let mut i: u64 = 0;
+    let mut acc: u64 = 0;
+    while i < n {
+        loop_invariant!(i <= n && acc == i * 3);
+        i += 1;
+        acc += 3;
+    }
+    acc
+}
+"#,
+    )
+    .unwrap();
+    let mut ctx_ok = make_ctx(
+        "rust",
+        rs_unbounded,
+        "triple_loop",
+        &[("n", "u64")],
+        "u64",
+        "n <= 1000000",
+        "result == n * 3",
+    );
+    ctx_ok.unwind = 4;
+    let r_ok = AdapterRegistry::verify(&empty_mock, &ctx_ok);
+    assert_eq!(
+        r_ok.status,
+        AdapterStatus::Proved,
+        "expected inductive V2 proof for unbounded loop, got: {}",
+        r_ok.raw_output
+    );
+    assert_eq!(r_ok.assurance_level, "V2");
+
+    // 2. Python unbounded loop with explicit `loop_invariant(...)` + `loop_decreases(...)`.
+    let py_unbounded = tmp.path().join("inductive_py.py");
+    std::fs::write(
+        &py_unbounded,
+        r#"def add_via_countdown(a: int, n: int) -> int:
+    rem: int = n
+    acc: int = a
+    while rem > 0:
+        loop_invariant(rem >= 0 and acc + rem == a + n)
+        loop_decreases(rem)
+        rem -= 1
+        acc += 1
+    return acc
+"#,
+    )
+    .unwrap();
+    let mut ctx_py = make_ctx(
+        "python",
+        py_unbounded,
+        "add_via_countdown",
+        &[("a", "int"), ("n", "int")],
+        "int",
+        "a >= 0 && a <= 100000 && n >= 0 && n <= 100000",
+        "result == a + n",
+    );
+    ctx_py.unwind = 2;
+    let r_py = AdapterRegistry::verify(&empty_mock, &ctx_py);
+    assert_eq!(
+        r_py.status,
+        AdapterStatus::Proved,
+        "expected Python inductive V2 proof, got: {}",
+        r_py.raw_output
+    );
+
+    // 3. Soundness check: non-terminating loop (`i` never incremented!) MUST be refuted even
+    //    though `i == 0` holds on entry and is preserved by the empty body.
+    let rs_inf = tmp.path().join("inductive_inf.rs");
+    std::fs::write(
+        &rs_inf,
+        r#"pub fn stuck_loop(n: u64) -> u64 {
+    let mut i: u64 = 0;
+    while i < n {
+        loop_invariant!(i == 0);
+    }
+    i
+}
+"#,
+    )
+    .unwrap();
+    let ctx_inf = make_ctx(
+        "rust",
+        rs_inf,
+        "stuck_loop",
+        &[("n", "u64")],
+        "u64",
+        "n <= 100",
+        "result == n",
+    );
+    let r_inf = AdapterRegistry::verify(&empty_mock, &ctx_inf);
+    assert_eq!(
+        r_inf.status,
+        AdapterStatus::Counterexample,
+        "non-terminating loop MUST be refuted, got: {}",
+        r_inf.raw_output
+    );
+
+    // 4. Invariant violated on entry (`acc == 1` when `acc = 0`) MUST be refuted.
+    let rs_bad_entry = tmp.path().join("inductive_bad_entry.rs");
+    std::fs::write(
+        &rs_bad_entry,
+        r#"pub fn bad_entry(n: u64) -> u64 {
+    let mut i: u64 = 0;
+    let mut acc: u64 = 0;
+    while i < n {
+        loop_invariant!(i <= n && acc == i + 1);
+        i += 1;
+        acc += 1;
+    }
+    acc
+}
+"#,
+    )
+    .unwrap();
+    let ctx_be = make_ctx(
+        "rust",
+        rs_bad_entry,
+        "bad_entry",
+        &[("n", "u64")],
+        "u64",
+        "n <= 100",
+        "result == n + 1",
+    );
+    let r_be = AdapterRegistry::verify(&empty_mock, &ctx_be);
+    assert_eq!(
+        r_be.status,
+        AdapterStatus::Counterexample,
+        "invalid entry invariant MUST be refuted, got: {}",
+        r_be.raw_output
+    );
+
+    // 5. Invariant not preserved by body (`acc += 2` instead of `acc += 3`) MUST be refuted.
+    let rs_bad_step = tmp.path().join("inductive_bad_step.rs");
+    std::fs::write(
+        &rs_bad_step,
+        r#"pub fn bad_step(n: u64) -> u64 {
+    let mut i: u64 = 0;
+    let mut acc: u64 = 0;
+    while i < n {
+        loop_invariant!(i <= n && acc == i * 3);
+        i += 1;
+        acc += 2;
+    }
+    acc
+}
+"#,
+    )
+    .unwrap();
+    let ctx_bs = make_ctx(
+        "rust",
+        rs_bad_step,
+        "bad_step",
+        &[("n", "u64")],
+        "u64",
+        "n <= 100",
+        "result == n * 3",
+    );
+    let r_bs = AdapterRegistry::verify(&empty_mock, &ctx_bs);
+    assert_eq!(
+        r_bs.status,
+        AdapterStatus::Counterexample,
+        "unpreserved invariant MUST be refuted, got: {}",
+        r_bs.raw_output
+    );
+}
+
+#[test]
+fn phase1_exact_line_attribution_and_explicit_panic_sites() {
+    let tmp = tempfile::tempdir().unwrap();
+    let empty_mock = MockRunner::new(Vec::<String>::new(), vec![]);
+
+    let rs_path = tmp.path().join("traps.rs");
+    std::fs::write(
+        &rs_path,
+        concat!(
+            "pub fn guarded_traps(mode: u64, x: u64) -> u64 {\n", // line 1
+            "    if mode == 1 {\n",                               // line 2
+            "        panic!(\"forbidden mode\");\n",              // line 3
+            "    }\n",                                            // line 4
+            "    if mode == 2 {\n",                               // line 5
+            "        let opt: Option<u64> = None;\n",             // line 6
+            "        return opt.expect(\"missing\");\n",          // line 7
+            "    }\n",                                            // line 8
+            "    x\n",                                            // line 9
+            "}\n",                                                // line 10
+        ),
+    )
+    .unwrap();
+
+    // Mode 1 triggers explicit panic at exact line 3
+    let r1 = AdapterRegistry::verify(
+        &empty_mock,
+        &make_ctx(
+            "rust",
+            rs_path.clone(),
+            "guarded_traps",
+            &[("mode", "u64"), ("x", "u64")],
+            "u64",
+            "mode == 1 && x <= 10",
+            "result == x",
+        ),
+    );
+    assert_eq!(r1.status, AdapterStatus::Counterexample);
+    assert_eq!(r1.counterexamples[0].line, 3);
+
+    // Mode 2 triggers `.expect(...)` unwrap trap at exact line 7
+    let r2 = AdapterRegistry::verify(
+        &empty_mock,
+        &make_ctx(
+            "rust",
+            rs_path.clone(),
+            "guarded_traps",
+            &[("mode", "u64"), ("x", "u64")],
+            "u64",
+            "mode == 2 && x <= 10",
+            "result == x",
+        ),
+    );
+    assert_eq!(r2.status, AdapterStatus::Counterexample);
+    assert_eq!(r2.counterexamples[0].line, 7);
+
+    // Mode 0 avoids both traps and proves V2
+    let r0 = AdapterRegistry::verify(
+        &empty_mock,
+        &make_ctx(
+            "rust",
+            rs_path,
+            "guarded_traps",
+            &[("mode", "u64"), ("x", "u64")],
+            "u64",
+            "mode == 0 && x <= 10",
+            "result == x",
+        ),
+    );
+    assert_eq!(r0.status, AdapterStatus::Proved, "raw={}", r0.raw_output);
+    assert_eq!(r0.assurance_level, "V2");
+}
+
+#[test]
+fn phase2_bounded_slices_subslice_foreach_loop_break_continue() {
+    let tmp = tempfile::tempdir().unwrap();
+    let empty_mock = MockRunner::new(Vec::<String>::new(), vec![]);
+
+    // 1. Rust `&[u64]`: safe `first_or_zero` proves V2; buggy `last_unchecked` refutes on len==0
+    let rs_slice = tmp.path().join("slices.rs");
+    std::fs::write(
+        &rs_slice,
+        concat!(
+            "pub fn first_or_zero(s: &[u64]) -> u64 {\n",
+            "    if s.is_empty() {\n",
+            "        return 0;\n",
+            "    }\n",
+            "    s[0]\n",
+            "}\n",
+            "pub fn last_unchecked(s: &[u64]) -> u64 {\n",
+            "    s[s.len() - 1]\n",
+            "}\n",
+            "pub fn sum_tail_skip_zero(s: &[u64], cap: u64) -> u64 {\n",
+            "    if s.len() <= 1 {\n",
+            "        return 0;\n",
+            "    }\n",
+            "    let tail = s[1..s.len()];\n",
+            "    let mut acc: u64 = 0;\n",
+            "    for x in tail {\n",
+            "        if x == 0 {\n",
+            "            continue;\n",
+            "        }\n",
+            "        acc = acc + x;\n",
+            "        if acc >= cap {\n",
+            "            break;\n",
+            "        }\n",
+            "    }\n",
+            "    acc\n",
+            "}\n",
+            "pub fn count_with_loop(n: u64) -> u64 {\n",
+            "    let mut i: u64 = 0;\n",
+            "    loop {\n",
+            "        if i >= n {\n",
+            "            break;\n",
+            "        }\n",
+            "        i += 1;\n",
+            "    }\n",
+            "    i\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+
+    let r_first = AdapterRegistry::verify(
+        &empty_mock,
+        &make_ctx(
+            "rust",
+            rs_slice.clone(),
+            "first_or_zero",
+            &[("s", "&[u64]")],
+            "u64",
+            "len(s) <= 4",
+            "((len(s) == 0) ==> (result == 0)) && ((len(s) > 0) ==> (result == s[0]))",
+        ),
+    );
+    assert_eq!(
+        r_first.status,
+        AdapterStatus::Proved,
+        "first_or_zero failed: {}",
+        r_first.raw_output
+    );
+
+    let r_last_bug = AdapterRegistry::verify(
+        &empty_mock,
+        &make_ctx(
+            "rust",
+            rs_slice.clone(),
+            "last_unchecked",
+            &[("s", "&[u64]")],
+            "u64",
+            "len(s) <= 4",
+            "result == s[0]",
+        ),
+    );
+    assert_eq!(r_last_bug.status, AdapterStatus::Counterexample);
+    assert_eq!(r_last_bug.counterexamples[0].line, 8);
+
+    let r_tail = AdapterRegistry::verify(
+        &empty_mock,
+        &make_ctx(
+            "rust",
+            rs_slice.clone(),
+            "sum_tail_skip_zero",
+            &[("s", "[u64; <= 4]"), ("cap", "u64")],
+            "u64",
+            "len(s) <= 4 && cap <= 1000 && forall(i, 0, 4, s[i] <= 100)",
+            "((len(s) <= 1) ==> (result == 0)) && ((len(s) == 2 && s[1] <= cap) ==> (result == s[1])) && (result <= 400)",
+        ),
+    );
+    assert_eq!(
+        r_tail.status,
+        AdapterStatus::Proved,
+        "sum_tail_skip_zero failed: {}",
+        r_tail.raw_output
+    );
+
+    let r_loop = AdapterRegistry::verify(
+        &empty_mock,
+        &make_ctx(
+            "rust",
+            rs_slice,
+            "count_with_loop",
+            &[("n", "u64")],
+            "u64",
+            "n <= 8",
+            "result == n",
+        ),
+    );
+    assert_eq!(
+        r_loop.status,
+        AdapterStatus::Proved,
+        "count_with_loop failed: {}",
+        r_loop.raw_output
+    );
+
+    // 2. Python `list[int]` bounded slice
+    let py_slice = tmp.path().join("slices.py");
+    std::fs::write(
+        &py_slice,
+        "def head_or_neg1(xs: list[int]) -> int:\n    if len(xs) == 0:\n        return -1\n    return xs[0]\n",
+    )
+    .unwrap();
+    let r_py = AdapterRegistry::verify(
+        &empty_mock,
+        &make_ctx(
+            "python",
+            py_slice,
+            "head_or_neg1",
+            &[("xs", "list[int]")],
+            "int",
+            "len(xs) <= 4",
+            "((len(xs) == 0) ==> (result == -1)) && ((len(xs) > 0) ==> (result == xs[0]))",
+        ),
+    );
+    assert_eq!(
+        r_py.status,
+        AdapterStatus::Proved,
+        "python list[int] failed: {}",
+        r_py.raw_output
+    );
+}
+
+#[test]
+fn phase2_local_structs_impl_methods_tuples_and_std_intrinsics() {
+    let tmp = tempfile::tempdir().unwrap();
+    let empty_mock = MockRunner::new(Vec::<String>::new(), vec![]);
+
+    let rs_path = tmp.path().join("intrinsics.rs");
+    std::fs::write(
+        &rs_path,
+        r#"
+pub struct Quota {
+    pub used: u64,
+    pub limit: u64,
+}
+
+impl Quota {
+    pub fn remaining(&self) -> u64 {
+        self.limit.saturating_sub(self.used)
+    }
+}
+
+pub fn quota_left(q: Quota) -> u64 {
+    q.remaining()
+}
+
+pub fn safe_add_clamped(a: u64, b: u64, hi: u64) -> u64 {
+    let (sum, ovf) = a.overflowing_add(b);
+    if ovf {
+        return hi;
+    }
+    sum.clamp(0, hi)
+}
+
+pub fn bit_props(x: u32) -> u32 {
+    if x.is_power_of_two() {
+        x.count_ones()
+    } else {
+        0
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let r_impl = AdapterRegistry::verify(
+        &empty_mock,
+        &make_ctx(
+            "rust",
+            rs_path.clone(),
+            "quota_left",
+            &[("q", "{ used: u64, limit: u64 }")],
+            "u64",
+            "q.used <= 1000 && q.limit <= 1000",
+            "((q.used <= q.limit) ==> (result == q.limit - q.used)) && ((q.used > q.limit) ==> (result == 0))",
+        ),
+    );
+    assert_eq!(
+        r_impl.status,
+        AdapterStatus::Proved,
+        "impl method failed: {}",
+        r_impl.raw_output
+    );
+
+    let r_tuple = AdapterRegistry::verify(
+        &empty_mock,
+        &make_ctx(
+            "rust",
+            rs_path.clone(),
+            "safe_add_clamped",
+            &[("a", "u64"), ("b", "u64"), ("hi", "u64")],
+            "u64",
+            "hi <= 5000",
+            "(((a + b) > hi) ==> (result == hi)) && (((a + b) <= hi) ==> (result == a + b))",
+        ),
+    );
+    assert_eq!(
+        r_tuple.status,
+        AdapterStatus::Proved,
+        "overflowing_add + clamp failed: {}",
+        r_tuple.raw_output
+    );
+
+    let r_bits = AdapterRegistry::verify(
+        &empty_mock,
+        &make_ctx(
+            "rust",
+            rs_path,
+            "bit_props",
+            &[("x", "u32")],
+            "u32",
+            "x <= 1024",
+            "((x == 1 || x == 2 || x == 4 || x == 8) ==> (result == 1)) && ((x == 0 || x == 3 || x == 6) ==> (result == 0))",
+        ),
+    );
+    assert_eq!(
+        r_bits.status,
+        AdapterStatus::Proved,
+        "bit intrinsics failed: {}",
+        r_bits.raw_output
     );
 }

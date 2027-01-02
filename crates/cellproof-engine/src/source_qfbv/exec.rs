@@ -1,16 +1,456 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Path-sensitive symbolic execution over `BvSolver` for `source_qfbv`.
 
+use std::collections::BTreeSet;
+
 use super::*;
 
-impl<'a> SymExec<'a> {
-    fn record_safety(&mut self, cond: i32, reason: &str) {
-        if cond != LIT_FALSE {
-            self.safety_fail = self.solver.or(self.safety_fail, cond);
-            if self.safety_reason.is_none() {
-                self.safety_reason = Some(reason.to_string());
+const MEASURE_WIDTH: usize = MATH_WIDTH + 2;
+
+fn expr_may_return(expr: &SExpr) -> bool {
+    match expr {
+        SExpr::Try(_) | SExpr::EarlyReturn(_) => true,
+        SExpr::Unary(_, e) | SExpr::Cast(e, _) | SExpr::ArrayRepeat(e, _) => expr_may_return(e),
+        SExpr::Binary(_, l, r) | SExpr::Orelse(l, r) => expr_may_return(l) || expr_may_return(r),
+        SExpr::Ternary {
+            cond,
+            then_e,
+            else_e,
+        } => expr_may_return(cond) || expr_may_return(then_e) || expr_may_return(else_e),
+        SExpr::Block { stmts, tail } => {
+            stmts_may_return(stmts) || tail.as_deref().is_some_and(expr_may_return)
+        }
+        SExpr::Call { args, .. } | SExpr::ArrayLit(args) | SExpr::TupleLit(args) => {
+            args.iter().any(expr_may_return)
+        }
+        SExpr::MethodCall { recv, args, .. } => {
+            expr_may_return(recv) || args.iter().any(expr_may_return)
+        }
+        SExpr::Index { base, index } => expr_may_return(base) || expr_may_return(index),
+        SExpr::Subslice {
+            base, start, end, ..
+        } => {
+            expr_may_return(base)
+                || start.as_deref().is_some_and(expr_may_return)
+                || end.as_deref().is_some_and(expr_may_return)
+        }
+        SExpr::ExplicitTrap(_) => false,
+        SExpr::FieldAccess { base, .. } => expr_may_return(base),
+        SExpr::StructLit(fields) => fields.iter().any(|(_, e)| expr_may_return(e)),
+        SExpr::Match {
+            scrutinee,
+            arms,
+            default_arm,
+        } => {
+            expr_may_return(scrutinee)
+                || arms.iter().any(|(_, e)| expr_may_return(e))
+                || default_arm.as_deref().is_some_and(expr_may_return)
+        }
+        SExpr::Int(_, _) | SExpr::Bool(_) | SExpr::NullLit | SExpr::Var(_) => false,
+    }
+}
+
+fn stmts_may_return(stmts: &[Stmt]) -> bool {
+    for st in stmts {
+        match st {
+            Stmt::Return(_) | Stmt::TailExpr(_) | Stmt::Break | Stmt::Continue => return true,
+            Stmt::Let { init, .. }
+            | Stmt::LetTuple { init, .. }
+            | Stmt::Assign { rhs: init, .. }
+            | Stmt::FieldAssign { rhs: init, .. }
+            | Stmt::Assert(init)
+            | Stmt::LoopInvariant(init)
+            | Stmt::LoopDecreases(init)
+            | Stmt::Expr(init) => {
+                if expr_may_return(init) {
+                    return true;
+                }
+            }
+            Stmt::IndexAssign { index, rhs, .. } => {
+                if expr_may_return(index) || expr_may_return(rhs) {
+                    return true;
+                }
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                if expr_may_return(cond)
+                    || stmts_may_return(then_body)
+                    || stmts_may_return(else_body)
+                {
+                    return true;
+                }
+            }
+            Stmt::IfLet {
+                scrutinee,
+                then_body,
+                else_body,
+                ..
+            } => {
+                if expr_may_return(scrutinee)
+                    || stmts_may_return(then_body)
+                    || stmts_may_return(else_body)
+                {
+                    return true;
+                }
+            }
+            Stmt::While { cond, body } => {
+                if expr_may_return(cond) || stmts_may_return(body) {
+                    return true;
+                }
+            }
+            Stmt::Loop { body } => {
+                if stmts_may_return(body) {
+                    return true;
+                }
+            }
+            Stmt::ForRange {
+                start,
+                end,
+                step,
+                body,
+                ..
+            } => {
+                if expr_may_return(start)
+                    || expr_may_return(end)
+                    || step.as_ref().is_some_and(expr_may_return)
+                    || stmts_may_return(body)
+                {
+                    return true;
+                }
+            }
+            Stmt::ForEach { iter, body, .. } => {
+                if expr_may_return(iter) || stmts_may_return(body) {
+                    return true;
+                }
+            }
+            Stmt::Line(_) | Stmt::Noop => {}
+        }
+    }
+    false
+}
+
+fn collect_assigned_vars_expr(expr: &SExpr, out: &mut BTreeSet<String>) {
+    match expr {
+        SExpr::Block { stmts, tail } => {
+            collect_assigned_vars(stmts, out);
+            if let Some(t) = tail {
+                collect_assigned_vars_expr(t, out);
             }
         }
+        SExpr::Unary(_, e)
+        | SExpr::Cast(e, _)
+        | SExpr::ArrayRepeat(e, _)
+        | SExpr::Try(e)
+        | SExpr::EarlyReturn(e)
+        | SExpr::FieldAccess { base: e, .. } => collect_assigned_vars_expr(e, out),
+        SExpr::Binary(_, l, r) | SExpr::Orelse(l, r) | SExpr::Index { base: l, index: r } => {
+            collect_assigned_vars_expr(l, out);
+            collect_assigned_vars_expr(r, out);
+        }
+        SExpr::Subslice {
+            base, start, end, ..
+        } => {
+            collect_assigned_vars_expr(base, out);
+            if let Some(s) = start {
+                collect_assigned_vars_expr(s, out);
+            }
+            if let Some(e) = end {
+                collect_assigned_vars_expr(e, out);
+            }
+        }
+        SExpr::ExplicitTrap(_) => {}
+        SExpr::Ternary {
+            cond,
+            then_e,
+            else_e,
+        } => {
+            collect_assigned_vars_expr(cond, out);
+            collect_assigned_vars_expr(then_e, out);
+            collect_assigned_vars_expr(else_e, out);
+        }
+        SExpr::Call { args, .. } | SExpr::ArrayLit(args) | SExpr::TupleLit(args) => {
+            for a in args {
+                collect_assigned_vars_expr(a, out);
+            }
+        }
+        SExpr::MethodCall { recv, args, .. } => {
+            collect_assigned_vars_expr(recv, out);
+            for a in args {
+                collect_assigned_vars_expr(a, out);
+            }
+        }
+        SExpr::StructLit(fields) => {
+            for (_, e) in fields {
+                collect_assigned_vars_expr(e, out);
+            }
+        }
+        SExpr::Match {
+            scrutinee,
+            arms,
+            default_arm,
+        } => {
+            collect_assigned_vars_expr(scrutinee, out);
+            for (_, e) in arms {
+                collect_assigned_vars_expr(e, out);
+            }
+            if let Some(de) = default_arm {
+                collect_assigned_vars_expr(de, out);
+            }
+        }
+        SExpr::Int(_, _) | SExpr::Bool(_) | SExpr::NullLit | SExpr::Var(_) => {}
+    }
+}
+
+fn collect_assigned_vars(stmts: &[Stmt], out: &mut BTreeSet<String>) {
+    for st in stmts {
+        match st {
+            Stmt::Assign { name, rhs, .. }
+            | Stmt::FieldAssign { name, rhs, .. }
+            | Stmt::Let {
+                name, init: rhs, ..
+            } => {
+                out.insert(name.clone());
+                collect_assigned_vars_expr(rhs, out);
+            }
+            Stmt::LetTuple { names, init } => {
+                for n in names {
+                    out.insert(n.clone());
+                }
+                collect_assigned_vars_expr(init, out);
+            }
+            Stmt::IndexAssign { name, index, rhs } => {
+                out.insert(name.clone());
+                collect_assigned_vars_expr(index, out);
+                collect_assigned_vars_expr(rhs, out);
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                collect_assigned_vars_expr(cond, out);
+                collect_assigned_vars(then_body, out);
+                collect_assigned_vars(else_body, out);
+            }
+            Stmt::IfLet {
+                scrutinee,
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_assigned_vars_expr(scrutinee, out);
+                collect_assigned_vars(then_body, out);
+                collect_assigned_vars(else_body, out);
+            }
+            Stmt::While { cond, body } => {
+                collect_assigned_vars_expr(cond, out);
+                collect_assigned_vars(body, out);
+            }
+            Stmt::Loop { body } => {
+                collect_assigned_vars(body, out);
+            }
+            Stmt::ForRange {
+                var,
+                start,
+                end,
+                step,
+                body,
+                ..
+            } => {
+                out.insert(var.clone());
+                collect_assigned_vars_expr(start, out);
+                collect_assigned_vars_expr(end, out);
+                if let Some(s) = step {
+                    collect_assigned_vars_expr(s, out);
+                }
+                collect_assigned_vars(body, out);
+            }
+            Stmt::ForEach { var, iter, body } => {
+                out.insert(var.clone());
+                collect_assigned_vars_expr(iter, out);
+                collect_assigned_vars(body, out);
+            }
+            Stmt::Assert(e)
+            | Stmt::LoopInvariant(e)
+            | Stmt::LoopDecreases(e)
+            | Stmt::Expr(e)
+            | Stmt::Return(e)
+            | Stmt::TailExpr(e) => collect_assigned_vars_expr(e, out),
+            Stmt::Line(_) | Stmt::Break | Stmt::Continue | Stmt::Noop => {}
+        }
+    }
+}
+
+impl<'a> SymExec<'a> {
+    fn havoc_symval_like(&mut self, prefix: &str, template: &SymVal) -> SymVal {
+        match template {
+            SymVal::Bool(_) => {
+                self.havoc_counter += 1;
+                let vname = format!("__havoc_{prefix}_{}", self.havoc_counter);
+                let bv = self.solver.bv_var(&vname, 1);
+                SymVal::Bool(bv.bits[0])
+            }
+            SymVal::Int { ty, .. } => {
+                self.havoc_counter += 1;
+                let vname = format!("__havoc_{prefix}_{}", self.havoc_counter);
+                let bv = self.solver.bv_var(&vname, ty.width);
+                if ty.safe_int53 {
+                    let max53: i128 = (1i128 << 53) - 1;
+                    let hi = self.solver.bv_const_i128(max53, ty.width);
+                    let lo = self.solver.bv_const_i128(-max53, ty.width);
+                    let le_hi = self.solver.bv_sle(&bv, &hi);
+                    let ge_lo = self.solver.bv_sle(&lo, &bv);
+                    let in_rng = self.solver.and(le_hi, ge_lo);
+                    self.solver.assert_true(in_rng);
+                } else if ty.math_unbounded {
+                    let bound: i128 = (1i128 << 126) - 1;
+                    let hi = self.solver.bv_const_i128(bound, ty.width);
+                    let lo = self.solver.bv_const_i128(-bound, ty.width);
+                    let le_hi = self.solver.bv_sle(&bv, &hi);
+                    let ge_lo = self.solver.bv_sle(&lo, &bv);
+                    let in_rng = self.solver.and(le_hi, ge_lo);
+                    self.solver.assert_true(in_rng);
+                }
+                SymVal::Int { bv, ty: *ty }
+            }
+            SymVal::Array(elems) => {
+                let mut out = Vec::with_capacity(elems.len());
+                for (i, el) in elems.iter().enumerate() {
+                    out.push(self.havoc_symval_like(&format!("{prefix}_{i}"), el));
+                }
+                SymVal::Array(out)
+            }
+            SymVal::Slice { elems, len_bv } => {
+                self.havoc_counter += 1;
+                let lname = format!("__havoc_{prefix}_len_{}", self.havoc_counter);
+                let fresh_len = self.solver.bv_var(&lname, len_bv.width());
+                let max_bv = self.solver.bv_const(elems.len() as u128, len_bv.width());
+                let le_max = self.solver.bv_ule(&fresh_len, &max_bv);
+                self.solver.assert_true(le_max);
+                let mut out = Vec::with_capacity(elems.len());
+                for (i, el) in elems.iter().enumerate() {
+                    out.push(self.havoc_symval_like(&format!("{prefix}_{i}"), el));
+                }
+                SymVal::Slice {
+                    elems: out,
+                    len_bv: fresh_len,
+                }
+            }
+            SymVal::Struct(fields) => {
+                let mut out = BTreeMap::new();
+                for (k, v) in fields {
+                    out.insert(
+                        k.clone(),
+                        self.havoc_symval_like(&format!("{prefix}_{k}"), v),
+                    );
+                }
+                SymVal::Struct(out)
+            }
+            SymVal::Uninit => SymVal::Uninit,
+        }
+    }
+
+    fn widen_to_measure(&self, val: SymVal) -> Result<Bv, String> {
+        let SymVal::Int { bv, ty } = val else {
+            return Err(String::from("loop_decreases measure must be an integer"));
+        };
+        if bv.width() == MEASURE_WIDTH {
+            Ok(bv)
+        } else if bv.width() < MEASURE_WIDTH {
+            let extra = MEASURE_WIDTH - bv.width();
+            if ty.signed {
+                Ok(self.solver.bv_sign_extend(&bv, extra))
+            } else {
+                Ok(self.solver.bv_zero_extend(&bv, extra))
+            }
+        } else {
+            Ok(self.solver.bv_extract(&bv, MEASURE_WIDTH - 1, 0))
+        }
+    }
+
+    fn eval_loop_measure(
+        &mut self,
+        decreases_opt: Option<&SExpr>,
+        cond: &SExpr,
+        env: &mut ExecEnv,
+        guard: i32,
+        call_depth: usize,
+    ) -> Result<Bv, String> {
+        if let Some(dec_e) = decreases_opt {
+            let v = self.eval_expr(dec_e, env, guard, None, call_depth)?;
+            return self.widen_to_measure(v);
+        }
+        if let SExpr::Binary(op, l, r) = cond {
+            if matches!(*op, "<" | "<=" | ">" | ">=") {
+                let lv = self.eval_expr(l, env, guard, None, call_depth)?;
+                let rv = self.eval_expr(r, env, guard, Some(lv.ty()), call_depth)?;
+                let lw = self.widen_to_measure(lv)?;
+                let rw = self.widen_to_measure(rv)?;
+                let one = self.solver.bv_const(1, MEASURE_WIDTH);
+                return match *op {
+                    "<" => Ok(self.solver.bv_sub(&rw, &lw)),
+                    "<=" => {
+                        let d = self.solver.bv_sub(&rw, &lw);
+                        Ok(self.solver.bv_add(&d, &one))
+                    }
+                    ">" => Ok(self.solver.bv_sub(&lw, &rw)),
+                    ">=" => {
+                        let d = self.solver.bv_sub(&lw, &rw);
+                        Ok(self.solver.bv_add(&d, &one))
+                    }
+                    _ => unreachable!(),
+                };
+            }
+        }
+        Err(String::from(
+            "inductive while loop with loop_invariant requires loop_decreases(<measure>) for termination proof",
+        ))
+    }
+    fn record_safety_classified(&mut self, cond: i32, bug_class: &'static str, reason: &str) {
+        if cond != LIT_FALSE {
+            self.safety_fail = self.solver.or(self.safety_fail, cond);
+            self.safety_sites.push(SafetySite {
+                cond,
+                line: self.cur_line.max(1),
+                bug_class,
+                reason: reason.to_string(),
+            });
+        }
+    }
+
+    fn record_safety(&mut self, cond: i32, reason: &str) {
+        let lower = reason.to_ascii_lowercase();
+        let class = if lower.contains("division") || lower.contains("modulo") {
+            "DivisionByZero"
+        } else if lower.contains("shift") {
+            "ShiftOutOfBounds"
+        } else if lower.contains("out of bounds") || lower.contains("slice range") {
+            "IndexOutOfBounds"
+        } else if lower.contains("unwrap") || lower.contains("expect") {
+            "UnwrapOnNoneOrErr"
+        } else if lower.contains("invariant") || lower.contains("decreases") {
+            "LoopInvariantViolation"
+        } else if lower.contains("exhaustive") {
+            "NonExhaustiveMatch"
+        } else if lower.contains("callee") {
+            "CalleePreconditionViolated"
+        } else if lower.contains("safeint53") {
+            "SafeInt53Overflow"
+        } else if lower.contains("assert") || lower.contains("panic") || lower.contains("clamp") {
+            "ExplicitPanicOrAssert"
+        } else {
+            "ArithmeticOverflow"
+        };
+        self.record_safety_classified(cond, class, reason);
+    }
+
+    fn active_in(&mut self, env: &ExecEnv, path: i32) -> i32 {
+        let not_bc = self.solver.and(-env.has_broken, -env.has_continued);
+        let not_stop = self.solver.and(-env.has_returned, not_bc);
+        self.solver.and(path, not_stop)
     }
 
     fn record_envelope(&mut self, cond: i32) {
@@ -23,20 +463,20 @@ impl<'a> SymExec<'a> {
         if !ty.math_unbounded || bv.width() < MATH_WIDTH {
             return;
         }
-        // Require value to fit in signed 66-bit range so 68-bit signed arithmetic never wraps
-        let b65 = bv.bits[65];
-        let b66 = bv.bits[66];
-        let b67 = bv.bits[67];
-        let ok1 = self.solver.iff(b65, b66);
-        let ok2 = self.solver.iff(b66, b67);
+        // Require value to fit in signed (MATH_WIDTH - 2)-bit range so MATH_WIDTH signed math never wraps
+        let b_lo = bv.bits[MATH_WIDTH - 3];
+        let b_mid = bv.bits[MATH_WIDTH - 2];
+        let b_hi = bv.bits[MATH_WIDTH - 1];
+        let ok1 = self.solver.iff(b_lo, b_mid);
+        let ok2 = self.solver.iff(b_mid, b_hi);
         let ok = self.solver.and(ok1, ok2);
         let bad = self.solver.and(path, -ok);
         self.record_envelope(bad);
 
         if ty.safe_int53 {
             let max53: i128 = (1i128 << 53) - 1;
-            let hi = self.solver.bv_const(max53 as u128, MATH_WIDTH);
-            let lo = self.solver.bv_const((-max53) as u128, MATH_WIDTH);
+            let hi = self.solver.bv_const_i128(max53, MATH_WIDTH);
+            let lo = self.solver.bv_const_i128(-max53, MATH_WIDTH);
             let le_hi = self.solver.bv_sle(bv, &hi);
             let ge_lo = self.solver.bv_sle(&lo, bv);
             let in53 = self.solver.and(le_hi, ge_lo);
@@ -56,6 +496,16 @@ impl<'a> SymExec<'a> {
             }
             return Ok(SymVal::Array(out));
         }
+        if let SymVal::Slice { elems, len_bv } = val {
+            let mut out = Vec::with_capacity(elems.len());
+            for el in elems {
+                out.push(self.cast_val(el, target)?);
+            }
+            return Ok(SymVal::Slice {
+                elems: out,
+                len_bv: len_bv.clone(),
+            });
+        }
         if target.is_bool {
             return match val {
                 SymVal::Bool(b) => Ok(SymVal::Bool(*b)),
@@ -64,7 +514,9 @@ impl<'a> SymExec<'a> {
                     let eq = self.solver.bv_eq(bv, &zero);
                     Ok(SymVal::Bool(-eq))
                 }
-                SymVal::Array(_) | SymVal::Struct(_) | SymVal::Uninit => unreachable!(),
+                SymVal::Array(_) | SymVal::Slice { .. } | SymVal::Struct(_) | SymVal::Uninit => {
+                    unreachable!()
+                }
             };
         }
         match val {
@@ -94,8 +546,21 @@ impl<'a> SymExec<'a> {
                     ty: target,
                 })
             }
-            SymVal::Array(_) | SymVal::Struct(_) | SymVal::Uninit => unreachable!(),
+            SymVal::Array(_) | SymVal::Slice { .. } | SymVal::Struct(_) | SymVal::Uninit => {
+                unreachable!()
+            }
         }
+    }
+
+    fn promote_c_int(&mut self, val: &SymVal) -> Result<SymVal, String> {
+        if self.lang.is_c_like() {
+            if let SymVal::Int { ty, .. } = val {
+                if !ty.math_unbounded && ty.width < 32 {
+                    return self.cast_val(val, SymType::fixed(32, true));
+                }
+            }
+        }
+        Ok(val.clone())
     }
 
     fn unify_int_pair(
@@ -104,11 +569,18 @@ impl<'a> SymExec<'a> {
         b: &SymVal,
         hint: Option<SymType>,
     ) -> Result<(Bv, Bv, SymType), String> {
-        let SymVal::Int { bv: abv, ty: aty } = a else {
+        let a_prom = self.promote_c_int(a)?;
+        let b_prom = self.promote_c_int(b)?;
+        let SymVal::Int { bv: abv, ty: aty } = &a_prom else {
             return Err(String::from("expected integer operand"));
         };
-        let SymVal::Int { bv: bbv, ty: bty } = b else {
+        let SymVal::Int { bv: bbv, ty: bty } = &b_prom else {
             return Err(String::from("expected integer operand"));
+        };
+        let eff_hint = if self.lang.is_c_like() {
+            hint.filter(|t| !t.is_bool && (t.math_unbounded || t.width >= 32))
+        } else {
+            hint.filter(|t| !t.is_bool)
         };
         let target = if aty.math_unbounded || bty.math_unbounded {
             if aty.safe_int53 || bty.safe_int53 {
@@ -116,7 +588,7 @@ impl<'a> SymExec<'a> {
             } else {
                 SymType::MATH_INT
             }
-        } else if let Some(h) = hint.filter(|t| !t.is_bool) {
+        } else if let Some(h) = eff_hint {
             h
         } else if aty.width >= bty.width {
             *aty
@@ -199,6 +671,34 @@ impl<'a> SymExec<'a> {
                 }
                 Ok(SymVal::Array(out))
             }
+            (
+                SymVal::Slice {
+                    elems: ta,
+                    len_bv: tl,
+                },
+                SymVal::Slice {
+                    elems: fa,
+                    len_bv: fl,
+                },
+            ) => {
+                let cap = ta.len().max(fa.len());
+                let z = ta
+                    .first()
+                    .or_else(|| fa.first())
+                    .map(|e| zero_symval_like(self.solver, e))
+                    .unwrap_or(SymVal::Uninit);
+                let mut out = Vec::with_capacity(cap);
+                for i in 0..cap {
+                    let te = ta.get(i).unwrap_or(&z);
+                    let fe = fa.get(i).unwrap_or(&z);
+                    out.push(self.mux_val(cond, te, fe)?);
+                }
+                let merged_len = self.solver.bv_ite(cond, tl, fl);
+                Ok(SymVal::Slice {
+                    elems: out,
+                    len_bv: merged_len,
+                })
+            }
             (SymVal::Struct(ts), SymVal::Struct(fs)) if ts.len() == fs.len() => {
                 let mut out = BTreeMap::new();
                 for (k, tv) in ts {
@@ -243,6 +743,12 @@ impl<'a> SymExec<'a> {
         let has_returned = self
             .solver
             .mux(cond, then_env.has_returned, else_env.has_returned);
+        let has_broken = self
+            .solver
+            .mux(cond, then_env.has_broken, else_env.has_broken);
+        let has_continued = self
+            .solver
+            .mux(cond, then_env.has_continued, else_env.has_continued);
         let ret_val = match (&then_env.ret_val, &else_env.ret_val) {
             (Some(tr), Some(er)) => Some(self.mux_val(cond, tr, er)?),
             (Some(tr), None) => Some(tr.clone()),
@@ -252,6 +758,8 @@ impl<'a> SymExec<'a> {
         Ok(ExecEnv {
             vars,
             has_returned,
+            has_broken,
+            has_continued,
             ret_val,
         })
     }
@@ -454,7 +962,17 @@ impl<'a> SymExec<'a> {
                 self.cast_val(&v, *target)
             }
             SExpr::Unary(op, inner) => {
-                let v = self.eval_expr(inner, env, path, hint, call_depth)?;
+                let u_hint = if self.lang.is_c_like() && matches!(*op, "~" | "-") {
+                    hint.filter(|t| t.is_bool || t.math_unbounded || t.width >= 32)
+                } else {
+                    hint
+                };
+                let v = self.eval_expr(inner, env, path, u_hint, call_depth)?;
+                let v = if matches!(*op, "~" | "-") {
+                    self.promote_c_int(&v)?
+                } else {
+                    v
+                };
                 match (*op, v) {
                     ("!", SymVal::Bool(b)) => Ok(SymVal::Bool(-b)),
                     ("!", SymVal::Int { bv, .. }) => {
@@ -548,13 +1066,28 @@ impl<'a> SymExec<'a> {
                     return Ok(SymVal::Bool(self.solver.or(lv, rv)));
                 }
 
-                // Infer operand type hint cleanly (e.g. `x + 1` inherits `x`'s type!)
-                let lv = self.eval_expr(l, env, path, hint, call_depth)?;
+                // Infer operand type hint cleanly (e.g. `x + 1` inherits `x`'s type!).
+                // In C/C++, never narrow operands below `int` (32-bit signed) before arithmetic.
+                let l_hint = if self.lang.is_c_like() {
+                    hint.filter(|t| t.is_bool || t.math_unbounded || t.width >= 32)
+                } else {
+                    hint
+                };
+                let lv = self.eval_expr(l, env, path, l_hint, call_depth)?;
                 let live_after_l = self.solver.and(path, -env.has_returned);
                 let r_hint = match &lv {
-                    SymVal::Int { ty, .. } => Some(*ty),
+                    SymVal::Int { ty, .. } => {
+                        if self.lang.is_c_like() && !ty.math_unbounded && ty.width < 32 {
+                            Some(SymType::fixed(32, true))
+                        } else {
+                            Some(*ty)
+                        }
+                    }
                     SymVal::Bool(_) => Some(SymType::BOOL),
-                    SymVal::Array(_) | SymVal::Struct(_) | SymVal::Uninit => None,
+                    SymVal::Array(_)
+                    | SymVal::Slice { .. }
+                    | SymVal::Struct(_)
+                    | SymVal::Uninit => None,
                 };
                 let rv = self.eval_expr(r, env, live_after_l, r_hint, call_depth)?;
                 let path = self.solver.and(live_after_l, -env.has_returned);
@@ -653,6 +1186,13 @@ impl<'a> SymExec<'a> {
                             let bad = self.solver.and(path, ovf);
                             self.record_safety(bad, "arithmetic multiplication overflow");
                             p
+                        } else if ty.math_unbounded {
+                            // Check exact widened sign-extension BEFORE truncating to MATH_WIDTH
+                            // so huge products like (1<<68)*(1<<68) fail closed via envelope_overflow.
+                            let (p, ovf) = self.checked_mul(&a, &b, true);
+                            let bad = self.solver.and(path, ovf);
+                            self.record_envelope(bad);
+                            p
                         } else {
                             self.solver.bv_mul(&a, &b)
                         };
@@ -716,11 +1256,93 @@ impl<'a> SymExec<'a> {
                         ty,
                     }),
                     "<<" => {
+                        if !ty.math_unbounded
+                            && matches!(
+                                self.lang,
+                                SourceLang::Rust
+                                    | SourceLang::Zig
+                                    | SourceLang::C
+                                    | SourceLang::Cpp
+                            )
+                        {
+                            if let SymVal::Int {
+                                bv: ref sh_bv,
+                                ty: sh_ty,
+                            } = rv
+                            {
+                                let cmp_w = sh_bv.width().max(16);
+                                let sh_ext = if sh_bv.width() < cmp_w {
+                                    if sh_ty.signed {
+                                        self.solver.bv_sign_extend(sh_bv, cmp_w - sh_bv.width())
+                                    } else {
+                                        self.solver.bv_zero_extend(sh_bv, cmp_w - sh_bv.width())
+                                    }
+                                } else {
+                                    sh_bv.clone()
+                                };
+                                let w_const = self.solver.bv_const(ty.width as u128, cmp_w);
+                                let ge_w = if sh_ty.signed {
+                                    self.solver.bv_sle(&w_const, &sh_ext)
+                                } else {
+                                    self.solver.bv_ule(&w_const, &sh_ext)
+                                };
+                                let bad_sh = if sh_ty.signed {
+                                    let z = self.solver.bv_const(0, cmp_w);
+                                    let neg = self.solver.bv_slt(&sh_ext, &z);
+                                    self.solver.or(neg, ge_w)
+                                } else {
+                                    ge_w
+                                };
+                                let bad = self.solver.and(path, bad_sh);
+                                self.record_safety(bad, "shift count out of range");
+                            }
+                        }
                         let res = self.solver.bv_shl(&a, &b);
                         self.check_math_envelope(path, &res, ty);
                         Ok(SymVal::Int { bv: res, ty })
                     }
                     ">>" => {
+                        if !ty.math_unbounded
+                            && matches!(
+                                self.lang,
+                                SourceLang::Rust
+                                    | SourceLang::Zig
+                                    | SourceLang::C
+                                    | SourceLang::Cpp
+                            )
+                        {
+                            if let SymVal::Int {
+                                bv: ref sh_bv,
+                                ty: sh_ty,
+                            } = rv
+                            {
+                                let cmp_w = sh_bv.width().max(16);
+                                let sh_ext = if sh_bv.width() < cmp_w {
+                                    if sh_ty.signed {
+                                        self.solver.bv_sign_extend(sh_bv, cmp_w - sh_bv.width())
+                                    } else {
+                                        self.solver.bv_zero_extend(sh_bv, cmp_w - sh_bv.width())
+                                    }
+                                } else {
+                                    sh_bv.clone()
+                                };
+                                let w_const = self.solver.bv_const(ty.width as u128, cmp_w);
+                                let ge_w = if sh_ty.signed {
+                                    self.solver.bv_sle(&w_const, &sh_ext)
+                                } else {
+                                    self.solver.bv_ule(&w_const, &sh_ext)
+                                };
+                                let bad_sh = if sh_ty.signed {
+                                    let z = self.solver.bv_const(0, cmp_w);
+                                    let neg = self.solver.bv_slt(&sh_ext, &z);
+                                    self.solver.or(neg, ge_w)
+                                } else {
+                                    ge_w
+                                };
+                                let bad = self.solver.and(path, bad_sh);
+                                self.record_safety(bad, "shift count out of range");
+                            }
+                        }
                         let res = if ty.signed {
                             self.solver.bv_ashr(&a, &b)
                         } else {
@@ -742,13 +1364,29 @@ impl<'a> SymExec<'a> {
                 let v = self.eval_expr(init_e, env, path, hint, call_depth)?;
                 Ok(SymVal::Array(vec![v; *len]))
             }
+            SExpr::ExplicitTrap(msg) => {
+                let live = self.active_in(env, path);
+                self.record_safety_classified(live, "ExplicitPanicOrAssert", msg);
+                env.has_returned = self.solver.or(env.has_returned, live);
+                Ok(SymVal::Uninit)
+            }
             SExpr::Index { base, index } => {
                 let arr_v = self.eval_expr(base, env, path, hint, call_depth)?;
-                let SymVal::Array(elems) = arr_v else {
-                    return Err(String::from("indexing requires a fixed-size local array"));
+                let (elems, dyn_len_opt) = match arr_v {
+                    SymVal::Array(elems) => (elems, None),
+                    SymVal::Slice { elems, len_bv } => (elems, Some(len_bv)),
+                    _ => {
+                        return Err(String::from(
+                            "indexing requires a fixed-size array or bounded slice",
+                        ));
+                    }
                 };
                 if elems.is_empty() {
-                    self.record_safety(path, "array index out of bounds (empty array)");
+                    self.record_safety_classified(
+                        path,
+                        "IndexOutOfBounds",
+                        "array/slice index out of bounds (empty)",
+                    );
                     return Err(String::from("cannot index empty array"));
                 }
                 let idx_v = self.eval_expr(index, env, path, None, call_depth)?;
@@ -759,7 +1397,18 @@ impl<'a> SymExec<'a> {
                 else {
                     return Err(String::from("array index must be an integer"));
                 };
-                let len_bv = self.solver.bv_const(elems.len() as u128, idx_bv.width());
+                let len_bv = match dyn_len_opt {
+                    Some(lb) => {
+                        if lb.width() == idx_bv.width() {
+                            lb
+                        } else if lb.width() < idx_bv.width() {
+                            self.solver.bv_zero_extend(&lb, idx_bv.width() - lb.width())
+                        } else {
+                            self.solver.bv_extract(&lb, idx_bv.width() - 1, 0)
+                        }
+                    }
+                    None => self.solver.bv_const(elems.len() as u128, idx_bv.width()),
+                };
                 let ge_len = if idx_ty.signed {
                     self.solver.bv_sle(&len_bv, &idx_bv)
                 } else {
@@ -773,7 +1422,11 @@ impl<'a> SymExec<'a> {
                     ge_len
                 };
                 let bad = self.solver.and(path, oob);
-                self.record_safety(bad, "array index out of bounds");
+                self.record_safety_classified(
+                    bad,
+                    "IndexOutOfBounds",
+                    "array/slice index out of bounds",
+                );
 
                 let mut acc = elems[0].clone();
                 for (k, elem) in elems.iter().enumerate().skip(1) {
@@ -782,6 +1435,123 @@ impl<'a> SymExec<'a> {
                     acc = self.mux_val(is_k, elem, &acc)?;
                 }
                 Ok(acc)
+            }
+            SExpr::Subslice {
+                base,
+                start,
+                end,
+                inclusive,
+            } => {
+                let arr_v = self.eval_expr(base, env, path, None, call_depth)?;
+                let len_ty = match self.lang {
+                    SourceLang::Python | SourceLang::TypeScript => SymType::MATH_INT,
+                    _ => SymType::fixed(64, false),
+                };
+                let (elems, cur_len) = match arr_v {
+                    SymVal::Array(elems) => {
+                        let lb = self.solver.bv_const(elems.len() as u128, len_ty.width);
+                        (elems, lb)
+                    }
+                    SymVal::Slice { elems, len_bv } => {
+                        let lb = if len_bv.width() == len_ty.width {
+                            len_bv
+                        } else if len_bv.width() < len_ty.width {
+                            self.solver
+                                .bv_zero_extend(&len_bv, len_ty.width - len_bv.width())
+                        } else {
+                            self.solver.bv_extract(&len_bv, len_ty.width - 1, 0)
+                        };
+                        (elems, lb)
+                    }
+                    _ => return Err(String::from("subslicing requires array or slice")),
+                };
+                let start_bv = if let Some(se) = start {
+                    let sv = self.eval_expr(se, env, path, Some(len_ty), call_depth)?;
+                    let SymVal::Int { bv, ty } = sv else {
+                        return Err(String::from("slice start must be integer"));
+                    };
+                    if ty.signed {
+                        let z = self.solver.bv_const(0, bv.width());
+                        let neg = self.solver.bv_slt(&bv, &z);
+                        let bad = self.solver.and(path, neg);
+                        self.record_safety_classified(
+                            bad,
+                            "IndexOutOfBounds",
+                            "negative slice start index",
+                        );
+                    }
+                    let SymVal::Int { bv: casted, .. } =
+                        self.cast_val(&SymVal::Int { bv, ty }, len_ty)?
+                    else {
+                        unreachable!()
+                    };
+                    casted
+                } else {
+                    self.solver.bv_const(0, len_ty.width)
+                };
+                let end_bv = if let Some(ee) = end {
+                    let ev = self.eval_expr(ee, env, path, Some(len_ty), call_depth)?;
+                    let SymVal::Int { bv, ty } = ev else {
+                        return Err(String::from("slice end must be integer"));
+                    };
+                    if ty.signed {
+                        let z = self.solver.bv_const(0, bv.width());
+                        let neg = self.solver.bv_slt(&bv, &z);
+                        let bad = self.solver.and(path, neg);
+                        self.record_safety_classified(
+                            bad,
+                            "IndexOutOfBounds",
+                            "negative slice end index",
+                        );
+                    }
+                    let SymVal::Int { bv: mut casted, .. } =
+                        self.cast_val(&SymVal::Int { bv, ty }, len_ty)?
+                    else {
+                        unreachable!()
+                    };
+                    if *inclusive {
+                        let one = self.solver.bv_const(1, len_ty.width);
+                        casted = self.solver.bv_add(&casted, &one);
+                    }
+                    casted
+                } else {
+                    cur_len.clone()
+                };
+                let start_gt_end = if len_ty.signed {
+                    self.solver.bv_slt(&end_bv, &start_bv)
+                } else {
+                    self.solver.bv_ult(&end_bv, &start_bv)
+                };
+                let end_gt_len = if len_ty.signed {
+                    self.solver.bv_slt(&cur_len, &end_bv)
+                } else {
+                    self.solver.bv_ult(&cur_len, &end_bv)
+                };
+                let bad_range = self.solver.or(start_gt_end, end_gt_len);
+                let bad_r = self.solver.and(path, bad_range);
+                self.record_safety_classified(
+                    bad_r,
+                    "IndexOutOfBounds",
+                    "slice range out of bounds",
+                );
+                let new_len = self.solver.bv_sub(&end_bv, &start_bv);
+                let cap = elems.len();
+                let mut new_elems = Vec::with_capacity(cap);
+                for k in 0..cap {
+                    let k_bv = self.solver.bv_const(k as u128, len_ty.width);
+                    let src_idx = self.solver.bv_add(&start_bv, &k_bv);
+                    let mut acc = elems[0].clone();
+                    for (j, elem) in elems.iter().enumerate().skip(1) {
+                        let j_bv = self.solver.bv_const(j as u128, len_ty.width);
+                        let is_j = self.solver.bv_eq(&src_idx, &j_bv);
+                        acc = self.mux_val(is_j, elem, &acc)?;
+                    }
+                    new_elems.push(acc);
+                }
+                Ok(SymVal::Slice {
+                    elems: new_elems,
+                    len_bv: new_len,
+                })
             }
             SExpr::Match {
                 scrutinee,
@@ -901,9 +1671,17 @@ impl<'a> SymExec<'a> {
                         ("is_none", 0) if is_opt => Ok(SymVal::Bool(-tag)),
                         ("is_ok", 0) if !is_opt => Ok(SymVal::Bool(tag)),
                         ("is_err", 0) if !is_opt => Ok(SymVal::Bool(-tag)),
-                        ("unwrap", 0) => {
+                        ("unwrap" | "expect", 0) => {
                             let bad = self.solver.and(live, -tag);
-                            self.record_safety(bad, "unwrap() called on None/Err");
+                            self.record_safety_classified(
+                                bad,
+                                "UnwrapOnNoneOrErr",
+                                if method == "expect" {
+                                    "expect() called on None/Err"
+                                } else {
+                                    "unwrap() called on None/Err"
+                                },
+                            );
                             Ok(payload)
                         }
                         ("unwrap_or", 1) => {
@@ -911,28 +1689,332 @@ impl<'a> SymExec<'a> {
                             let def_v = self.eval_expr(&args[0], env, p_def, hint, call_depth)?;
                             self.mux_val(tag, &payload, &def_v)
                         }
+                        ("unwrap_or_default", 0) => {
+                            let z = zero_symval_like(self.solver, &payload);
+                            self.mux_val(tag, &payload, &z)
+                        }
+                        ("ok", 0) if !is_opt => {
+                            let mut m = BTreeMap::new();
+                            m.insert(String::from("is_some"), SymVal::Bool(tag));
+                            m.insert(String::from("value"), payload);
+                            Ok(SymVal::Struct(m))
+                        }
                         _ => Err(format!(
                             "unsupported Option/Result method '.{method}' with {} arg(s)",
                             args.len()
                         )),
                     };
                 }
-                if let SymVal::Array(elems) = &rv {
-                    if method == "len" && args.is_empty() {
-                        let len_ty = match self.lang {
-                            SourceLang::Python | SourceLang::TypeScript => SymType::MATH_INT,
-                            _ => SymType::fixed(64, false),
-                        };
-                        return Ok(SymVal::Int {
-                            bv: self.solver.bv_const(elems.len() as u128, len_ty.width),
-                            ty: len_ty,
-                        });
+                if matches!(rv, SymVal::Array(_) | SymVal::Slice { .. }) {
+                    let len_ty = match self.lang {
+                        SourceLang::Python | SourceLang::TypeScript => SymType::MATH_INT,
+                        _ => SymType::fixed(64, false),
+                    };
+                    let (elems, len_bv) = match rv {
+                        SymVal::Array(elems) => {
+                            let lb = self.solver.bv_const(elems.len() as u128, len_ty.width);
+                            (elems, lb)
+                        }
+                        SymVal::Slice { elems, len_bv } => {
+                            let lb = if len_bv.width() == len_ty.width {
+                                len_bv
+                            } else if len_bv.width() < len_ty.width {
+                                self.solver
+                                    .bv_zero_extend(&len_bv, len_ty.width - len_bv.width())
+                            } else {
+                                self.solver.bv_extract(&len_bv, len_ty.width - 1, 0)
+                            };
+                            (elems, lb)
+                        }
+                        _ => unreachable!(),
+                    };
+                    match (method.as_str(), args.len()) {
+                        ("len", 0) => {
+                            return Ok(SymVal::Int {
+                                bv: len_bv,
+                                ty: len_ty,
+                            })
+                        }
+                        ("is_empty", 0) => {
+                            let z = self.solver.bv_const(0, len_bv.width());
+                            return Ok(SymVal::Bool(self.solver.bv_eq(&len_bv, &z)));
+                        }
+                        ("first", 0) => {
+                            if elems.is_empty() {
+                                return Ok(make_option_none());
+                            }
+                            let z = self.solver.bv_const(0, len_bv.width());
+                            let non_empty = -self.solver.bv_eq(&len_bv, &z);
+                            let mut m = BTreeMap::new();
+                            m.insert(String::from("is_some"), SymVal::Bool(non_empty));
+                            m.insert(String::from("value"), elems[0].clone());
+                            return Ok(SymVal::Struct(m));
+                        }
+                        ("last", 0) => {
+                            if elems.is_empty() {
+                                return Ok(make_option_none());
+                            }
+                            let z = self.solver.bv_const(0, len_bv.width());
+                            let non_empty = -self.solver.bv_eq(&len_bv, &z);
+                            let one = self.solver.bv_const(1, len_bv.width());
+                            let last_idx = self.solver.bv_sub(&len_bv, &one);
+                            let mut acc = elems[0].clone();
+                            for (k, el) in elems.iter().enumerate().skip(1) {
+                                let k_bv = self.solver.bv_const(k as u128, last_idx.width());
+                                let is_k = self.solver.bv_eq(&last_idx, &k_bv);
+                                acc = self.mux_val(is_k, el, &acc)?;
+                            }
+                            let mut m = BTreeMap::new();
+                            m.insert(String::from("is_some"), SymVal::Bool(non_empty));
+                            m.insert(String::from("value"), acc);
+                            return Ok(SymVal::Struct(m));
+                        }
+                        ("get", 1) => {
+                            if elems.is_empty() {
+                                return Ok(make_option_none());
+                            }
+                            let idx_v = self.eval_expr(&args[0], env, path, None, call_depth)?;
+                            let SymVal::Int {
+                                bv: idx_bv,
+                                ty: idx_ty,
+                            } = idx_v
+                            else {
+                                return Err(String::from("slice.get() index must be integer"));
+                            };
+                            let cmp_len = if len_bv.width() == idx_bv.width() {
+                                len_bv
+                            } else if len_bv.width() < idx_bv.width() {
+                                self.solver
+                                    .bv_zero_extend(&len_bv, idx_bv.width() - len_bv.width())
+                            } else {
+                                self.solver.bv_extract(&len_bv, idx_bv.width() - 1, 0)
+                            };
+                            let lt_len = if idx_ty.signed {
+                                let z = self.solver.bv_const(0, idx_bv.width());
+                                let ge0 = self.solver.bv_sle(&z, &idx_bv);
+                                let lt = self.solver.bv_slt(&idx_bv, &cmp_len);
+                                self.solver.and(ge0, lt)
+                            } else {
+                                self.solver.bv_ult(&idx_bv, &cmp_len)
+                            };
+                            let mut acc = elems[0].clone();
+                            for (k, el) in elems.iter().enumerate().skip(1) {
+                                let k_bv = self.solver.bv_const(k as u128, idx_bv.width());
+                                let is_k = self.solver.bv_eq(&idx_bv, &k_bv);
+                                acc = self.mux_val(is_k, el, &acc)?;
+                            }
+                            let mut m = BTreeMap::new();
+                            m.insert(String::from("is_some"), SymVal::Bool(lt_len));
+                            m.insert(String::from("value"), acc);
+                            return Ok(SymVal::Struct(m));
+                        }
+                        _ => return Err(format!("unsupported array/slice method '.{method}'")),
                     }
-                    return Err(format!("unsupported array method '.{method}'"));
+                }
+                // Struct method dispatch (`self.method(args)` / `val.method(args)`)
+                if matches!(rv, SymVal::Struct(_)) {
+                    if let Some(helper) = self.fns.get(method) {
+                        if helper.params.len() == args.len() + 1 {
+                            if call_depth >= MAX_SOURCE_CALL_DEPTH {
+                                return Err(format!(
+                                    "method call depth limit ({MAX_SOURCE_CALL_DEPTH}) exceeded at '{method}'"
+                                ));
+                            }
+                            let mut child_vars = BTreeMap::new();
+                            child_vars.insert(helper.params[0].0.clone(), rv);
+                            for ((pname, pty), arg_expr) in
+                                helper.params.iter().skip(1).zip(args.iter())
+                            {
+                                let av = self.eval_expr(arg_expr, env, path, *pty, call_depth)?;
+                                let bound = if let Some(t) = pty {
+                                    self.cast_val(&av, *t)?
+                                } else {
+                                    av
+                                };
+                                child_vars.insert(pname.clone(), bound);
+                            }
+                            let mut child_env = ExecEnv {
+                                vars: child_vars,
+                                has_returned: LIT_FALSE,
+                                has_broken: LIT_FALSE,
+                                has_continued: LIT_FALSE,
+                                ret_val: None,
+                            };
+                            self.active_calls.push(method.clone());
+                            let body_res = self.exec_stmts(
+                                &helper.body,
+                                &mut child_env,
+                                path,
+                                helper.ret_type.or(hint),
+                                call_depth + 1,
+                            );
+                            self.active_calls.pop();
+                            body_res?;
+                            let ret = child_env.ret_val.ok_or_else(|| {
+                                format!("method '{method}' did not return a value")
+                            })?;
+                            return if let Some(rt) = helper.ret_type {
+                                self.cast_val(&ret, rt)
+                            } else {
+                                Ok(ret)
+                            };
+                        }
+                    }
                 }
                 let SymVal::Int { bv: a, ty } = rv else {
                     return Err(format!("method '.{method}' requires integer receiver"));
                 };
+                // 0-argument integer methods
+                if args.is_empty() {
+                    return match method.as_str() {
+                        "abs" => {
+                            if !ty.signed {
+                                return Ok(SymVal::Int { bv: a, ty });
+                            }
+                            if self
+                                .lang
+                                .checks_default_overflow(ty.signed, ty.math_unbounded)
+                            {
+                                let min_v = self.solver.bv_const(1u128 << (ty.width - 1), ty.width);
+                                let is_min = self.solver.bv_eq(&a, &min_v);
+                                let bad = self.solver.and(path, is_min);
+                                self.record_safety_classified(
+                                    bad,
+                                    "ArithmeticOverflow",
+                                    "signed abs() overflow on MIN",
+                                );
+                            }
+                            let neg = self.solver.bv_neg(&a);
+                            let res = self.solver.bv_ite(a.sign_bit(), &neg, &a);
+                            Ok(SymVal::Int { bv: res, ty })
+                        }
+                        "unsigned_abs" => {
+                            let out_ty = SymType::fixed(ty.width, false);
+                            if !ty.signed {
+                                return Ok(SymVal::Int { bv: a, ty: out_ty });
+                            }
+                            let neg = self.solver.bv_neg(&a);
+                            let res = self.solver.bv_ite(a.sign_bit(), &neg, &a);
+                            Ok(SymVal::Int {
+                                bv: res,
+                                ty: out_ty,
+                            })
+                        }
+                        "is_power_of_two" => {
+                            let z = self.solver.bv_const(0, ty.width);
+                            let nz = -self.solver.bv_eq(&a, &z);
+                            let one = self.solver.bv_const(1, ty.width);
+                            let am1 = self.solver.bv_sub(&a, &one);
+                            let masked = self.solver.bv_and(&a, &am1);
+                            let eq0 = self.solver.bv_eq(&masked, &z);
+                            Ok(SymVal::Bool(self.solver.and(nz, eq0)))
+                        }
+                        "count_ones" => {
+                            let out_ty = SymType::fixed(32, false);
+                            let mut sum = self.solver.bv_const(0, 32);
+                            for &bit in &a.bits {
+                                let mut bbits = vec![LIT_FALSE; 32];
+                                bbits[0] = bit;
+                                let term = Bv { bits: bbits };
+                                sum = self.solver.bv_add(&sum, &term);
+                            }
+                            Ok(SymVal::Int {
+                                bv: sum,
+                                ty: out_ty,
+                            })
+                        }
+                        "count_zeros" => {
+                            let out_ty = SymType::fixed(32, false);
+                            let mut sum = self.solver.bv_const(0, 32);
+                            for &bit in &a.bits {
+                                let mut bbits = vec![LIT_FALSE; 32];
+                                bbits[0] = -bit;
+                                let term = Bv { bits: bbits };
+                                sum = self.solver.bv_add(&sum, &term);
+                            }
+                            Ok(SymVal::Int {
+                                bv: sum,
+                                ty: out_ty,
+                            })
+                        }
+                        "leading_zeros" => {
+                            let out_ty = SymType::fixed(32, false);
+                            let mut acc = self.solver.bv_const(ty.width as u128, 32);
+                            for (i, &bit) in a.bits.iter().enumerate().take(ty.width) {
+                                let lz = self.solver.bv_const((ty.width - 1 - i) as u128, 32);
+                                acc = self.solver.bv_ite(bit, &lz, &acc);
+                            }
+                            Ok(SymVal::Int {
+                                bv: acc,
+                                ty: out_ty,
+                            })
+                        }
+                        "trailing_zeros" => {
+                            let out_ty = SymType::fixed(32, false);
+                            let mut acc = self.solver.bv_const(ty.width as u128, 32);
+                            for i in (0..ty.width).rev() {
+                                let bit = a.bits[i];
+                                let tz = self.solver.bv_const(i as u128, 32);
+                                acc = self.solver.bv_ite(bit, &tz, &acc);
+                            }
+                            Ok(SymVal::Int {
+                                bv: acc,
+                                ty: out_ty,
+                            })
+                        }
+                        "swap_bytes" if ty.width.is_multiple_of(8) => {
+                            let nbytes = ty.width / 8;
+                            let mut bits = Vec::with_capacity(ty.width);
+                            for b_idx in (0..nbytes).rev() {
+                                bits.extend_from_slice(&a.bits[b_idx * 8..(b_idx + 1) * 8]);
+                            }
+                            Ok(SymVal::Int {
+                                bv: Bv { bits },
+                                ty,
+                            })
+                        }
+                        other => Err(format!("unsupported 0-arg method '.{other}'")),
+                    };
+                }
+                // 2-argument integer method: `clamp(lo, hi)`
+                if args.len() == 2 && method == "clamp" {
+                    let lo_v = self.eval_expr(&args[0], env, path, Some(ty), call_depth)?;
+                    let hi_v = self.eval_expr(&args[1], env, path, Some(ty), call_depth)?;
+                    let (a2, lo2, ty2) =
+                        self.unify_int_pair(&SymVal::Int { bv: a, ty }, &lo_v, Some(ty))?;
+                    let (_, hi2, _) = self.unify_int_pair(
+                        &SymVal::Int {
+                            bv: a2.clone(),
+                            ty: ty2,
+                        },
+                        &hi_v,
+                        Some(ty2),
+                    )?;
+                    let bad_bounds = if ty2.signed {
+                        self.solver.bv_slt(&hi2, &lo2)
+                    } else {
+                        self.solver.bv_ult(&hi2, &lo2)
+                    };
+                    let bad = self.solver.and(path, bad_bounds);
+                    self.record_safety_classified(
+                        bad,
+                        "ExplicitPanicOrAssert",
+                        "clamp() called with min > max",
+                    );
+                    let lt_lo = if ty2.signed {
+                        self.solver.bv_slt(&a2, &lo2)
+                    } else {
+                        self.solver.bv_ult(&a2, &lo2)
+                    };
+                    let gt_hi = if ty2.signed {
+                        self.solver.bv_slt(&hi2, &a2)
+                    } else {
+                        self.solver.bv_ult(&hi2, &a2)
+                    };
+                    let c1 = self.solver.bv_ite(lt_lo, &lo2, &a2);
+                    let c2 = self.solver.bv_ite(gt_hi, &hi2, &c1);
+                    return Ok(SymVal::Int { bv: c2, ty: ty2 });
+                }
                 if args.len() != 1 {
                     return Err(format!(
                         "unsupported method '.{method}' arity {}",
@@ -940,6 +2022,92 @@ impl<'a> SymExec<'a> {
                     ));
                 }
                 let av = self.eval_expr(&args[0], env, path, Some(ty), call_depth)?;
+                // Shift / rotate methods accept u32 shift amount on any integer width
+                if matches!(
+                    method.as_str(),
+                    "wrapping_shl"
+                        | "wrapping_shr"
+                        | "checked_shl"
+                        | "checked_shr"
+                        | "rotate_left"
+                        | "rotate_right"
+                ) {
+                    let SymVal::Int { bv: sh_raw, .. } = av else {
+                        return Err(format!("method '.{method}' requires integer shift amount"));
+                    };
+                    let sh_w = if sh_raw.width() == ty.width {
+                        sh_raw.clone()
+                    } else if sh_raw.width() < ty.width {
+                        self.solver
+                            .bv_zero_extend(&sh_raw, ty.width - sh_raw.width())
+                    } else {
+                        self.solver.bv_extract(&sh_raw, ty.width - 1, 0)
+                    };
+                    let mask_bv = self.solver.bv_const((ty.width - 1) as u128, ty.width);
+                    let sh_mod = self.solver.bv_and(&sh_w, &mask_bv);
+                    return match method.as_str() {
+                        "wrapping_shl" => Ok(SymVal::Int {
+                            bv: self.solver.bv_shl(&a, &sh_mod),
+                            ty,
+                        }),
+                        "wrapping_shr" => {
+                            let res = if ty.signed {
+                                self.solver.bv_ashr(&a, &sh_mod)
+                            } else {
+                                self.solver.bv_lshr(&a, &sh_mod)
+                            };
+                            Ok(SymVal::Int { bv: res, ty })
+                        }
+                        "checked_shl" | "checked_shr" => {
+                            let cmp_w = sh_raw.width().max(16);
+                            let sh_cmp = if sh_raw.width() < cmp_w {
+                                self.solver.bv_zero_extend(&sh_raw, cmp_w - sh_raw.width())
+                            } else {
+                                sh_raw
+                            };
+                            let w_const = self.solver.bv_const(ty.width as u128, cmp_w);
+                            let ok_lit = self.solver.bv_ult(&sh_cmp, &w_const);
+                            let res = if method == "checked_shl" {
+                                self.solver.bv_shl(&a, &sh_mod)
+                            } else if ty.signed {
+                                self.solver.bv_ashr(&a, &sh_mod)
+                            } else {
+                                self.solver.bv_lshr(&a, &sh_mod)
+                            };
+                            let mut m = BTreeMap::new();
+                            m.insert(String::from("is_some"), SymVal::Bool(ok_lit));
+                            m.insert(String::from("value"), SymVal::Int { bv: res, ty });
+                            Ok(SymVal::Struct(m))
+                        }
+                        "rotate_left" => {
+                            let w_bv = self.solver.bv_const(ty.width as u128, ty.width);
+                            let rem = self.solver.bv_sub(&w_bv, &sh_mod);
+                            let lo = self.solver.bv_shl(&a, &sh_mod);
+                            let hi = self.solver.bv_lshr(&a, &rem);
+                            let z = self.solver.bv_const(0, ty.width);
+                            let is_z = self.solver.bv_eq(&sh_mod, &z);
+                            let rot = self.solver.bv_or(&lo, &hi);
+                            Ok(SymVal::Int {
+                                bv: self.solver.bv_ite(is_z, &a, &rot),
+                                ty,
+                            })
+                        }
+                        "rotate_right" => {
+                            let w_bv = self.solver.bv_const(ty.width as u128, ty.width);
+                            let rem = self.solver.bv_sub(&w_bv, &sh_mod);
+                            let lo = self.solver.bv_lshr(&a, &sh_mod);
+                            let hi = self.solver.bv_shl(&a, &rem);
+                            let z = self.solver.bv_const(0, ty.width);
+                            let is_z = self.solver.bv_eq(&sh_mod, &z);
+                            let rot = self.solver.bv_or(&lo, &hi);
+                            Ok(SymVal::Int {
+                                bv: self.solver.bv_ite(is_z, &a, &rot),
+                                ty,
+                            })
+                        }
+                        _ => unreachable!(),
+                    };
+                }
                 let (a2, b2, ty2) =
                     self.unify_int_pair(&SymVal::Int { bv: a, ty }, &av, Some(ty))?;
                 match method.as_str() {
@@ -955,6 +2123,121 @@ impl<'a> SymExec<'a> {
                         bv: self.solver.bv_mul(&a2, &b2),
                         ty: ty2,
                     }),
+                    "wrapping_div" | "wrapping_rem" => {
+                        let z = self.solver.bv_const(0, ty2.width);
+                        let dz = self.solver.bv_eq(&b2, &z);
+                        let bad = self.solver.and(path, dz);
+                        self.record_safety_classified(
+                            bad,
+                            "DivisionByZero",
+                            "division/remainder by zero",
+                        );
+                        let (q, r) = if ty2.signed {
+                            self.solver.bv_sdiv_srem(&a2, &b2)
+                        } else {
+                            self.solver.bv_udiv_urem(&a2, &b2)
+                        };
+                        Ok(SymVal::Int {
+                            bv: if method == "wrapping_div" { q } else { r },
+                            ty: ty2,
+                        })
+                    }
+                    "checked_add" | "overflowing_add" => {
+                        let sum = self.solver.bv_add(&a2, &b2);
+                        let ovf = if ty2.signed {
+                            let same_s = self.solver.iff(a2.sign_bit(), b2.sign_bit());
+                            let diff_r = self.solver.xor(a2.sign_bit(), sum.sign_bit());
+                            self.solver.and(same_s, diff_r)
+                        } else {
+                            self.solver.bv_ult(&sum, &a2)
+                        };
+                        let mut m = BTreeMap::new();
+                        if method == "checked_add" {
+                            m.insert(String::from("is_some"), SymVal::Bool(-ovf));
+                            m.insert(String::from("value"), SymVal::Int { bv: sum, ty: ty2 });
+                        } else {
+                            m.insert(String::from("0"), SymVal::Int { bv: sum, ty: ty2 });
+                            m.insert(String::from("1"), SymVal::Bool(ovf));
+                        }
+                        Ok(SymVal::Struct(m))
+                    }
+                    "checked_sub" | "overflowing_sub" => {
+                        let diff = self.solver.bv_sub(&a2, &b2);
+                        let ovf = if ty2.signed {
+                            let diff_s = self.solver.xor(a2.sign_bit(), b2.sign_bit());
+                            let diff_r = self.solver.xor(a2.sign_bit(), diff.sign_bit());
+                            self.solver.and(diff_s, diff_r)
+                        } else {
+                            self.solver.bv_ult(&a2, &b2)
+                        };
+                        let mut m = BTreeMap::new();
+                        if method == "checked_sub" {
+                            m.insert(String::from("is_some"), SymVal::Bool(-ovf));
+                            m.insert(String::from("value"), SymVal::Int { bv: diff, ty: ty2 });
+                        } else {
+                            m.insert(String::from("0"), SymVal::Int { bv: diff, ty: ty2 });
+                            m.insert(String::from("1"), SymVal::Bool(ovf));
+                        }
+                        Ok(SymVal::Struct(m))
+                    }
+                    "checked_mul" | "overflowing_mul" => {
+                        let (prod, ovf) = self.checked_mul(&a2, &b2, ty2.signed);
+                        let mut m = BTreeMap::new();
+                        if method == "checked_mul" {
+                            m.insert(String::from("is_some"), SymVal::Bool(-ovf));
+                            m.insert(String::from("value"), SymVal::Int { bv: prod, ty: ty2 });
+                        } else {
+                            m.insert(String::from("0"), SymVal::Int { bv: prod, ty: ty2 });
+                            m.insert(String::from("1"), SymVal::Bool(ovf));
+                        }
+                        Ok(SymVal::Struct(m))
+                    }
+                    "checked_div" | "checked_rem" => {
+                        let z = self.solver.bv_const(0, ty2.width);
+                        let dz = self.solver.bv_eq(&b2, &z);
+                        let bad = if ty2.signed {
+                            let min_v = self.solver.bv_const(1u128 << (ty2.width - 1), ty2.width);
+                            let neg1 = self.solver.bv_const_ones(ty2.width);
+                            let is_min = self.solver.bv_eq(&a2, &min_v);
+                            let is_m1 = self.solver.bv_eq(&b2, &neg1);
+                            let ovf = self.solver.and(is_min, is_m1);
+                            self.solver.or(dz, ovf)
+                        } else {
+                            dz
+                        };
+                        let (q, r) = if ty2.signed {
+                            self.solver.bv_sdiv_srem(&a2, &b2)
+                        } else {
+                            self.solver.bv_udiv_urem(&a2, &b2)
+                        };
+                        let mut m = BTreeMap::new();
+                        m.insert(String::from("is_some"), SymVal::Bool(-bad));
+                        m.insert(
+                            String::from("value"),
+                            SymVal::Int {
+                                bv: if method == "checked_div" { q } else { r },
+                                ty: ty2,
+                            },
+                        );
+                        Ok(SymVal::Struct(m))
+                    }
+                    "saturating_mul" => {
+                        let (prod, ovf) = self.checked_mul(&a2, &b2, ty2.signed);
+                        let sat = if ty2.signed {
+                            let neg_res = self.solver.xor(a2.sign_bit(), b2.sign_bit());
+                            let max_s = self
+                                .solver
+                                .bv_const((1u128 << (ty2.width - 1)) - 1, ty2.width);
+                            let min_s = self.solver.bv_const(1u128 << (ty2.width - 1), ty2.width);
+                            self.solver.bv_ite(neg_res, &min_s, &max_s)
+                        } else {
+                            self.solver.bv_const_ones(ty2.width)
+                        };
+                        Ok(SymVal::Int {
+                            bv: self.solver.bv_ite(ovf, &sat, &prod),
+                            ty: ty2,
+                        })
+                    }
                     "saturating_add" => {
                         let sum = self.solver.bv_add(&a2, &b2);
                         let res = if ty2.signed {
@@ -1089,17 +2372,207 @@ impl<'a> SymExec<'a> {
                     }
                     ("len", 1) => {
                         let a = self.eval_expr(&args[0], env, path, hint, call_depth)?;
-                        let SymVal::Array(elems) = a else {
-                            return Err(String::from("len() requires fixed-size local array"));
-                        };
                         let len_ty = match self.lang {
                             SourceLang::Python | SourceLang::TypeScript => SymType::MATH_INT,
                             _ => SymType::fixed(64, false),
                         };
+                        return match a {
+                            SymVal::Array(elems) => Ok(SymVal::Int {
+                                bv: self.solver.bv_const(elems.len() as u128, len_ty.width),
+                                ty: len_ty,
+                            }),
+                            SymVal::Slice { len_bv, .. } => {
+                                let lb = if len_bv.width() == len_ty.width {
+                                    len_bv
+                                } else if len_bv.width() < len_ty.width {
+                                    self.solver
+                                        .bv_zero_extend(&len_bv, len_ty.width - len_bv.width())
+                                } else {
+                                    self.solver.bv_extract(&len_bv, len_ty.width - 1, 0)
+                                };
+                                Ok(SymVal::Int { bv: lb, ty: len_ty })
+                            }
+                            _ => Err(String::from("len() requires array or slice")),
+                        };
+                    }
+                    ("@min", 2) => {
+                        let a = self.eval_expr(&args[0], env, path, hint, call_depth)?;
+                        let b = self.eval_expr(&args[1], env, path, Some(a.ty()), call_depth)?;
+                        let (a2, b2, ty) = self.unify_int_pair(&a, &b, hint)?;
+                        let lt = if ty.signed {
+                            self.solver.bv_slt(&a2, &b2)
+                        } else {
+                            self.solver.bv_ult(&a2, &b2)
+                        };
                         return Ok(SymVal::Int {
-                            bv: self.solver.bv_const(elems.len() as u128, len_ty.width),
-                            ty: len_ty,
+                            bv: self.solver.bv_ite(lt, &a2, &b2),
+                            ty,
                         });
+                    }
+                    ("@max", 2) => {
+                        let a = self.eval_expr(&args[0], env, path, hint, call_depth)?;
+                        let b = self.eval_expr(&args[1], env, path, Some(a.ty()), call_depth)?;
+                        let (a2, b2, ty) = self.unify_int_pair(&a, &b, hint)?;
+                        let gt = if ty.signed {
+                            self.solver.bv_slt(&b2, &a2)
+                        } else {
+                            self.solver.bv_ult(&b2, &a2)
+                        };
+                        return Ok(SymVal::Int {
+                            bv: self.solver.bv_ite(gt, &a2, &b2),
+                            ty,
+                        });
+                    }
+                    ("@abs", 1) => {
+                        let a = self.eval_expr(&args[0], env, path, hint, call_depth)?;
+                        let SymVal::Int { bv, ty } = a else {
+                            return Err(String::from("@abs() requires integer"));
+                        };
+                        let out_ty = SymType::fixed(ty.width, false);
+                        let res = if ty.signed {
+                            let neg = self.solver.bv_neg(&bv);
+                            self.solver.bv_ite(bv.sign_bit(), &neg, &bv)
+                        } else {
+                            bv
+                        };
+                        return Ok(SymVal::Int {
+                            bv: res,
+                            ty: out_ty,
+                        });
+                    }
+                    ("@intCast" | "@truncate", 1) => {
+                        let a = self.eval_expr(&args[0], env, path, hint, call_depth)?;
+                        return if let Some(h) = hint {
+                            self.cast_val(&a, h)
+                        } else {
+                            Ok(a)
+                        };
+                    }
+                    ("@clz" | "__builtin_clz" | "__builtin_clzll", 1) => {
+                        let a = self.eval_expr(&args[0], env, path, None, call_depth)?;
+                        let SymVal::Int { bv, ty } = a else {
+                            return Err(format!("{name}() requires integer"));
+                        };
+                        if name.starts_with("__builtin_") {
+                            let z = self.solver.bv_const(0, ty.width);
+                            let is_z = self.solver.bv_eq(&bv, &z);
+                            let bad = self.solver.and(path, is_z);
+                            self.record_safety_classified(
+                                bad,
+                                "ArithmeticOverflow",
+                                "__builtin_clz(0) is undefined behavior in C/C++",
+                            );
+                        }
+                        let out_ty = SymType::fixed(32, false);
+                        let mut acc = self.solver.bv_const(ty.width as u128, 32);
+                        for (i, &bit) in bv.bits.iter().enumerate().take(ty.width) {
+                            let lz = self.solver.bv_const((ty.width - 1 - i) as u128, 32);
+                            acc = self.solver.bv_ite(bit, &lz, &acc);
+                        }
+                        return Ok(SymVal::Int {
+                            bv: acc,
+                            ty: out_ty,
+                        });
+                    }
+                    ("@ctz" | "__builtin_ctz" | "__builtin_ctzll", 1) => {
+                        let a = self.eval_expr(&args[0], env, path, None, call_depth)?;
+                        let SymVal::Int { bv, ty } = a else {
+                            return Err(format!("{name}() requires integer"));
+                        };
+                        if name.starts_with("__builtin_") {
+                            let z = self.solver.bv_const(0, ty.width);
+                            let is_z = self.solver.bv_eq(&bv, &z);
+                            let bad = self.solver.and(path, is_z);
+                            self.record_safety_classified(
+                                bad,
+                                "ArithmeticOverflow",
+                                "__builtin_ctz(0) is undefined behavior in C/C++",
+                            );
+                        }
+                        let out_ty = SymType::fixed(32, false);
+                        let mut acc = self.solver.bv_const(ty.width as u128, 32);
+                        for i in (0..ty.width).rev() {
+                            let tz = self.solver.bv_const(i as u128, 32);
+                            acc = self.solver.bv_ite(bv.bits[i], &tz, &acc);
+                        }
+                        return Ok(SymVal::Int {
+                            bv: acc,
+                            ty: out_ty,
+                        });
+                    }
+                    ("@popCount" | "__builtin_popcount" | "__builtin_popcountll", 1) => {
+                        let a = self.eval_expr(&args[0], env, path, None, call_depth)?;
+                        let SymVal::Int { bv, .. } = a else {
+                            return Err(format!("{name}() requires integer"));
+                        };
+                        let out_ty = SymType::fixed(32, false);
+                        let mut sum = self.solver.bv_const(0, 32);
+                        for &bit in &bv.bits {
+                            let mut bbits = vec![LIT_FALSE; 32];
+                            bbits[0] = bit;
+                            sum = self.solver.bv_add(&sum, &Bv { bits: bbits });
+                        }
+                        return Ok(SymVal::Int {
+                            bv: sum,
+                            ty: out_ty,
+                        });
+                    }
+                    ("@byteSwap" | "__builtin_bswap32" | "__builtin_bswap64", 1) => {
+                        let a = self.eval_expr(&args[0], env, path, None, call_depth)?;
+                        let SymVal::Int { bv, ty } = a else {
+                            return Err(format!("{name}() requires integer"));
+                        };
+                        let nbytes = ty.width / 8;
+                        let mut bits = Vec::with_capacity(ty.width);
+                        for b_idx in (0..nbytes).rev() {
+                            bits.extend_from_slice(&bv.bits[b_idx * 8..(b_idx + 1) * 8]);
+                        }
+                        return Ok(SymVal::Int {
+                            bv: Bv { bits },
+                            ty,
+                        });
+                    }
+                    ("@addWithOverflow" | "@subWithOverflow" | "@mulWithOverflow", 2) => {
+                        let a = self.eval_expr(&args[0], env, path, hint, call_depth)?;
+                        let b = self.eval_expr(&args[1], env, path, Some(a.ty()), call_depth)?;
+                        let (a2, b2, ty2) = self.unify_int_pair(&a, &b, hint)?;
+                        let (res, ovf) = match name.as_str() {
+                            "@addWithOverflow" => {
+                                let sum = self.solver.bv_add(&a2, &b2);
+                                let ovf = if ty2.signed {
+                                    let same_s = self.solver.iff(a2.sign_bit(), b2.sign_bit());
+                                    let diff_r = self.solver.xor(a2.sign_bit(), sum.sign_bit());
+                                    self.solver.and(same_s, diff_r)
+                                } else {
+                                    self.solver.bv_ult(&sum, &a2)
+                                };
+                                (sum, ovf)
+                            }
+                            "@subWithOverflow" => {
+                                let diff = self.solver.bv_sub(&a2, &b2);
+                                let ovf = if ty2.signed {
+                                    let diff_s = self.solver.xor(a2.sign_bit(), b2.sign_bit());
+                                    let diff_r = self.solver.xor(a2.sign_bit(), diff.sign_bit());
+                                    self.solver.and(diff_s, diff_r)
+                                } else {
+                                    self.solver.bv_ult(&a2, &b2)
+                                };
+                                (diff, ovf)
+                            }
+                            _ => self.checked_mul(&a2, &b2, ty2.signed),
+                        };
+                        let mut m = BTreeMap::new();
+                        m.insert(String::from("0"), SymVal::Int { bv: res, ty: ty2 });
+                        let mut obits = vec![LIT_FALSE; 8];
+                        obits[0] = ovf;
+                        m.insert(
+                            String::from("1"),
+                            SymVal::Int {
+                                bv: Bv { bits: obits },
+                                ty: SymType::fixed(8, false),
+                            },
+                        );
+                        return Ok(SymVal::Struct(m));
                     }
                     ("int" | "BigInt", 1) => {
                         let a = self.eval_expr(
@@ -1112,6 +2585,160 @@ impl<'a> SymExec<'a> {
                         return self.cast_val(&a, SymType::MATH_INT);
                     }
                     _ => {}
+                }
+
+                // Modular inter-procedural contract summary (O(1) non-recursive callee abstraction)
+                let short_name = name
+                    .rsplit_once("::")
+                    .or_else(|| name.rsplit_once('.'))
+                    .map(|(_, s)| s)
+                    .unwrap_or(name.as_str());
+                let summary_opt = self
+                    .callee_contracts
+                    .get(name)
+                    .or_else(|| self.callee_contracts.get(short_name))
+                    .filter(|_| {
+                        name.as_str() != self.root_fn
+                            && short_name != self.root_fn
+                            && !self
+                                .active_calls
+                                .iter()
+                                .any(|c| c == name || c == short_name)
+                    });
+                if let Some(summary) = summary_opt {
+                    let has_mut_param = summary
+                        .contract
+                        .params
+                        .values()
+                        .any(|t| is_mutable_param_type(t));
+                    if !has_mut_param && summary.contract.params.len() == args.len() {
+                        let ordered_names: Vec<String> = if summary.param_order.len() == args.len()
+                        {
+                            summary.param_order.clone()
+                        } else if let Some(h) = self.fns.get(name) {
+                            h.params.iter().map(|(n, _)| n.clone()).collect()
+                        } else if args.len() <= 1 {
+                            summary.contract.params.keys().cloned().collect()
+                        } else {
+                            Vec::new()
+                        };
+                        if ordered_names.len() == args.len()
+                            && ordered_names
+                                .iter()
+                                .all(|n| summary.contract.params.contains_key(n))
+                        {
+                            let mut evaluated_args = Vec::with_capacity(args.len());
+                            let mut eval_ok = true;
+                            for (pname, arg_expr) in ordered_names.iter().zip(args.iter()) {
+                                let p_ty_str = &summary.contract.params[pname];
+                                let p_hint = SymType::parse(p_ty_str, self.lang);
+                                match self.eval_expr(arg_expr, env, path, p_hint, call_depth) {
+                                    Ok(av) => {
+                                        let cast_v = if let Some(pt) = p_hint {
+                                            self.cast_val(&av, pt).unwrap_or(av)
+                                        } else {
+                                            av
+                                        };
+                                        evaluated_args.push((pname.clone(), cast_v));
+                                    }
+                                    Err(_) => {
+                                        eval_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if eval_ok {
+                                let live_path = self.solver.and(path, -env.has_returned);
+                                let mut c_vars = BTreeMap::new();
+                                let mut bind_ok = true;
+                                for (pname, val) in &evaluated_args {
+                                    if flatten_symval_to_contract(
+                                        self.solver,
+                                        pname,
+                                        val,
+                                        &mut c_vars,
+                                    )
+                                    .is_err()
+                                        || flatten_symval_to_contract(
+                                            self.solver,
+                                            &format!("old::{pname}"),
+                                            val,
+                                            &mut c_vars,
+                                        )
+                                        .is_err()
+                                    {
+                                        bind_ok = false;
+                                        break;
+                                    }
+                                }
+                                if bind_ok {
+                                    self.summary_counter += 1;
+                                    let ret_var_name = format!(
+                                        "__call_ret_{}_{}",
+                                        short_name, self.summary_counter
+                                    );
+                                    let mut ret_extra = Vec::new();
+                                    let mut ret_meta = Vec::new();
+                                    if let Ok(fresh_ret) = alloc_param_symval(
+                                        self.solver,
+                                        &ret_var_name,
+                                        None,
+                                        &summary.return_type,
+                                        self.lang,
+                                        &mut ret_extra,
+                                        &mut ret_meta,
+                                    ) {
+                                        if flatten_symval_to_contract(
+                                            self.solver,
+                                            "result",
+                                            &fresh_ret,
+                                            &mut c_vars,
+                                        )
+                                        .is_ok()
+                                        {
+                                            if let (Ok(req_ast), Ok(ens_ast)) = (
+                                                parse_predicate(&summary.contract.requires_expr),
+                                                parse_predicate(&summary.contract.ensures_expr),
+                                            ) {
+                                                if let (
+                                                    Ok(ContractBvTerm::Bool(req_lit)),
+                                                    Ok(ContractBvTerm::Bool(ens_lit)),
+                                                ) = (
+                                                    lower_contract_expr_dyn(
+                                                        self.solver,
+                                                        &req_ast,
+                                                        &c_vars,
+                                                    ),
+                                                    lower_contract_expr_dyn(
+                                                        self.solver,
+                                                        &ens_ast,
+                                                        &c_vars,
+                                                    ),
+                                                ) {
+                                                    let not_req = self.solver.not(req_lit);
+                                                    let pre_fail =
+                                                        self.solver.and(live_path, not_req);
+                                                    self.record_safety(
+                                                        pre_fail,
+                                                        &format!(
+                                                            "callee `{short_name}` precondition violated"
+                                                        ),
+                                                    );
+                                                    for ep in ret_extra {
+                                                        self.solver.assert_true(ep);
+                                                    }
+                                                    let not_path = self.solver.not(live_path);
+                                                    let imp = self.solver.or(not_path, ens_lit);
+                                                    self.solver.assert_true(imp);
+                                                    return Ok(fresh_ret);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // Intra-file pure helper function inlining
@@ -1144,15 +2771,20 @@ impl<'a> SymExec<'a> {
                 let mut child_env = ExecEnv {
                     vars: child_vars,
                     has_returned: LIT_FALSE,
+                    has_broken: LIT_FALSE,
+                    has_continued: LIT_FALSE,
                     ret_val: None,
                 };
-                self.exec_stmts(
+                self.active_calls.push(name.clone());
+                let body_res = self.exec_stmts(
                     &helper.body,
                     &mut child_env,
                     path,
                     helper.ret_type.or(hint),
                     call_depth + 1,
-                )?;
+                );
+                self.active_calls.pop();
+                body_res?;
                 let ret = child_env
                     .ret_val
                     .ok_or_else(|| format!("helper '{name}' did not return a value"))?;
@@ -1174,12 +2806,55 @@ impl<'a> SymExec<'a> {
         call_depth: usize,
     ) -> Result<(), String> {
         for stmt in stmts {
-            let active = self.solver.and(path, -env.has_returned);
+            if let Stmt::Line(ln) = stmt {
+                self.cur_line = *ln;
+                continue;
+            }
+            let active = self.active_in(env, path);
             if active == LIT_FALSE {
                 break;
             }
             match stmt {
-                Stmt::Noop => {}
+                Stmt::Line(_) | Stmt::Noop => {}
+                Stmt::Break => {
+                    env.has_broken = self.solver.or(env.has_broken, active);
+                }
+                Stmt::Continue => {
+                    env.has_continued = self.solver.or(env.has_continued, active);
+                }
+                Stmt::LetTuple { names, init } => {
+                    let v = self.eval_expr(init, env, active, None, call_depth)?;
+                    match v {
+                        SymVal::Struct(fields) => {
+                            for (idx, nm) in names.iter().enumerate() {
+                                if nm == "_" {
+                                    continue;
+                                }
+                                let fv =
+                                    fields.get(&idx.to_string()).cloned().ok_or_else(|| {
+                                        format!("tuple destructuring missing element {idx}")
+                                    })?;
+                                env.vars.insert(nm.clone(), fv);
+                            }
+                        }
+                        SymVal::Array(elems) => {
+                            for (idx, nm) in names.iter().enumerate() {
+                                if nm == "_" {
+                                    continue;
+                                }
+                                let fv = elems.get(idx).cloned().ok_or_else(|| {
+                                    format!("array destructuring missing element {idx}")
+                                })?;
+                                env.vars.insert(nm.clone(), fv);
+                            }
+                        }
+                        _ => {
+                            return Err(String::from(
+                                "tuple destructuring requires a tuple or fixed array value",
+                            ));
+                        }
+                    }
+                }
                 Stmt::Expr(e) => {
                     let _ = self.eval_expr(e, env, active, None, call_depth)?;
                 }
@@ -1233,6 +2908,18 @@ impl<'a> SymExec<'a> {
                     let bad = self.solver.and(active, -c);
                     self.record_safety(bad, "user assertion violated");
                 }
+                Stmt::LoopInvariant(cond_e) => {
+                    let SymVal::Bool(c) =
+                        self.eval_expr(cond_e, env, active, Some(SymType::BOOL), call_depth)?
+                    else {
+                        return Err(String::from("loop_invariant condition must be boolean"));
+                    };
+                    let bad = self.solver.and(active, -c);
+                    self.record_safety(bad, "loop invariant violated");
+                }
+                Stmt::LoopDecreases(dec_e) => {
+                    let _ = self.eval_expr(dec_e, env, active, None, call_depth)?;
+                }
                 Stmt::Let { name, ty, init } => {
                     let v = self.eval_expr(init, env, active, *ty, call_depth)?;
                     let bound = if let Some(t) = ty {
@@ -1247,9 +2934,11 @@ impl<'a> SymExec<'a> {
                         .vars
                         .get(name)
                         .cloned()
-                        .ok_or_else(|| format!("unknown array variable '{name}'"))?;
-                    let SymVal::Array(mut elems) = prev_arr else {
-                        return Err(format!("'{name}' is not an array"));
+                        .ok_or_else(|| format!("unknown array/slice variable '{name}'"))?;
+                    let (mut elems, dyn_len_opt) = match prev_arr {
+                        SymVal::Array(elems) => (elems, None),
+                        SymVal::Slice { elems, len_bv } => (elems, Some(len_bv)),
+                        _ => return Err(format!("'{name}' is not an array or slice")),
                     };
                     let idx_v = self.eval_expr(index, env, active, None, call_depth)?;
                     let SymVal::Int {
@@ -1257,11 +2946,22 @@ impl<'a> SymExec<'a> {
                         ty: idx_ty,
                     } = idx_v
                     else {
-                        return Err(String::from("array index must be an integer"));
+                        return Err(String::from("array/slice index must be an integer"));
                     };
                     let elem_hint = elems.first().map(SymVal::ty);
                     let rhs_v = self.eval_expr(rhs, env, active, elem_hint, call_depth)?;
-                    let len_bv = self.solver.bv_const(elems.len() as u128, idx_bv.width());
+                    let len_bv = match &dyn_len_opt {
+                        Some(lb) => {
+                            if lb.width() == idx_bv.width() {
+                                lb.clone()
+                            } else if lb.width() < idx_bv.width() {
+                                self.solver.bv_zero_extend(lb, idx_bv.width() - lb.width())
+                            } else {
+                                self.solver.bv_extract(lb, idx_bv.width() - 1, 0)
+                            }
+                        }
+                        None => self.solver.bv_const(elems.len() as u128, idx_bv.width()),
+                    };
                     let ge_len = if idx_ty.signed {
                         self.solver.bv_sle(&len_bv, &idx_bv)
                     } else {
@@ -1275,7 +2975,11 @@ impl<'a> SymExec<'a> {
                         ge_len
                     };
                     let bad = self.solver.and(active, oob);
-                    self.record_safety(bad, "array index out of bounds");
+                    self.record_safety_classified(
+                        bad,
+                        "IndexOutOfBounds",
+                        "array/slice index out of bounds",
+                    );
 
                     for (k, elem) in elems.iter_mut().enumerate() {
                         let k_bv = self.solver.bv_const(k as u128, idx_bv.width());
@@ -1283,7 +2987,11 @@ impl<'a> SymExec<'a> {
                         let write_k = self.solver.and(active, is_k);
                         *elem = self.mux_val(write_k, &rhs_v, elem)?;
                     }
-                    env.vars.insert(name.clone(), SymVal::Array(elems));
+                    let updated = match dyn_len_opt {
+                        Some(lb) => SymVal::Slice { elems, len_bv: lb },
+                        None => SymVal::Array(elems),
+                    };
+                    env.vars.insert(name.clone(), updated);
                 }
                 Stmt::FieldAssign {
                     name,
@@ -1413,39 +3121,375 @@ impl<'a> SymExec<'a> {
                     *env = self.merge_envs(c, &t_env, &e_env)?;
                 }
                 Stmt::While { cond, body } => {
+                    // Extract leading loop_invariant(...) / loop_decreases(...) annotations.
+                    let mut invariants: Vec<&SExpr> = Vec::new();
+                    let mut decreases_opt: Option<&SExpr> = None;
+                    let mut body_start = 0usize;
+                    while body_start < body.len() {
+                        match &body[body_start] {
+                            Stmt::LoopInvariant(e) => {
+                                invariants.push(e);
+                                body_start += 1;
+                            }
+                            Stmt::LoopDecreases(e) => {
+                                if decreases_opt.is_some() {
+                                    return Err(String::from(
+                                        "duplicate loop_decreases annotation in while loop",
+                                    ));
+                                }
+                                decreases_opt = Some(e);
+                                body_start += 1;
+                            }
+                            Stmt::Line(ln) => {
+                                self.cur_line = *ln;
+                                body_start += 1;
+                            }
+                            Stmt::Noop => {
+                                body_start += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+
+                    if !invariants.is_empty() {
+                        let rest_body = &body[body_start..];
+                        if stmts_may_return(rest_body) {
+                            return Err(String::from(
+                                "inductive loop_invariant does not allow early return/break/continue inside while body",
+                            ));
+                        }
+                        let loop_entry = self.active_in(env, path);
+                        if loop_entry != LIT_FALSE {
+                            // 1. Base case: every loop invariant must hold on loop entry.
+                            let mut entry_guard = loop_entry;
+                            for inv in &invariants {
+                                let SymVal::Bool(c_entry) = self.eval_expr(
+                                    inv,
+                                    env,
+                                    entry_guard,
+                                    Some(SymType::BOOL),
+                                    call_depth,
+                                )?
+                                else {
+                                    return Err(String::from(
+                                        "loop_invariant condition must be boolean",
+                                    ));
+                                };
+                                let bad = self.solver.and(loop_entry, -c_entry);
+                                self.record_safety(bad, "loop invariant violated on entry");
+                                entry_guard = self.solver.and(entry_guard, c_entry);
+                            }
+
+                            // 2. Collect existing outer variables mutated by the loop body.
+                            let mut raw_modified = BTreeSet::new();
+                            collect_assigned_vars(rest_body, &mut raw_modified);
+                            let modified: Vec<String> = raw_modified
+                                .into_iter()
+                                .filter(|k| env.vars.contains_key(k))
+                                .collect();
+
+                            // 3. Inductive step on an independent havoc state (`step_havoc_env`).
+                            let mut step_havoc_env = env.clone();
+                            for vname in &modified {
+                                let template = env.vars[vname].clone();
+                                let fresh =
+                                    self.havoc_symval_like(&format!("step_{vname}"), &template);
+                                step_havoc_env.vars.insert(vname.clone(), fresh);
+                            }
+                            let mut step_inv_all = LIT_TRUE;
+                            let mut step_inv_guard = loop_entry;
+                            for inv in &invariants {
+                                let SymVal::Bool(ci) = self.eval_expr(
+                                    inv,
+                                    &mut step_havoc_env,
+                                    step_inv_guard,
+                                    Some(SymType::BOOL),
+                                    call_depth,
+                                )?
+                                else {
+                                    return Err(String::from(
+                                        "loop_invariant condition must be boolean",
+                                    ));
+                                };
+                                step_inv_all = self.solver.and(step_inv_all, ci);
+                                step_inv_guard = self.solver.and(step_inv_guard, ci);
+                            }
+                            let step_cond_guard = self.solver.and(loop_entry, step_inv_all);
+                            let SymVal::Bool(step_cond) = self.eval_expr(
+                                cond,
+                                &mut step_havoc_env,
+                                step_cond_guard,
+                                Some(SymType::BOOL),
+                                call_depth,
+                            )?
+                            else {
+                                return Err(String::from("while condition must be boolean"));
+                            };
+                            let step_path = self.solver.and(step_cond_guard, step_cond);
+
+                            // Total-correctness decreasing measure (before body).
+                            let rank_before = self.eval_loop_measure(
+                                decreases_opt,
+                                cond,
+                                &mut step_havoc_env,
+                                step_path,
+                                call_depth,
+                            )?;
+                            let zero_m = self.solver.bv_const(0, MEASURE_WIDTH);
+                            let ge0 = self.solver.bv_sle(&zero_m, &rank_before);
+                            let neg_rank = self.solver.and(step_path, -ge0);
+                            self.record_safety(
+                                neg_rank,
+                                "loop_decreases measure must be non-negative",
+                            );
+
+                            // Execute one inductive iteration of `rest_body`.
+                            let mut step_after_env = step_havoc_env.clone();
+                            self.exec_stmts(
+                                rest_body,
+                                &mut step_after_env,
+                                step_path,
+                                ret_hint,
+                                call_depth,
+                            )?;
+                            step_after_env
+                                .vars
+                                .retain(|k, _| step_havoc_env.vars.contains_key(k));
+
+                            // Check preservation of every invariant after body.
+                            let mut after_guard = step_path;
+                            for inv in &invariants {
+                                let SymVal::Bool(c_after) = self.eval_expr(
+                                    inv,
+                                    &mut step_after_env,
+                                    after_guard,
+                                    Some(SymType::BOOL),
+                                    call_depth,
+                                )?
+                                else {
+                                    return Err(String::from(
+                                        "loop_invariant condition must be boolean",
+                                    ));
+                                };
+                                let not_pres = self.solver.and(step_path, -c_after);
+                                self.record_safety(
+                                    not_pres,
+                                    "loop invariant not preserved by loop body",
+                                );
+                                after_guard = self.solver.and(after_guard, c_after);
+                            }
+
+                            // Check strict decrease of ranking measure after body.
+                            let rank_after = self.eval_loop_measure(
+                                decreases_opt,
+                                cond,
+                                &mut step_after_env,
+                                step_path,
+                                call_depth,
+                            )?;
+                            let dec_ok = self.solver.bv_slt(&rank_after, &rank_before);
+                            let not_dec = self.solver.and(step_path, -dec_ok);
+                            self.record_safety(
+                                not_dec,
+                                "loop_decreases measure did not strictly decrease",
+                            );
+
+                            // 4. Independent post-loop exit state (`exit_havoc_env`), guarded by
+                            //    `!safety_fail` so a failed inductive/termination check is never
+                            //    masked by an unsatisfiable exit condition.
+                            let mut exit_havoc_env = env.clone();
+                            for vname in &modified {
+                                let template = env.vars[vname].clone();
+                                let fresh =
+                                    self.havoc_symval_like(&format!("exit_{vname}"), &template);
+                                exit_havoc_env.vars.insert(vname.clone(), fresh);
+                            }
+                            let exit_safe_guard = self.solver.and(loop_entry, -self.safety_fail);
+                            let mut exit_inv_all = LIT_TRUE;
+                            let mut exit_inv_guard = exit_safe_guard;
+                            for inv in &invariants {
+                                let SymVal::Bool(ci) = self.eval_expr(
+                                    inv,
+                                    &mut exit_havoc_env,
+                                    exit_inv_guard,
+                                    Some(SymType::BOOL),
+                                    call_depth,
+                                )?
+                                else {
+                                    return Err(String::from(
+                                        "loop_invariant condition must be boolean",
+                                    ));
+                                };
+                                exit_inv_all = self.solver.and(exit_inv_all, ci);
+                                exit_inv_guard = self.solver.and(exit_inv_guard, ci);
+                            }
+                            let exit_cond_guard = self.solver.and(exit_safe_guard, exit_inv_all);
+                            let SymVal::Bool(exit_cond) = self.eval_expr(
+                                cond,
+                                &mut exit_havoc_env,
+                                exit_cond_guard,
+                                Some(SymType::BOOL),
+                                call_depth,
+                            )?
+                            else {
+                                return Err(String::from("while condition must be boolean"));
+                            };
+                            let exit_fact = self.solver.and(exit_inv_all, -exit_cond);
+                            let exit_imp = self.solver.implies(exit_safe_guard, exit_fact);
+                            self.solver.assert_true(exit_imp);
+                            *env = self.merge_envs(loop_entry, &exit_havoc_env, env)?;
+                        }
+                    } else {
+                        let outer_broken = env.has_broken;
+                        let outer_cont = env.has_continued;
+                        env.has_broken = LIT_FALSE;
+                        env.has_continued = LIT_FALSE;
+                        for _ in 0..self.unwind {
+                            let loop_active = self.active_in(env, path);
+                            if loop_active == LIT_FALSE {
+                                break;
+                            }
+                            let SymVal::Bool(c) = self.eval_expr(
+                                cond,
+                                env,
+                                loop_active,
+                                Some(SymType::BOOL),
+                                call_depth,
+                            )?
+                            else {
+                                return Err(String::from("while condition must be boolean"));
+                            };
+                            let iter_path = self.solver.and(loop_active, c);
+                            if iter_path == LIT_FALSE {
+                                break;
+                            }
+                            let mut body_env = env.clone();
+                            self.exec_stmts(body, &mut body_env, iter_path, ret_hint, call_depth)?;
+                            body_env.has_continued = LIT_FALSE;
+                            *env = self.merge_envs(iter_path, &body_env, env)?;
+                        }
+                        // Sound CBMC/Kani unwinding assertion after `unwind` iterations
+                        let rem_active = self.active_in(env, path);
+                        if rem_active != LIT_FALSE {
+                            let SymVal::Bool(still_true) = self.eval_expr(
+                                cond,
+                                env,
+                                rem_active,
+                                Some(SymType::BOOL),
+                                call_depth,
+                            )?
+                            else {
+                                return Err(String::from("while condition must be boolean"));
+                            };
+                            let unw = self.solver.and(rem_active, still_true);
+                            self.unwind_fail = self.solver.or(self.unwind_fail, unw);
+                        }
+                        env.has_broken = outer_broken;
+                        env.has_continued = outer_cont;
+                    }
+                }
+                Stmt::Loop { body } => {
+                    let outer_broken = env.has_broken;
+                    let outer_cont = env.has_continued;
+                    env.has_broken = LIT_FALSE;
+                    env.has_continued = LIT_FALSE;
                     for _ in 0..self.unwind {
-                        let loop_active = self.solver.and(path, -env.has_returned);
+                        let loop_active = self.active_in(env, path);
                         if loop_active == LIT_FALSE {
                             break;
                         }
-                        let SymVal::Bool(c) = self.eval_expr(
-                            cond,
-                            env,
-                            loop_active,
-                            Some(SymType::BOOL),
-                            call_depth,
-                        )?
-                        else {
-                            return Err(String::from("while condition must be boolean"));
+                        let mut body_env = env.clone();
+                        self.exec_stmts(body, &mut body_env, loop_active, ret_hint, call_depth)?;
+                        body_env.has_continued = LIT_FALSE;
+                        *env = self.merge_envs(loop_active, &body_env, env)?;
+                    }
+                    let rem_active = self.active_in(env, path);
+                    if rem_active != LIT_FALSE {
+                        self.unwind_fail = self.solver.or(self.unwind_fail, rem_active);
+                    }
+                    env.has_broken = outer_broken;
+                    env.has_continued = outer_cont;
+                }
+                Stmt::ForEach { var, iter, body } => {
+                    let iter_val = self.eval_expr(iter, env, active, None, call_depth)?;
+                    let len_ty = match self.lang {
+                        SourceLang::Python | SourceLang::TypeScript => SymType::MATH_INT,
+                        _ => SymType::fixed(64, false),
+                    };
+                    let (elems, len_bv) = match iter_val {
+                        SymVal::Array(elems) => {
+                            let lb = self.solver.bv_const(elems.len() as u128, len_ty.width);
+                            (elems, lb)
+                        }
+                        SymVal::Slice { elems, len_bv } => {
+                            let lb = if len_bv.width() == len_ty.width {
+                                len_bv
+                            } else if len_bv.width() < len_ty.width {
+                                self.solver
+                                    .bv_zero_extend(&len_bv, len_ty.width - len_bv.width())
+                            } else {
+                                self.solver.bv_extract(&len_bv, len_ty.width - 1, 0)
+                            };
+                            (elems, lb)
+                        }
+                        _ => {
+                            return Err(String::from(
+                                "for-each loop requires a fixed array or bounded slice",
+                            ));
+                        }
+                    };
+                    let saved_var = env.vars.get(var).cloned();
+                    let outer_broken = env.has_broken;
+                    let outer_cont = env.has_continued;
+                    env.has_broken = LIT_FALSE;
+                    env.has_continued = LIT_FALSE;
+
+                    let steps = elems.len().min(self.unwind);
+                    for (idx, elem) in elems.iter().enumerate().take(steps) {
+                        let loop_active = self.active_in(env, path);
+                        if loop_active == LIT_FALSE {
+                            break;
+                        }
+                        let idx_bv = self.solver.bv_const(idx as u128, len_bv.width());
+                        let in_len = if len_ty.signed {
+                            self.solver.bv_slt(&idx_bv, &len_bv)
+                        } else {
+                            self.solver.bv_ult(&idx_bv, &len_bv)
                         };
-                        let iter_path = self.solver.and(loop_active, c);
+                        let iter_path = self.solver.and(loop_active, in_len);
                         if iter_path == LIT_FALSE {
                             break;
                         }
                         let mut body_env = env.clone();
+                        body_env.vars.insert(var.clone(), elem.clone());
                         self.exec_stmts(body, &mut body_env, iter_path, ret_hint, call_depth)?;
-                        *env = self.merge_envs(c, &body_env, env)?;
+                        body_env.has_continued = LIT_FALSE;
+                        if let Some(ref old) = saved_var {
+                            body_env.vars.insert(var.clone(), old.clone());
+                        } else {
+                            body_env.vars.remove(var);
+                        }
+                        *env = self.merge_envs(iter_path, &body_env, env)?;
                     }
-                    // Sound CBMC/Kani unwinding assertion after `unwind` iterations
-                    let rem_active = self.solver.and(path, -env.has_returned);
-                    if rem_active != LIT_FALSE {
-                        let SymVal::Bool(still_true) =
-                            self.eval_expr(cond, env, rem_active, Some(SymType::BOOL), call_depth)?
-                        else {
-                            return Err(String::from("while condition must be boolean"));
-                        };
-                        let unw = self.solver.and(rem_active, still_true);
-                        self.unwind_fail = self.solver.or(self.unwind_fail, unw);
+                    if steps < elems.len() {
+                        let rem_active = self.active_in(env, path);
+                        if rem_active != LIT_FALSE {
+                            let steps_bv = self.solver.bv_const(steps as u128, len_bv.width());
+                            let still = if len_ty.signed {
+                                self.solver.bv_slt(&steps_bv, &len_bv)
+                            } else {
+                                self.solver.bv_ult(&steps_bv, &len_bv)
+                            };
+                            let unw = self.solver.and(rem_active, still);
+                            self.unwind_fail = self.solver.or(self.unwind_fail, unw);
+                        }
+                    }
+                    env.has_broken = outer_broken;
+                    env.has_continued = outer_cont;
+                    if let Some(old) = saved_var {
+                        env.vars.insert(var.clone(), old);
+                    } else {
+                        env.vars.remove(var);
                     }
                 }
                 Stmt::ForRange {
@@ -1471,11 +3515,15 @@ impl<'a> SymExec<'a> {
                         self.unify_int_pair(&s_val, &e_val, Some(iter_ty))?;
                     let (_, step_bv, _) = self.unify_int_pair(&s_val, &step_val, Some(ty))?;
                     let saved_var = env.vars.get(var).cloned();
+                    let outer_broken = env.has_broken;
+                    let outer_cont = env.has_continued;
+                    env.has_broken = LIT_FALSE;
+                    env.has_continued = LIT_FALSE;
                     env.vars
                         .insert(var.clone(), SymVal::Int { bv: cur_init, ty });
 
                     for _ in 0..self.unwind {
-                        let loop_active = self.solver.and(path, -env.has_returned);
+                        let loop_active = self.active_in(env, path);
                         if loop_active == LIT_FALSE {
                             break;
                         }
@@ -1495,14 +3543,15 @@ impl<'a> SymExec<'a> {
                         }
                         let mut body_env = env.clone();
                         self.exec_stmts(body, &mut body_env, iter_path, ret_hint, call_depth)?;
+                        body_env.has_continued = LIT_FALSE;
                         let next_bv = self.solver.bv_add(&cur_bv, &step_bv);
                         body_env
                             .vars
                             .insert(var.clone(), SymVal::Int { bv: next_bv, ty });
-                        *env = self.merge_envs(cond_lit, &body_env, env)?;
+                        *env = self.merge_envs(iter_path, &body_env, env)?;
                     }
 
-                    let rem_active = self.solver.and(path, -env.has_returned);
+                    let rem_active = self.active_in(env, path);
                     if rem_active != LIT_FALSE {
                         if let Some(SymVal::Int { bv: cur_bv, .. }) = env.vars.get(var) {
                             let still = match (*inclusive, ty.signed) {
@@ -1516,6 +3565,8 @@ impl<'a> SymExec<'a> {
                         }
                     }
 
+                    env.has_broken = outer_broken;
+                    env.has_continued = outer_cont;
                     if let Some(old) = saved_var {
                         env.vars.insert(var.clone(), old);
                     } else {

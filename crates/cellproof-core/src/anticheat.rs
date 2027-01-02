@@ -456,24 +456,28 @@ fn scan_lean(code: &str, file: &str, out: &mut Vec<AntiCheatViolation>) {
         dq = start + 1;
     }
 
-    // Foreign imports (only `import Std.Tactic.BVDecide` or `import CellProofX86` on a line)
+    // Foreign imports (only `import Std.Tactic.BVDecide` or `import CellProof{X86,Arm64,Riscv64}*`)
     let mut line_start = 0usize;
     for raw_line in code.split('\n') {
         let trimmed = raw_line.trim();
         if let Some(rest) = trimmed.strip_prefix("import") {
             if rest.starts_with(char::is_whitespace) {
                 let mod_name = rest.trim();
-                if !mod_name.is_empty()
-                    && mod_name != "Std.Tactic.BVDecide"
-                    && mod_name != "CellProofX86"
-                {
+                let allowed = mod_name == "Std.Tactic.BVDecide"
+                    || mod_name == "CellProofX86"
+                    || mod_name.starts_with("CellProofX86.")
+                    || mod_name == "CellProofArm64"
+                    || mod_name.starts_with("CellProofArm64.")
+                    || mod_name == "CellProofRiscv64"
+                    || mod_name.starts_with("CellProofRiscv64.");
+                if !mod_name.is_empty() && !allowed {
                     push_violation(
                         out,
                         file,
                         code,
                         line_start,
                         "LEAN_FOREIGN_IMPORT",
-                        "Only `import Std.Tactic.BVDecide` / `import CellProofX86` are allowed",
+                        "Only `import Std.Tactic.BVDecide` / `import CellProof{X86,Arm64,Riscv64}` are allowed",
                     );
                 }
             }

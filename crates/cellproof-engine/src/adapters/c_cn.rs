@@ -86,8 +86,14 @@ impl VerifierAdapter for CnCerberusAdapter {
             return r;
         }
 
+        // Never allow untrusted source comments (`/*$ ... $*/`) to weaken or replace `.spec.toml`
+        // contracts! Only fall back to CN comments when `.spec.toml` has trivial defaults.
         let (reqs, enss) = extract_cn_contracts(&c_text);
-        let req_expr = if reqs.is_empty() {
+        let spec_has_req = !ctx.contract.requires_expr.trim().is_empty()
+            && ctx.contract.requires_expr.trim() != "true";
+        let spec_has_ens = !ctx.contract.ensures_expr.trim().is_empty()
+            && ctx.contract.ensures_expr.trim() != "true";
+        let req_expr = if spec_has_req || reqs.is_empty() {
             ctx.contract.requires_expr.clone()
         } else {
             reqs.iter()
@@ -95,7 +101,7 @@ impl VerifierAdapter for CnCerberusAdapter {
                 .collect::<Vec<_>>()
                 .join(" && ")
         };
-        let ens_expr = if enss.is_empty() {
+        let ens_expr = if spec_has_ens || enss.is_empty() {
             ctx.contract.ensures_expr.clone()
         } else {
             enss.iter()
@@ -106,8 +112,8 @@ impl VerifierAdapter for CnCerberusAdapter {
         let contract = ContractSpec {
             function: ctx.function_name.clone(),
             params: ctx.contract.params.clone(),
-            requires_expr: req_expr,
-            ensures_expr: ens_expr,
+            requires_expr: req_expr.clone(),
+            ensures_expr: ens_expr.clone(),
         };
         let vac = match check_non_vacuous_smt(runner, &contract, &ctx.limits) {
             Ok(v) if v.satisfiable => v,
@@ -123,47 +129,50 @@ impl VerifierAdapter for CnCerberusAdapter {
             }
         };
 
-        // Prefer native `cn verify` when available
-        let cn_try = runner.run(
-            &CommandSpec::new("cn", ["verify", &ctx.entry_file.to_string_lossy()]),
-            &ctx.limits,
-        );
-        if cn_try.status == RunStatus::Success {
-            return AdapterVerifyResult {
-                status: AdapterStatus::Proved,
-                assurance_level: String::from("V2"),
-                obligations: vec![
-                    ObligationRecord {
-                        detail: format!("witness={:?}", vac.witness),
-                        elapsed_ms: 1,
-                        function: ctx.function_name.clone(),
-                        kind: String::from("vacuity_sat"),
-                        obligation_id: format!("{}::vacuity_sat", ctx.function_name),
-                        solver: vac.engine,
-                        status: String::from("Proved"),
-                    },
-                    ObligationRecord {
-                        detail: String::new(),
-                        elapsed_ms: cn_try.elapsed_ms,
-                        function: ctx.function_name.clone(),
-                        kind: String::from("contract"),
-                        obligation_id: format!("{}::cn_contract", ctx.function_name),
-                        solver: String::from("cn"),
-                        status: String::from("Proved"),
-                    },
-                ],
-                counterexamples: Vec::new(),
-                subset_findings: Vec::new(),
-                verifier_tool: String::from("cn"),
-                verifier_version: String::from("cerberus-cn"),
-                artifact_path: None,
-                artifact_sha256: None,
-                raw_output: cn_try.stdout,
-                weak_spec_warning: vac.weak_spec_warning,
-            };
+        // Prefer native `cn verify` ONLY when `.spec.toml` carries no separate postcondition
+        // beyond the CN annotations (otherwise always verify `.spec.toml` via ESBMC / source_qfbv).
+        if !spec_has_ens && !enss.is_empty() {
+            let cn_try = runner.run(
+                &CommandSpec::new("cn", ["verify", &ctx.entry_file.to_string_lossy()]),
+                &ctx.limits,
+            );
+            if cn_try.status == RunStatus::Success {
+                return AdapterVerifyResult {
+                    status: AdapterStatus::Proved,
+                    assurance_level: String::from("V2"),
+                    obligations: vec![
+                        ObligationRecord {
+                            detail: format!("witness={:?}", vac.witness),
+                            elapsed_ms: 1,
+                            function: ctx.function_name.clone(),
+                            kind: String::from("vacuity_sat"),
+                            obligation_id: format!("{}::vacuity_sat", ctx.function_name),
+                            solver: vac.engine,
+                            status: String::from("Proved"),
+                        },
+                        ObligationRecord {
+                            detail: String::new(),
+                            elapsed_ms: cn_try.elapsed_ms,
+                            function: ctx.function_name.clone(),
+                            kind: String::from("contract"),
+                            obligation_id: format!("{}::cn_contract", ctx.function_name),
+                            solver: String::from("cn"),
+                            status: String::from("Proved"),
+                        },
+                    ],
+                    counterexamples: Vec::new(),
+                    subset_findings: Vec::new(),
+                    verifier_tool: String::from("cn"),
+                    verifier_version: String::from("cerberus-cn"),
+                    artifact_path: None,
+                    artifact_sha256: None,
+                    raw_output: cn_try.stdout,
+                    weak_spec_warning: vac.weak_spec_warning,
+                };
+            }
         }
 
-        // Synthesize ESBMC C contract harness fallback
+        // Synthesize ESBMC C contract harness fallback enforcing the authoritative `.spec.toml` contract
         let Ok(tmp) = tempfile::tempdir() else {
             return AdapterVerifyResult::blocked(
                 AdapterStatus::Failed,
@@ -171,6 +180,12 @@ impl VerifierAdapter for CnCerberusAdapter {
                 "tempdir failed",
             );
         };
+        let req_c = cellproof_core::vacuity_ast::parse_predicate(&req_expr)
+            .and_then(|a| cellproof_core::vacuity_ast::expr_to_c_or_rust(&a, false))
+            .unwrap_or(req_expr);
+        let ens_c = cellproof_core::vacuity_ast::parse_predicate(&ens_expr)
+            .and_then(|a| cellproof_core::vacuity_ast::expr_to_c_or_rust(&a, false))
+            .unwrap_or(ens_expr);
         let driver_fn = format!("__cellproof_cn_harness_{}", ctx.function_name);
         let mut harness = String::from(
             "#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n#include <assert.h>\n",
@@ -196,9 +211,7 @@ impl VerifierAdapter for CnCerberusAdapter {
             harness.push_str(&format!("    {ct} {pname} = __nondet_{idx}();\n"));
             call_args.push(pname.clone());
         }
-        for r in &reqs {
-            harness.push_str(&format!("    __ESBMC_assume({r});\n"));
-        }
+        harness.push_str(&format!("    __ESBMC_assume({req_c});\n"));
         let ret_lower = ctx.return_type.to_ascii_lowercase();
         let ret_ct = match ret_lower.as_str() {
             "u8" => "uint8_t",
@@ -225,9 +238,7 @@ impl VerifierAdapter for CnCerberusAdapter {
                 call_args.join(", ")
             ));
         }
-        for e in &enss {
-            harness.push_str(&format!("    assert({e});\n"));
-        }
+        harness.push_str(&format!("    assert({ens_c});\n"));
         harness.push_str("}\n");
 
         let harness_path = tmp.path().join("cn_harness.c");

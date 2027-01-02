@@ -214,28 +214,298 @@ pub(super) fn collect_module_enums(toks: &[Tok], lang: SourceLang) -> BTreeMap<S
     enums
 }
 
+/// Pre-scan top-level `struct` / `interface` definitions across Rust, Zig, C, C++, and TypeScript
+/// so `source_qfbv` and `cellproof hunt` automatically understand local struct parameter/return types.
+pub(super) fn collect_module_structs(toks: &[Tok], lang: SourceLang) -> BTreeMap<String, String> {
+    let mut structs = BTreeMap::new();
+    let n = toks.len();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+
+    let parse_simple_field_ty = |toks: &[Tok], pos: &mut usize| -> Option<String> {
+        let mut words = Vec::new();
+        while let Some(Tok::Ident(w)) = toks.get(*pos) {
+            if matches!(
+                w.as_str(),
+                "const"
+                    | "unsigned"
+                    | "signed"
+                    | "long"
+                    | "short"
+                    | "int"
+                    | "char"
+                    | "bool"
+                    | "boolean"
+                    | "bigint"
+                    | "SafeInt53"
+                    | "u8"
+                    | "u16"
+                    | "u32"
+                    | "u64"
+                    | "usize"
+                    | "i8"
+                    | "i16"
+                    | "i32"
+                    | "i64"
+                    | "isize"
+                    | "uint8_t"
+                    | "uint16_t"
+                    | "uint32_t"
+                    | "uint64_t"
+                    | "int8_t"
+                    | "int16_t"
+                    | "int32_t"
+                    | "int64_t"
+                    | "size_t"
+                    | "ssize_t"
+                    | "_Bool"
+            ) {
+                words.push(w.as_str());
+                *pos += 1;
+            } else {
+                break;
+            }
+        }
+        if words.is_empty() {
+            return None;
+        }
+        let joined = words.join(" ");
+        SymType::parse(&joined, lang).map(|t| String::from(t.to_spec_str()))
+    };
+
+    while i < n {
+        match &toks[i] {
+            Tok::Sym("{") => {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            Tok::Sym("}") => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if depth > 0 {
+            i += 1;
+            continue;
+        }
+
+        // Rust: `struct Name { [pub] f: T, ... }`
+        if lang == SourceLang::Rust && matches!(&toks[i], Tok::Ident(w) if w == "struct") {
+            let mut k = i + 1;
+            if let Some(Tok::Ident(sname)) = toks.get(k).cloned() {
+                k += 1;
+                if matches!(toks.get(k), Some(Tok::Sym("{"))) {
+                    k += 1;
+                    let mut fields = Vec::new();
+                    let mut ok = true;
+                    while k < n && !matches!(toks.get(k), Some(Tok::Sym("}"))) {
+                        if matches!(toks.get(k), Some(Tok::Ident(w)) if w == "pub") {
+                            k += 1;
+                            if matches!(toks.get(k), Some(Tok::Sym("("))) {
+                                while k < n && !matches!(toks.get(k), Some(Tok::Sym(")"))) {
+                                    k += 1;
+                                }
+                                k += 1;
+                            }
+                        }
+                        if let Some(Tok::Ident(fname)) = toks.get(k).cloned() {
+                            k += 1;
+                            if matches!(toks.get(k), Some(Tok::Sym(":"))) {
+                                k += 1;
+                                if let Some(fty) = parse_simple_field_ty(toks, &mut k) {
+                                    fields.push(format!("{fname}: {fty}"));
+                                    if matches!(toks.get(k), Some(Tok::Sym(","))) {
+                                        k += 1;
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        ok = false;
+                        break;
+                    }
+                    if ok && !fields.is_empty() {
+                        structs.insert(sname, format!("{{ {} }}", fields.join(", ")));
+                    }
+                    i = k;
+                    continue;
+                }
+            }
+        }
+
+        // Zig: `const Name = struct { f: T, ... };`
+        if lang == SourceLang::Zig
+            && matches!(&toks[i], Tok::Ident(w) if w == "const")
+            && matches!(toks.get(i + 2), Some(Tok::Sym("=")))
+            && matches!(toks.get(i + 3), Some(Tok::Ident(w)) if w == "struct")
+        {
+            if let Some(Tok::Ident(sname)) = toks.get(i + 1).cloned() {
+                let mut k = i + 4;
+                if matches!(toks.get(k), Some(Tok::Sym("{"))) {
+                    k += 1;
+                    let mut fields = Vec::new();
+                    while k < n && !matches!(toks.get(k), Some(Tok::Sym("}"))) {
+                        if matches!(toks.get(k), Some(Tok::Ident(w)) if w == "pub" || w == "fn") {
+                            break;
+                        }
+                        if let Some(Tok::Ident(fname)) = toks.get(k).cloned() {
+                            if matches!(toks.get(k + 1), Some(Tok::Sym(":"))) {
+                                k += 2;
+                                if let Some(fty) = parse_simple_field_ty(toks, &mut k) {
+                                    fields.push(format!("{fname}: {fty}"));
+                                }
+                                while k < n && !matches!(toks.get(k), Some(Tok::Sym("," | "}"))) {
+                                    k += 1;
+                                }
+                                if matches!(toks.get(k), Some(Tok::Sym(","))) {
+                                    k += 1;
+                                }
+                                continue;
+                            }
+                        }
+                        k += 1;
+                    }
+                    if !fields.is_empty() {
+                        structs.insert(sname, format!("{{ {} }}", fields.join(", ")));
+                    }
+                    i = k;
+                    continue;
+                }
+            }
+        }
+
+        // C / C++: `[typedef] struct [Name] { Ty f; ... } [TypedefName];`
+        if lang.is_c_like() && matches!(&toks[i], Tok::Ident(w) if w == "struct") {
+            let mut k = i + 1;
+            let tag = if let Some(Tok::Ident(nm)) = toks.get(k).cloned() {
+                k += 1;
+                Some(nm)
+            } else {
+                None
+            };
+            if matches!(toks.get(k), Some(Tok::Sym("{"))) {
+                k += 1;
+                let mut fields = Vec::new();
+                let mut ok = true;
+                while k < n && !matches!(toks.get(k), Some(Tok::Sym("}"))) {
+                    if let Some(fty) = parse_simple_field_ty(toks, &mut k) {
+                        if let Some(Tok::Ident(fname)) = toks.get(k).cloned() {
+                            k += 1;
+                            if matches!(toks.get(k), Some(Tok::Sym(";"))) {
+                                k += 1;
+                                fields.push(format!("{fname}: {fty}"));
+                                continue;
+                            }
+                        }
+                    }
+                    ok = false;
+                    break;
+                }
+                if matches!(toks.get(k), Some(Tok::Sym("}"))) {
+                    k += 1;
+                }
+                let td_name = if let Some(Tok::Ident(tn)) = toks.get(k).cloned() {
+                    Some(tn)
+                } else {
+                    None
+                };
+                if ok && !fields.is_empty() {
+                    let spec = format!("{{ {} }}", fields.join(", "));
+                    if let Some(t) = tag {
+                        structs.insert(t, spec.clone());
+                    }
+                    if let Some(td) = td_name {
+                        structs.insert(td, spec);
+                    }
+                }
+                i = k;
+                continue;
+            }
+        }
+
+        // TypeScript: `interface Name { f: bigint; ... }`
+        if lang == SourceLang::TypeScript && matches!(&toks[i], Tok::Ident(w) if w == "interface") {
+            let mut k = i + 1;
+            if let Some(Tok::Ident(sname)) = toks.get(k).cloned() {
+                k += 1;
+                if matches!(toks.get(k), Some(Tok::Sym("{"))) {
+                    k += 1;
+                    let mut fields = Vec::new();
+                    let mut ok = true;
+                    while k < n && !matches!(toks.get(k), Some(Tok::Sym("}"))) {
+                        if matches!(toks.get(k), Some(Tok::Ident(w)) if w == "readonly") {
+                            k += 1;
+                        }
+                        if let Some(Tok::Ident(fname)) = toks.get(k).cloned() {
+                            k += 1;
+                            if matches!(toks.get(k), Some(Tok::Sym(":"))) {
+                                k += 1;
+                                if let Some(fty) = parse_simple_field_ty(toks, &mut k) {
+                                    fields.push(format!("{fname}: {fty}"));
+                                    if matches!(toks.get(k), Some(Tok::Sym(";" | ","))) {
+                                        k += 1;
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        ok = false;
+                        break;
+                    }
+                    if ok && !fields.is_empty() {
+                        structs.insert(sname, format!("{{ {} }}", fields.join(", ")));
+                    }
+                    i = k;
+                    continue;
+                }
+            }
+        }
+
+        i += 1;
+    }
+    structs
+}
+
 impl<'a> Parser<'a> {
-    pub(super) fn new(toks: &'a [Tok], lang: SourceLang) -> Self {
+    pub(super) fn new(toks: &'a [Tok], tok_lines: &'a [u32], lang: SourceLang) -> Self {
         let enums = collect_module_enums(toks, lang);
+        let structs = collect_module_structs(toks, lang);
         Self {
             toks,
+            tok_lines,
             pos: 0,
             lang,
             enums,
+            structs,
         }
     }
 
-    pub(super) fn new_with_enums(
+    pub(super) fn new_with_context(
         toks: &'a [Tok],
+        tok_lines: &'a [u32],
         lang: SourceLang,
         enums: BTreeMap<String, i128>,
+        structs: BTreeMap<String, String>,
     ) -> Self {
         Self {
             toks,
+            tok_lines,
             pos: 0,
             lang,
             enums,
+            structs,
         }
+    }
+
+    pub(super) fn cur_line(&self) -> u32 {
+        self.tok_lines
+            .get(self.pos)
+            .copied()
+            .or_else(|| self.tok_lines.last().copied())
+            .unwrap_or(1)
     }
 
     fn peek(&self) -> Option<&'a Tok> {
@@ -363,6 +633,178 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Parse a scalar or composite parameter/return type into `(Option<SymType>, Option<spec_type_str>)`.
+    fn parse_rich_type_spec(&mut self) -> (Option<SymType>, Option<String>) {
+        let save = self.pos;
+        // Handle `&` / `&mut` / `*const` / `*mut`
+        let mut is_ref = false;
+        let mut is_mut = false;
+        if self.eat_sym("&") {
+            is_ref = true;
+            if self.eat_ident("mut") {
+                is_mut = true;
+            }
+        } else if self.eat_sym("*") {
+            is_ref = true;
+            if self.eat_ident("mut") {
+                is_mut = true;
+            } else {
+                let _ = self.eat_ident("const");
+            }
+        }
+
+        // Zig `?T`
+        if self.lang == SourceLang::Zig && self.eat_sym("?") {
+            let (_, inner) = self.parse_rich_type_spec();
+            if let Some(it) = inner {
+                return (None, Some(format!("?{it}")));
+            }
+            self.pos = save;
+            return (None, None);
+        }
+
+        // Zig `[]const T` / `[]T`, Rust `[T; N]` / `[T]`
+        if self.eat_sym("[") {
+            if self.eat_sym("]") {
+                let zig_const = self.eat_ident("const");
+                let (_, elem) = self.parse_rich_type_spec();
+                if let Some(et) = elem {
+                    let s = if zig_const {
+                        format!("[]const {et}")
+                    } else {
+                        format!("[]{et}")
+                    };
+                    return (None, Some(s));
+                }
+                self.pos = save;
+                return (None, None);
+            }
+            let (_, elem) = self.parse_rich_type_spec();
+            if let Some(et) = elem {
+                if self.eat_sym(";") {
+                    if let Some(&Tok::Int(len, _)) = self.peek() {
+                        self.pos += 1;
+                        if self.eat_sym("]") {
+                            let prefix = if is_mut {
+                                "&mut "
+                            } else if is_ref {
+                                "&"
+                            } else {
+                                ""
+                            };
+                            return (None, Some(format!("{prefix}[{et}; {len}]")));
+                        }
+                    }
+                } else if self.eat_sym("]") {
+                    let prefix = if is_mut { "&mut " } else { "&" };
+                    return (None, Some(format!("{prefix}[{et}]")));
+                }
+            }
+            self.pos = save;
+            return (None, None);
+        }
+
+        // Tuple `(T1, T2, ...)`
+        if self.eat_sym("(") {
+            let mut elems = Vec::new();
+            while !self.eat_sym(")") {
+                let (_, et) = self.parse_rich_type_spec();
+                let Some(et_s) = et else {
+                    self.pos = save;
+                    return (None, None);
+                };
+                elems.push(et_s);
+                let _ = self.eat_sym(",");
+            }
+            if elems.len() >= 2 {
+                return (None, Some(format!("({})", elems.join(", "))));
+            }
+            self.pos = save;
+            return (None, None);
+        }
+
+        // Rust `Option<T>` / `Result<T, E>` / Python `list[T]` / `Optional[T]`
+        if let Some(Tok::Ident(ident)) = self.peek().cloned() {
+            if matches!(ident.as_str(), "Option" | "Result")
+                && matches!(self.peek_n(1), Some(Tok::Sym("<")))
+            {
+                self.pos += 2;
+                let (_, t1) = self.parse_rich_type_spec();
+                if ident == "Option" {
+                    if let Some(t1s) = t1 {
+                        if self.eat_sym(">") {
+                            return (None, Some(format!("Option<{t1s}>")));
+                        }
+                    }
+                } else if let Some(t1s) = t1 {
+                    if self.eat_sym(",") {
+                        let (_, t2) = self.parse_rich_type_spec();
+                        if let Some(t2s) = t2 {
+                            if self.eat_sym(">") {
+                                return (None, Some(format!("Result<{t1s}, {t2s}>")));
+                            }
+                        }
+                    }
+                }
+                self.pos = save;
+                return (None, None);
+            }
+            if self.lang == SourceLang::Python
+                && matches!(ident.as_str(), "list" | "List" | "Sequence" | "Optional")
+                && matches!(self.peek_n(1), Some(Tok::Sym("[")))
+            {
+                self.pos += 2;
+                let (_, inner) = self.parse_rich_type_spec();
+                if let Some(it) = inner {
+                    if self.eat_sym("]") {
+                        let out = if ident == "Optional" {
+                            format!("Option<{it}>")
+                        } else {
+                            format!("list[{it}]")
+                        };
+                        return (None, Some(out));
+                    }
+                }
+                self.pos = save;
+                return (None, None);
+            }
+            if self.lang == SourceLang::TypeScript && ident == "readonly" {
+                self.pos += 1;
+                let (_, inner) = self.parse_rich_type_spec();
+                return (None, inner);
+            }
+        }
+
+        // Scalar type (possibly followed by TypeScript `[]`)
+        if let Some(ty) = self.parse_type_tokens() {
+            if self.lang == SourceLang::TypeScript && self.eat_sym("[") && self.eat_sym("]") {
+                return (None, Some(format!("{}[]", ty.to_spec_str())));
+            }
+            let spec = if is_mut {
+                format!("&mut {}", ty.to_spec_str())
+            } else {
+                String::from(ty.to_spec_str())
+            };
+            return (if is_ref && is_mut { None } else { Some(ty) }, Some(spec));
+        }
+
+        // Local module struct name (`Point`, `CapRights`, etc.)
+        if let Some(Tok::Ident(sname)) = self.peek().cloned() {
+            if let Some(struct_spec) = self.structs.get(&sname).cloned() {
+                self.pos += 1;
+                let spec = if is_mut {
+                    format!("&mut {struct_spec}")
+                } else {
+                    struct_spec
+                };
+                return (None, Some(spec));
+            }
+        }
+
+        self.pos = save;
+        (None, None)
+    }
+
     pub(super) fn parse_module_functions(
         &mut self,
     ) -> Result<BTreeMap<String, SourceFnDef>, String> {
@@ -397,8 +839,40 @@ impl<'a> Parser<'a> {
                         }
                         continue;
                     }
+                    if self.eat_ident("impl") {
+                        // Support `impl StructName { pub fn method(&self, ...) { ... } }`
+                        if let Some(Tok::Ident(type_name)) = self.peek().cloned() {
+                            self.pos += 1;
+                            if matches!(self.peek(), Some(Tok::Sym("{"))) {
+                                self.pos += 1;
+                                let self_spec = self.structs.get(&type_name).cloned();
+                                while self.pos < self.toks.len() && !self.eat_sym("}") {
+                                    if self.eat_sym("#") {
+                                        if matches!(self.peek(), Some(Tok::Sym("["))) {
+                                            let _ = self.skip_balanced("[", "]");
+                                        }
+                                        continue;
+                                    }
+                                    if self.eat_ident("fn") {
+                                        if let Ok(def) = self
+                                            .parse_rust_or_zig_fn_with_self(self_spec.as_deref())
+                                        {
+                                            let qual = format!("{type_name}::{}", def.name);
+                                            fns.insert(qual, def.clone());
+                                            fns.entry(def.name.clone()).or_insert(def);
+                                        }
+                                    } else if matches!(self.peek(), Some(Tok::Sym("{"))) {
+                                        let _ = self.skip_balanced("{", "}");
+                                    } else {
+                                        self.pos += 1;
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     if self.eat_ident("fn") {
-                        if let Ok(def) = self.parse_rust_or_zig_fn() {
+                        if let Ok(def) = self.parse_rust_or_zig_fn_with_self(None) {
                             fns.insert(def.name.clone(), def);
                         }
                     } else if matches!(self.peek(), Some(Tok::Sym("{"))) {
@@ -409,7 +883,7 @@ impl<'a> Parser<'a> {
                 }
                 SourceLang::Zig => {
                     if self.eat_ident("fn") {
-                        if let Ok(def) = self.parse_rust_or_zig_fn() {
+                        if let Ok(def) = self.parse_rust_or_zig_fn_with_self(None) {
                             fns.insert(def.name.clone(), def);
                         }
                     } else if matches!(self.peek(), Some(Tok::Sym("{"))) {
@@ -448,26 +922,32 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_python_fn(&mut self) -> Result<SourceFnDef, String> {
+        let start_line = self.cur_line();
         let name = self.expect_ident_name()?;
         self.expect_sym("(")?;
         let mut params = Vec::new();
+        let mut param_specs = Vec::new();
         while !self.eat_sym(")") {
             let pname = self.expect_ident_name()?;
-            let ty = if self.eat_sym(":") {
-                self.parse_type_tokens()
+            let (ty, spec) = if self.eat_sym(":") {
+                self.parse_rich_type_spec()
             } else {
-                None
+                (None, None)
             };
             // Skip any remaining complex type tokens before `,` or `)`
             while !matches!(self.peek(), None | Some(Tok::Sym("," | ")"))) {
                 self.pos += 1;
             }
             params.push((pname, ty));
+            param_specs.push(spec);
             let _ = self.eat_sym(",");
         }
         let mut ret_type = None;
+        let mut ret_spec = None;
         if self.eat_sym("->") {
-            ret_type = self.parse_type_tokens();
+            let (rt, rs) = self.parse_rich_type_spec();
+            ret_type = rt;
+            ret_spec = rs;
             while !matches!(self.peek(), None | Some(Tok::Sym(":"))) {
                 self.pos += 1;
             }
@@ -478,40 +958,74 @@ impl<'a> Parser<'a> {
         Ok(SourceFnDef {
             name,
             params,
+            param_specs,
             ret_type,
+            ret_spec,
+            start_line,
             body,
         })
     }
 
-    fn parse_rust_or_zig_fn(&mut self) -> Result<SourceFnDef, String> {
+    fn parse_rust_or_zig_fn_with_self(
+        &mut self,
+        impl_self_spec: Option<&str>,
+    ) -> Result<SourceFnDef, String> {
+        let start_line = self.cur_line();
         let name = self.expect_ident_name()?;
         if matches!(self.peek(), Some(Tok::Sym("<"))) {
             return Err(String::from("generic functions are not modeled"));
         }
         self.expect_sym("(")?;
         let mut params = Vec::new();
+        let mut param_specs = Vec::new();
         while !self.eat_sym(")") {
+            // Rust receiver `&self`, `&mut self`, `self`, `mut self`
+            if self.lang == SourceLang::Rust {
+                let save = self.pos;
+                let has_ref = self.eat_sym("&");
+                let has_mut = self.eat_ident("mut");
+                if self.eat_ident("self") {
+                    let s_spec = impl_self_spec.map(|base| {
+                        if has_ref && has_mut {
+                            format!("&mut {base}")
+                        } else {
+                            String::from(base)
+                        }
+                    });
+                    params.push((String::from("self"), None));
+                    param_specs.push(s_spec);
+                    let _ = self.eat_sym(",");
+                    continue;
+                }
+                self.pos = save;
+            }
             let _ = self.eat_ident("mut");
             let pname = self.expect_ident_name()?;
             self.expect_sym(":")?;
-            let ty = self.parse_type_tokens();
+            let (ty, spec) = self.parse_rich_type_spec();
             while !matches!(self.peek(), None | Some(Tok::Sym("," | ")"))) {
                 self.pos += 1;
             }
             params.push((pname, ty));
+            param_specs.push(spec);
             let _ = self.eat_sym(",");
         }
         let mut ret_type = None;
+        let mut ret_spec = None;
         if self.lang == SourceLang::Rust {
             if self.eat_sym("->") {
-                ret_type = self.parse_type_tokens();
+                let (rt, rs) = self.parse_rich_type_spec();
+                ret_type = rt;
+                ret_spec = rs;
             }
         } else {
             // Zig return type appears directly before `{` (skipping `callconv(...)` if present)
             if self.eat_ident("callconv") && matches!(self.peek(), Some(Tok::Sym("("))) {
                 self.skip_balanced("(", ")")?;
             }
-            ret_type = self.parse_type_tokens();
+            let (rt, rs) = self.parse_rich_type_spec();
+            ret_type = rt;
+            ret_spec = rs;
         }
         while !matches!(self.peek(), None | Some(Tok::Sym("{" | ";"))) {
             self.pos += 1;
@@ -523,32 +1037,38 @@ impl<'a> Parser<'a> {
         Ok(SourceFnDef {
             name,
             params,
+            param_specs,
             ret_type,
+            ret_spec,
+            start_line,
             body,
         })
     }
 
     fn parse_ts_fn(&mut self) -> Result<SourceFnDef, String> {
+        let start_line = self.cur_line();
         let name = self.expect_ident_name()?;
         self.expect_sym("(")?;
         let mut params = Vec::new();
+        let mut param_specs = Vec::new();
         while !self.eat_sym(")") {
             let pname = self.expect_ident_name()?;
-            let ty = if self.eat_sym(":") {
-                self.parse_type_tokens()
+            let (ty, spec) = if self.eat_sym(":") {
+                self.parse_rich_type_spec()
             } else {
-                None
+                (None, None)
             };
             while !matches!(self.peek(), None | Some(Tok::Sym("," | ")"))) {
                 self.pos += 1;
             }
             params.push((pname, ty));
+            param_specs.push(spec);
             let _ = self.eat_sym(",");
         }
-        let ret_type = if self.eat_sym(":") {
-            self.parse_type_tokens()
+        let (ret_type, ret_spec) = if self.eat_sym(":") {
+            self.parse_rich_type_spec()
         } else {
-            None
+            (None, None)
         };
         while !matches!(self.peek(), None | Some(Tok::Sym("{"))) {
             self.pos += 1;
@@ -557,41 +1077,46 @@ impl<'a> Parser<'a> {
         Ok(SourceFnDef {
             name,
             params,
+            param_specs,
             ret_type,
+            ret_spec,
+            start_line,
             body,
         })
     }
 
     fn parse_c_fn(&mut self) -> Result<SourceFnDef, String> {
+        let start_line = self.cur_line();
         while matches!(
             self.peek(),
             Some(Tok::Ident(w)) if matches!(w.as_str(), "static" | "inline" | "__inline__" | "extern" | "constexpr")
         ) {
             self.pos += 1;
         }
-        let ret_type = if let Some(ty) = self.parse_type_tokens() {
-            Some(ty)
+        let (ret_type, ret_spec) = if let Some(ty) = self.parse_type_tokens() {
+            (Some(ty), Some(String::from(ty.to_spec_str())))
         } else {
             let _ = self.eat_ident("struct");
-            let _ = self.expect_ident_name()?;
-            None
+            let sname = self.expect_ident_name()?;
+            (None, self.structs.get(&sname).cloned())
         };
         let name = self.expect_ident_name()?;
         if !self.eat_sym("(") {
             return Err(String::from("not a C function signature"));
         }
         let mut params = Vec::new();
+        let mut param_specs = Vec::new();
         if self.eat_ident("void") {
             self.expect_sym(")")?;
         } else {
             while !self.eat_sym(")") {
-                let _ = self.eat_ident("const");
-                let ty = if let Some(t) = self.parse_type_tokens() {
-                    Some(t)
+                let is_const = self.eat_ident("const");
+                let (ty, base_spec) = if let Some(t) = self.parse_type_tokens() {
+                    (Some(t), Some(String::from(t.to_spec_str())))
                 } else {
                     let _ = self.eat_ident("struct");
-                    let _ = self.expect_ident_name()?;
-                    None
+                    let sname = self.expect_ident_name()?;
+                    (None, self.structs.get(&sname).cloned())
                 };
                 let is_ptr = self.eat_sym("*");
                 let pname = self.expect_ident_name()?;
@@ -606,7 +1131,15 @@ impl<'a> Parser<'a> {
                     }
                 }
                 let final_ty = if is_ptr || is_arr { None } else { ty };
+                let final_spec = if is_arr {
+                    base_spec.map(|b| format!("&[{b}]"))
+                } else if is_ptr {
+                    base_spec.map(|b| if is_const { b } else { format!("&mut {b}") })
+                } else {
+                    base_spec
+                };
                 params.push((pname, final_ty));
+                param_specs.push(final_spec);
                 if !self.eat_sym(",") {
                     self.expect_sym(")")?;
                     break;
@@ -620,7 +1153,10 @@ impl<'a> Parser<'a> {
         Ok(SourceFnDef {
             name,
             params,
+            param_specs,
             ret_type,
+            ret_spec,
+            start_line,
             body,
         })
     }
@@ -638,6 +1174,7 @@ impl<'a> Parser<'a> {
                 }
                 break;
             }
+            stmts.push(Stmt::Line(self.cur_line()));
             stmts.push(self.parse_python_stmt()?);
         }
         Ok(stmts)
@@ -647,6 +1184,23 @@ impl<'a> Parser<'a> {
         if self.eat_ident("pass") {
             self.skip_newlines();
             return Ok(Stmt::Noop);
+        }
+        if self.eat_ident("break") {
+            self.skip_newlines();
+            return Ok(Stmt::Break);
+        }
+        if self.eat_ident("continue") {
+            self.skip_newlines();
+            return Ok(Stmt::Continue);
+        }
+        if self.eat_ident("raise") {
+            while !matches!(self.peek(), None | Some(Tok::Newline)) {
+                self.pos += 1;
+            }
+            self.skip_newlines();
+            return Ok(Stmt::Expr(SExpr::ExplicitTrap(
+                "Python raise exception reached",
+            )));
         }
         if self.eat_ident("return") {
             let e = self.parse_expr()?;
@@ -662,6 +1216,24 @@ impl<'a> Parser<'a> {
             }
             self.skip_newlines();
             return Ok(Stmt::Assert(c));
+        }
+        if matches!(self.peek(), Some(Tok::Ident(w)) if w == "loop_invariant")
+            && matches!(self.peek_n(1), Some(Tok::Sym("(")))
+        {
+            self.pos += 2;
+            let c = self.parse_expr()?;
+            self.expect_sym(")")?;
+            self.skip_newlines();
+            return Ok(Stmt::LoopInvariant(c));
+        }
+        if matches!(self.peek(), Some(Tok::Ident(w)) if w == "loop_decreases")
+            && matches!(self.peek_n(1), Some(Tok::Sym("(")))
+        {
+            self.pos += 2;
+            let c = self.parse_expr()?;
+            self.expect_sym(")")?;
+            self.skip_newlines();
+            return Ok(Stmt::LoopDecreases(c));
         }
         if self.eat_ident("if") {
             return self.parse_python_if_tail();
@@ -681,41 +1253,70 @@ impl<'a> Parser<'a> {
             if !self.eat_ident("in") {
                 return Err(String::from("expected 'in' in Python for-loop"));
             }
-            if !self.eat_ident("range") {
-                return Err(String::from("only `for x in range(...)` is modeled"));
-            }
-            self.expect_sym("(")?;
-            let mut rargs = Vec::new();
-            while !self.eat_sym(")") {
-                rargs.push(self.parse_expr()?);
-                let _ = self.eat_sym(",");
-            }
-            let (start, end, step) = match rargs.len() {
-                1 => (SExpr::Int(0, None), rargs.remove(0), None),
-                2 => {
-                    let s = rargs.remove(0);
-                    let e = rargs.remove(0);
-                    (s, e, None)
+            if self.eat_ident("range") {
+                self.expect_sym("(")?;
+                let mut rargs = Vec::new();
+                while !self.eat_sym(")") {
+                    rargs.push(self.parse_expr()?);
+                    let _ = self.eat_sym(",");
                 }
-                3 => {
-                    let s = rargs.remove(0);
-                    let e = rargs.remove(0);
-                    let st = rargs.remove(0);
-                    (s, e, Some(st))
-                }
-                _ => return Err(String::from("invalid range() argument count")),
-            };
+                let (start, end, step) = match rargs.len() {
+                    1 => (SExpr::Int(0, None), rargs.remove(0), None),
+                    2 => {
+                        let s = rargs.remove(0);
+                        let e = rargs.remove(0);
+                        (s, e, None)
+                    }
+                    3 => {
+                        let s = rargs.remove(0);
+                        let e = rargs.remove(0);
+                        let st = rargs.remove(0);
+                        (s, e, Some(st))
+                    }
+                    _ => return Err(String::from("invalid range() argument count")),
+                };
+                self.expect_sym(":")?;
+                self.skip_newlines();
+                let body = self.parse_python_block()?;
+                return Ok(Stmt::ForRange {
+                    var,
+                    start,
+                    end,
+                    inclusive: false,
+                    step,
+                    body,
+                });
+            }
+            let iter = self.parse_expr()?;
             self.expect_sym(":")?;
             self.skip_newlines();
             let body = self.parse_python_block()?;
-            return Ok(Stmt::ForRange {
-                var,
-                start,
-                end,
-                inclusive: false,
-                step,
-                body,
-            });
+            return Ok(Stmt::ForEach { var, iter, body });
+        }
+
+        // Python tuple unpacking: `a, b = expr`
+        if let Some(Tok::Ident(first)) = self.peek().cloned() {
+            if matches!(self.peek_n(1), Some(Tok::Sym(","))) {
+                let save = self.pos;
+                let mut names = vec![first];
+                self.pos += 1;
+                let mut ok = true;
+                while self.eat_sym(",") {
+                    if let Some(Tok::Ident(nm)) = self.peek().cloned() {
+                        names.push(nm);
+                        self.pos += 1;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && self.eat_sym("=") {
+                    let init = self.parse_expr()?;
+                    self.skip_newlines();
+                    return Ok(Stmt::LetTuple { names, init });
+                }
+                self.pos = save;
+            }
         }
 
         // Assignment, index assignment `arr[idx] = expr`, or annotated assignment `x [: int] = expr`
@@ -1074,6 +1675,7 @@ impl<'a> Parser<'a> {
             if self.eat_sym(";") {
                 continue;
             }
+            stmts.push(Stmt::Line(self.cur_line()));
             stmts.push(self.parse_brace_stmt()?);
         }
         Ok(stmts)
@@ -1084,6 +1686,27 @@ impl<'a> Parser<'a> {
             let e = self.parse_expr()?;
             let _ = self.eat_sym(";");
             return Ok(Stmt::Return(e));
+        }
+        if self.eat_ident("break") {
+            let _ = self.eat_sym(";");
+            return Ok(Stmt::Break);
+        }
+        if self.eat_ident("continue") {
+            let _ = self.eat_sym(";");
+            return Ok(Stmt::Continue);
+        }
+        if self.lang == SourceLang::Rust && self.eat_ident("loop") {
+            let body = self.parse_brace_block()?;
+            return Ok(Stmt::Loop { body });
+        }
+        if self.lang == SourceLang::TypeScript && self.eat_ident("throw") {
+            while !matches!(self.peek(), None | Some(Tok::Sym(";" | "}"))) {
+                self.pos += 1;
+            }
+            let _ = self.eat_sym(";");
+            return Ok(Stmt::Expr(SExpr::ExplicitTrap(
+                "TypeScript throw exception reached",
+            )));
         }
         if self.eat_ident("if") {
             return self.parse_brace_if();
@@ -1122,13 +1745,64 @@ impl<'a> Parser<'a> {
             let _ = self.eat_sym(";");
             return Ok(Stmt::Assert(c));
         }
+        if matches!(
+            self.peek(),
+            Some(Tok::Ident(w)) if matches!(w.as_str(), "loop_invariant" | "invariant")
+        ) && (matches!(self.peek_n(1), Some(Tok::Sym("(")))
+            || (matches!(self.peek_n(1), Some(Tok::Sym("!")))
+                && matches!(self.peek_n(2), Some(Tok::Sym("(")))))
+        {
+            self.pos += 1;
+            let _ = self.eat_sym("!");
+            self.expect_sym("(")?;
+            let c = self.parse_expr()?;
+            self.expect_sym(")")?;
+            let _ = self.eat_sym(";");
+            return Ok(Stmt::LoopInvariant(c));
+        }
+        if matches!(
+            self.peek(),
+            Some(Tok::Ident(w)) if matches!(w.as_str(), "loop_decreases" | "decreases")
+        ) && (matches!(self.peek_n(1), Some(Tok::Sym("(")))
+            || (matches!(self.peek_n(1), Some(Tok::Sym("!")))
+                && matches!(self.peek_n(2), Some(Tok::Sym("(")))))
+        {
+            self.pos += 1;
+            let _ = self.eat_sym("!");
+            self.expect_sym("(")?;
+            let c = self.parse_expr()?;
+            self.expect_sym(")")?;
+            let _ = self.eat_sym(";");
+            return Ok(Stmt::LoopDecreases(c));
+        }
 
-        // Local declarations: `let [mut] x [: T | [T; N]] = e;`, `const/var x [: T] = e;`
+        // Local declarations: `let (a, b) = e;`, `let [mut] x [: T | [T; N]] = e;`, `const/var x [: T] = e;`
         if matches!(
             self.peek(),
             Some(Tok::Ident(kw)) if matches!(kw.as_str(), "let" | "var" | "const")
         ) {
             self.pos += 1;
+            // Tuple/array destructuring: `let (a, b) = expr;` / `const [a, b] = expr;`
+            if self.eat_sym("(") || (self.lang == SourceLang::TypeScript && self.eat_sym("[")) {
+                let close = if matches!(
+                    self.toks.get(self.pos.saturating_sub(1)),
+                    Some(Tok::Sym("["))
+                ) {
+                    "]"
+                } else {
+                    ")"
+                };
+                let mut names = Vec::new();
+                while !self.eat_sym(close) {
+                    let _ = self.eat_ident("mut");
+                    names.push(self.expect_ident_name()?);
+                    let _ = self.eat_sym(",");
+                }
+                self.expect_sym("=")?;
+                let init = self.parse_expr()?;
+                let _ = self.eat_sym(";");
+                return Ok(Stmt::LetTuple { names, init });
+            }
             let _ = self.eat_ident("mut");
             let name = self.expect_ident_name()?;
             let ty = if self.eat_sym(":") {
@@ -1420,24 +2094,65 @@ impl<'a> Parser<'a> {
             if !self.eat_ident("in") {
                 return Err(String::from("expected 'in' in Rust for-loop"));
             }
-            let start = self.parse_expr()?;
-            let inclusive = if self.eat_sym("..=") {
-                true
-            } else if self.eat_sym("..") {
-                false
-            } else {
-                return Err(String::from("only `for i in a..b` / `a..=b` is modeled"));
-            };
-            let end = self.parse_expr()?;
+            let first = self.parse_expr()?;
+            if self.eat_sym("..=") {
+                let end = self.parse_expr()?;
+                let body = self.parse_brace_block()?;
+                return Ok(Stmt::ForRange {
+                    var,
+                    start: first,
+                    end,
+                    inclusive: true,
+                    step: None,
+                    body,
+                });
+            }
+            if self.eat_sym("..") {
+                let end = self.parse_expr()?;
+                let body = self.parse_brace_block()?;
+                return Ok(Stmt::ForRange {
+                    var,
+                    start: first,
+                    end,
+                    inclusive: false,
+                    step: None,
+                    body,
+                });
+            }
             let body = self.parse_brace_block()?;
-            return Ok(Stmt::ForRange {
+            return Ok(Stmt::ForEach {
                 var,
-                start,
-                end,
-                inclusive,
-                step: None,
+                iter: first,
                 body,
             });
+        }
+        // Zig `for (slice) |x| { ... }`
+        if self.lang == SourceLang::Zig {
+            self.expect_sym("(")?;
+            let iter = self.parse_expr()?;
+            self.expect_sym(")")?;
+            self.expect_sym("|")?;
+            let var = self.expect_ident_name()?;
+            self.expect_sym("|")?;
+            let body = self.parse_brace_block()?;
+            return Ok(Stmt::ForEach { var, iter, body });
+        }
+        // TypeScript `for (const x of arr) { ... }`
+        if self.lang == SourceLang::TypeScript {
+            let save = self.pos;
+            if self.eat_sym("(") {
+                let _ = self.eat_ident("const") || self.eat_ident("let") || self.eat_ident("var");
+                if let Some(Tok::Ident(var)) = self.peek().cloned() {
+                    self.pos += 1;
+                    if self.eat_ident("of") {
+                        let iter = self.parse_expr()?;
+                        self.expect_sym(")")?;
+                        let body = self.parse_brace_block()?;
+                        return Ok(Stmt::ForEach { var, iter, body });
+                    }
+                }
+            }
+            self.pos = save;
         }
         // C/C++/TS `for (init; cond; step) { body }` -> desugar into `{ init; while (cond) { body; step; } }`
         self.expect_sym("(")?;
@@ -1751,6 +2466,24 @@ impl<'a> Parser<'a> {
                     continue;
                 }
                 let mut args = Vec::new();
+                if method == "expect" && self.lang == SourceLang::Rust {
+                    // `.expect("msg")` — skip arbitrary string/format tokens inside `(...)`
+                    let mut depth = 1usize;
+                    while depth > 0 {
+                        match self.bump() {
+                            Some(Tok::Sym("(")) => depth += 1,
+                            Some(Tok::Sym(")")) => depth -= 1,
+                            None => return Err(String::from("unterminated .expect(...)")),
+                            _ => {}
+                        }
+                    }
+                    expr = SExpr::MethodCall {
+                        recv: Box::new(expr),
+                        method,
+                        args,
+                    };
+                    continue;
+                }
                 while !self.eat_sym(")") {
                     args.push(self.parse_expr()?);
                     let _ = self.eat_sym(",");
@@ -1761,11 +2494,67 @@ impl<'a> Parser<'a> {
                     args,
                 };
             } else if self.eat_sym("[") {
-                let idx = self.parse_expr()?;
+                // Support subslicing: `s[a..b]`, `s[a..=b]`, `s[..b]`, `s[a..]`, `s[..]` (Rust/Zig)
+                // and Python `s[a:b]`, `s[:b]`, `s[a:]`.
+                if self.eat_sym("..=") {
+                    let end = self.parse_expr()?;
+                    self.expect_sym("]")?;
+                    expr = SExpr::Subslice {
+                        base: Box::new(expr),
+                        start: None,
+                        end: Some(Box::new(end)),
+                        inclusive: true,
+                    };
+                    continue;
+                }
+                if self.eat_sym("..") || (self.lang == SourceLang::Python && self.eat_sym(":")) {
+                    let end = if self.eat_sym("]") {
+                        None
+                    } else {
+                        let e = self.parse_expr()?;
+                        self.expect_sym("]")?;
+                        Some(Box::new(e))
+                    };
+                    expr = SExpr::Subslice {
+                        base: Box::new(expr),
+                        start: None,
+                        end,
+                        inclusive: false,
+                    };
+                    continue;
+                }
+                let first = self.parse_expr()?;
+                if self.eat_sym("..=") {
+                    let end = self.parse_expr()?;
+                    self.expect_sym("]")?;
+                    expr = SExpr::Subslice {
+                        base: Box::new(expr),
+                        start: Some(Box::new(first)),
+                        end: Some(Box::new(end)),
+                        inclusive: true,
+                    };
+                    continue;
+                }
+                if self.eat_sym("..") || (self.lang == SourceLang::Python && self.eat_sym(":")) {
+                    let end = if self.eat_sym("]") {
+                        None
+                    } else {
+                        let e = self.parse_expr()?;
+                        self.expect_sym("]")?;
+                        Some(Box::new(e))
+                    };
+                    expr = SExpr::Subslice {
+                        base: Box::new(expr),
+                        start: Some(Box::new(first)),
+                        end,
+                        inclusive: false,
+                    };
+                    continue;
+                }
                 self.expect_sym("]")?;
                 expr = SExpr::Index {
                     base: Box::new(expr),
-                    index: Box::new(idx),
+                    index: Box::new(first),
                 };
             } else {
                 break;
@@ -1925,9 +2714,15 @@ impl<'a> Parser<'a> {
         if self.lang == SourceLang::Zig && self.eat_ident("switch") {
             return self.parse_rust_zig_match_expr(true);
         }
-        // Zig built-in `@as(T, expr)` / `@intCast(expr)`
+        // Zig built-ins: `@as(T, expr)`, `@intCast`, `@truncate`, `@min`, `@max`, `@abs`,
+        // `@clz`, `@ctz`, `@popCount`, `@byteSwap`, `@addWithOverflow`, `@subWithOverflow`,
+        // `@mulWithOverflow`, `@panic(...)`
         if self.lang == SourceLang::Zig && self.eat_sym("@") {
             let builtin = self.expect_ident_name()?;
+            if builtin == "panic" {
+                self.skip_balanced("(", ")")?;
+                return Ok(SExpr::ExplicitTrap("Zig @panic(...) reached"));
+            }
             self.expect_sym("(")?;
             if builtin == "as" {
                 let ty = self
@@ -1938,7 +2733,15 @@ impl<'a> Parser<'a> {
                 self.expect_sym(")")?;
                 return Ok(SExpr::Cast(Box::new(inner), ty));
             }
-            return Err(format!("unsupported Zig builtin '@{builtin}'"));
+            let mut args = Vec::new();
+            while !self.eat_sym(")") {
+                args.push(self.parse_expr()?);
+                let _ = self.eat_sym(",");
+            }
+            return Ok(SExpr::Call {
+                name: format!("@{builtin}"),
+                args,
+            });
         }
         // Rust / Zig `if cond { ... } else { ... }` expression
         if matches!(self.lang, SourceLang::Rust | SourceLang::Zig) && self.eat_ident("if") {
@@ -1973,6 +2776,38 @@ impl<'a> Parser<'a> {
         }
         if let Some(Tok::Ident(name)) = self.peek().cloned() {
             self.pos += 1;
+            // Explicit panic / trap macros & keywords
+            if self.lang == SourceLang::Rust
+                && matches!(
+                    name.as_str(),
+                    "panic" | "unreachable" | "todo" | "unimplemented"
+                )
+                && matches!(self.peek(), Some(Tok::Sym("!")))
+                && matches!(self.peek_n(1), Some(Tok::Sym("(")))
+            {
+                self.pos += 1;
+                self.skip_balanced("(", ")")?;
+                let msg = match name.as_str() {
+                    "unreachable" => "Rust unreachable!() reached",
+                    "todo" => "Rust todo!() reached",
+                    "unimplemented" => "Rust unimplemented!() reached",
+                    _ => "Rust panic!() reached",
+                };
+                return Ok(SExpr::ExplicitTrap(msg));
+            }
+            if self.lang == SourceLang::Zig && name == "unreachable" {
+                return Ok(SExpr::ExplicitTrap("Zig unreachable reached"));
+            }
+            if self.lang.is_c_like()
+                && matches!(
+                    name.as_str(),
+                    "abort" | "__builtin_trap" | "__builtin_unreachable"
+                )
+                && matches!(self.peek(), Some(Tok::Sym("(")))
+            {
+                self.skip_balanced("(", ")")?;
+                return Ok(SExpr::ExplicitTrap("C/C++ abort/trap reached"));
+            }
             if self.lang == SourceLang::Zig && name == "null" {
                 return Ok(SExpr::NullLit);
             }

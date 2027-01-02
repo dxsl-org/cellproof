@@ -23,8 +23,10 @@ use cellproof_core::wire::{
     VerifyJobRequest, VerifyLanguage, VerifyVerdict, MAGIC, MAX_SOURCE_BUNDLE_BYTES,
     PROOF_NOTE_LEN,
 };
-use cellproof_engine::adapters::{AdapterRegistry, AdapterStatus, VerifyRequestContext};
-use cellproof_engine::bundle_guard::audit_bundle_entries;
+use cellproof_engine::adapters::{
+    AdapterRegistry, AdapterStatus, CalleeContractSummary, VerifyRequestContext,
+};
+use cellproof_engine::bundle_guard::{audit_bundle_entries, validate_safe_rel_path};
 use cellproof_engine::compiler::{
     build_and_verify, ArtifactKind, BuildAndVerifyOpts, BuildMode, BuildRequest, CompilerBackend,
     FunctionVerifyTarget,
@@ -288,51 +290,90 @@ fn handle_cpw1_build_frame(
     let mut return_type = String::from("u64");
     let mut spec_path_opt = None;
     let mut extra_contracts: Vec<FunctionVerifyTarget> = Vec::new();
-    if let Some(spec_rel) = bundle_val.get("spec_file").and_then(|v| v.as_str()) {
+    if let Some(spec_rel) = bundle_val
+        .get("spec_file")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        if let Err(v) = validate_safe_rel_path(spec_rel) {
+            return signed_build_error_reply(
+                worker_key,
+                req.job_id,
+                VerifyVerdict::SecurityRefused,
+                v.to_string(),
+                start.elapsed().as_millis() as u32,
+            )
+            .encode()
+            .unwrap_or_default();
+        }
         let sp = tmp.path().join(spec_rel);
-        if let Ok(spec_bytes) = std::fs::read(&sp) {
-            let live_hex = sha256_hex(&spec_bytes);
-            let pinned_hex = cellproof_core::receipt::hex_encode(&req.spec_sha256);
-            if req.spec_sha256 != [0u8; 32] && live_hex != pinned_hex {
+        let spec_bytes = match std::fs::read(&sp) {
+            Ok(b) => b,
+            Err(e) => {
                 return signed_build_error_reply(
                     worker_key,
                     req.job_id,
-                    VerifyVerdict::SecurityRefused,
-                    "spec_file digest mismatch against CPW1 pinned spec_sha256",
+                    VerifyVerdict::Failed,
+                    format!("missing spec_file '{spec_rel}' in bundle: {e}"),
                     start.elapsed().as_millis() as u32,
                 )
                 .encode()
                 .unwrap_or_default();
             }
-            let fn_filter =
-                (!req.function.is_empty() && req.function != "*").then_some(req.function.as_str());
-            if let Ok(mut fns) = load_spec_toml(&sp).and_then(|d| d.resolved_functions(fn_filter)) {
-                if !fns.is_empty() {
-                    let first = fns.remove(0);
-                    param_order = first.param_order;
-                    return_type = first.return_type;
-                    contract_opt = Some(ContractSpec {
-                        function: first.function,
-                        params: first.params,
-                        requires_expr: first.requires,
-                        ensures_expr: first.ensures,
-                    });
-                    extra_contracts = fns
-                        .into_iter()
-                        .map(|f| FunctionVerifyTarget {
-                            contract: ContractSpec {
-                                function: f.function,
-                                params: f.params,
-                                requires_expr: f.requires,
-                                ensures_expr: f.ensures,
-                            },
-                            param_order: f.param_order,
-                            return_type: f.return_type,
-                        })
-                        .collect();
-                    spec_path_opt = Some(sp);
-                }
+        };
+        let live_hex = sha256_hex(&spec_bytes);
+        let pinned_hex = cellproof_core::receipt::hex_encode(&req.spec_sha256);
+        if req.spec_sha256 != [0u8; 32] && live_hex != pinned_hex {
+            return signed_build_error_reply(
+                worker_key,
+                req.job_id,
+                VerifyVerdict::SecurityRefused,
+                "spec_file digest mismatch against CPW1 pinned spec_sha256",
+                start.elapsed().as_millis() as u32,
+            )
+            .encode()
+            .unwrap_or_default();
+        }
+        let fn_filter =
+            (!req.function.is_empty() && req.function != "*").then_some(req.function.as_str());
+        let mut fns = match load_spec_toml(&sp).and_then(|d| d.resolved_functions(fn_filter)) {
+            Ok(f) => f,
+            Err(e) => {
+                return signed_build_error_reply(
+                    worker_key,
+                    req.job_id,
+                    VerifyVerdict::Failed,
+                    format!("spec_file '{spec_rel}' load/resolve failed: {e}"),
+                    start.elapsed().as_millis() as u32,
+                )
+                .encode()
+                .unwrap_or_default();
             }
+        };
+        if !fns.is_empty() {
+            let first = fns.remove(0);
+            param_order = first.param_order;
+            return_type = first.return_type;
+            contract_opt = Some(ContractSpec {
+                function: first.function,
+                params: first.params,
+                requires_expr: first.requires,
+                ensures_expr: first.ensures,
+            });
+            extra_contracts = fns
+                .into_iter()
+                .map(|f| FunctionVerifyTarget {
+                    contract: ContractSpec {
+                        function: f.function,
+                        params: f.params,
+                        requires_expr: f.requires,
+                        ensures_expr: f.ensures,
+                    },
+                    param_order: f.param_order,
+                    return_type: f.return_type,
+                })
+                .collect();
+            spec_path_opt = Some(sp);
         }
     }
 
@@ -340,6 +381,19 @@ fn handle_cpw1_build_frame(
         .get("entry_file")
         .and_then(|v| v.as_str())
         .unwrap_or("");
+    if entry_rel != "." {
+        if let Err(v) = validate_safe_rel_path(entry_rel) {
+            return signed_build_error_reply(
+                worker_key,
+                req.job_id,
+                VerifyVerdict::SecurityRefused,
+                v.to_string(),
+                start.elapsed().as_millis() as u32,
+            )
+            .encode()
+            .unwrap_or_default();
+        }
+    }
     let strict_spec = bundle_val
         .get("strict_spec")
         .and_then(|v| v.as_bool())
@@ -632,20 +686,45 @@ pub fn handle_cpw1_frame_with_registry(
         }
     }
 
-    if let Some(spec_rel) = bundle_val.get("spec_file").and_then(|v| v.as_str()) {
-        if let Ok(spec_bytes) = std::fs::read(tmp.path().join(spec_rel)) {
-            let live_hex = sha256_hex(&spec_bytes);
-            let pinned_hex = cellproof_core::receipt::hex_encode(&req.spec_sha256);
-            if req.spec_sha256 != [0u8; 32] && live_hex != pinned_hex {
+    if let Some(spec_rel) = bundle_val
+        .get("spec_file")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        if let Err(v) = validate_safe_rel_path(spec_rel) {
+            let rep = signed_error_reply(
+                worker_key,
+                req.job_id,
+                VerifyVerdict::SecurityRefused,
+                v.to_string(),
+                start.elapsed().as_millis() as u32,
+            );
+            return rep.encode().unwrap_or_default();
+        }
+        let spec_bytes = match std::fs::read(tmp.path().join(spec_rel)) {
+            Ok(b) => b,
+            Err(e) => {
                 let rep = signed_error_reply(
                     worker_key,
                     req.job_id,
-                    VerifyVerdict::SecurityRefused,
-                    "spec_file digest mismatch against CPW1 pinned spec_sha256",
+                    VerifyVerdict::Failed,
+                    format!("missing spec_file '{spec_rel}' in bundle: {e}"),
                     start.elapsed().as_millis() as u32,
                 );
                 return rep.encode().unwrap_or_default();
             }
+        };
+        let live_hex = sha256_hex(&spec_bytes);
+        let pinned_hex = cellproof_core::receipt::hex_encode(&req.spec_sha256);
+        if req.spec_sha256 != [0u8; 32] && live_hex != pinned_hex {
+            let rep = signed_error_reply(
+                worker_key,
+                req.job_id,
+                VerifyVerdict::SecurityRefused,
+                "spec_file digest mismatch against CPW1 pinned spec_sha256",
+                start.elapsed().as_millis() as u32,
+            );
+            return rep.encode().unwrap_or_default();
         }
     }
 
@@ -653,6 +732,18 @@ pub fn handle_cpw1_frame_with_registry(
         .get("entry_file")
         .and_then(|v| v.as_str())
         .unwrap_or("");
+    if entry_rel != "." {
+        if let Err(v) = validate_safe_rel_path(entry_rel) {
+            let rep = signed_error_reply(
+                worker_key,
+                req.job_id,
+                VerifyVerdict::SecurityRefused,
+                v.to_string(),
+                start.elapsed().as_millis() as u32,
+            );
+            return rep.encode().unwrap_or_default();
+        }
+    }
     let strict_spec = bundle_val
         .get("strict_spec")
         .and_then(|v| v.as_bool())
@@ -676,25 +767,40 @@ pub fn handle_cpw1_frame_with_registry(
     };
 
     let mut fn_targets: Vec<(ContractSpec, Vec<String>, String, u32)> = Vec::new();
-    if let Some(spec_rel) = bundle_val.get("spec_file").and_then(|v| v.as_str()) {
+    if let Some(spec_rel) = bundle_val
+        .get("spec_file")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
         let fn_filter =
             (!req.function.is_empty() && req.function != "*").then_some(req.function.as_str());
-        if let Ok(fns) = load_spec_toml(&tmp.path().join(spec_rel))
+        let fns = match load_spec_toml(&tmp.path().join(spec_rel))
             .and_then(|doc| doc.resolved_functions(fn_filter))
         {
-            for f in fns {
-                fn_targets.push((
-                    ContractSpec {
-                        function: f.function,
-                        params: f.params,
-                        requires_expr: f.requires,
-                        ensures_expr: f.ensures,
-                    },
-                    f.param_order,
-                    f.return_type,
-                    f.unwind,
-                ));
+            Ok(f) => f,
+            Err(e) => {
+                let rep = signed_error_reply(
+                    worker_key,
+                    req.job_id,
+                    VerifyVerdict::Failed,
+                    format!("spec_file '{spec_rel}' load/resolve failed: {e}"),
+                    start.elapsed().as_millis() as u32,
+                );
+                return rep.encode().unwrap_or_default();
             }
+        };
+        for f in fns {
+            fn_targets.push((
+                ContractSpec {
+                    function: f.function,
+                    params: f.params,
+                    requires_expr: f.requires,
+                    ensures_expr: f.ensures,
+                },
+                f.param_order,
+                f.return_type,
+                f.unwind,
+            ));
         }
     }
     if fn_targets.is_empty() {
@@ -717,10 +823,26 @@ pub fn handle_cpw1_frame_with_registry(
         job_id: req.job_id,
     };
 
+    let all_summaries: BTreeMap<String, CalleeContractSummary> = fn_targets
+        .iter()
+        .map(|(contract, param_order, return_type, _)| {
+            (
+                contract.function.clone(),
+                CalleeContractSummary {
+                    contract: contract.clone(),
+                    param_order: param_order.clone(),
+                    return_type: return_type.clone(),
+                },
+            )
+        })
+        .collect();
+
     let mut agg_obs = Vec::new();
     let mut min_rank = u8::MAX;
     let mut last_res = None;
     for (contract, param_order, return_type, unwind) in fn_targets {
+        let mut sibs = all_summaries.clone();
+        sibs.remove(&contract.function);
         let ctx = VerifyRequestContext {
             language: String::from(lang_str),
             entry_file: tmp.path().join(entry_rel),
@@ -738,6 +860,7 @@ pub fn handle_cpw1_frame_with_registry(
             v4_auto: false,
             x86_lean_pkg_dir: None,
             binary_artifact: None,
+            callee_contracts: sibs,
             limits: RunnerLimits {
                 timeout_ms: req.timeout_ms,
                 cancel_token: Some(cancel_token.clone()),
@@ -1020,6 +1143,22 @@ pub fn run_daemon(opts: DaemonOpts) -> ExitCode {
             }
         }
         "tcp" | "both" => {
+            if effective_transport == "both" {
+                let Some(wd) = opts.watch_dir.clone() else {
+                    eprintln!("cellproof daemon: --watch-dir required for --transport both");
+                    return ExitCode::from(2);
+                };
+                if opts.once {
+                    let _ = process_watch_dir_once(&wd, runner.as_ref(), &worker_key);
+                } else {
+                    let runner_w = Arc::clone(&runner);
+                    let key_w = Arc::clone(&worker_key);
+                    std::thread::spawn(move || loop {
+                        let _ = process_watch_dir_once(&wd, runner_w.as_ref(), &key_w);
+                        std::thread::sleep(Duration::from_millis(100));
+                    });
+                }
+            }
             let bind_addr = format!("{}:{}", opts.host, opts.port);
             let listener = match TcpListener::bind(&bind_addr) {
                 Ok(l) => l,

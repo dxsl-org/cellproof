@@ -743,8 +743,18 @@ pub fn lift_aarch64_bytes_to_lean(code: &[u8]) -> Vec<String> {
                     ".cmpImm {w_str} {} {imm12}#64",
                     ARM64_REG_NAMES[rn]
                 ));
+            } else if set_flags && !is_sub && rd == 31 {
+                out.push(format!(
+                    ".cmnImm {w_str} {} {imm12}#64",
+                    ARM64_REG_NAMES[rn]
+                ));
             } else {
-                let op = if is_sub { ".subImm" } else { ".addImm" };
+                let op = match (is_sub, set_flags) {
+                    (true, true) => ".subsImm",
+                    (true, false) => ".subImm",
+                    (false, true) => ".addsImm",
+                    (false, false) => ".addImm",
+                };
                 out.push(format!(
                     "{op} {w_str} {} {} {imm12}#64",
                     ARM64_REG_NAMES[rd], ARM64_REG_NAMES[rn]
@@ -758,8 +768,18 @@ pub fn lift_aarch64_bytes_to_lean(code: &[u8]) -> Vec<String> {
                     ".cmpReg {w_str} {} {}",
                     ARM64_REG_NAMES[rn], ARM64_REG_NAMES[rm]
                 ));
+            } else if set_flags && !is_sub && rd == 31 {
+                out.push(format!(
+                    ".cmnReg {w_str} {} {}",
+                    ARM64_REG_NAMES[rn], ARM64_REG_NAMES[rm]
+                ));
             } else {
-                let op = if is_sub { ".subReg" } else { ".addReg" };
+                let op = match (is_sub, set_flags) {
+                    (true, true) => ".subsReg",
+                    (true, false) => ".subReg",
+                    (false, true) => ".addsReg",
+                    (false, false) => ".addReg",
+                };
                 out.push(format!(
                     "{op} {w_str} {} {} {}",
                     ARM64_REG_NAMES[rd], ARM64_REG_NAMES[rn], ARM64_REG_NAMES[rm]

@@ -16,8 +16,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use cellproof_core::binary::{
-    extract_binary_function_for_arch, inspect_binary_for_arch, BinaryArch, BinaryFormat,
-    BinaryInspection, CallingAbi, SecurityHardeningReport, TargetTriple,
+    extract_binary_function_for_arch, inspect_binary_for_arch, resolve_binary_addr_line,
+    BinaryArch, BinaryFormat, BinaryInspection, CallingAbi, SecurityHardeningReport, TargetTriple,
 };
 use cellproof_core::receipt::{hex_encode, sha256_hex, ObligationRecord};
 use cellproof_core::vacuity_ast::{
@@ -26,7 +26,8 @@ use cellproof_core::vacuity_ast::{
 use serde::{Deserialize, Serialize};
 
 use crate::adapters::{
-    AdapterStatus, AdapterVerifyResult, CounterexampleRecord, VerifierAdapter, VerifyRequestContext,
+    AdapterStatus, AdapterVerifyResult, CalleeContractSummary, CounterexampleRecord,
+    VerifierAdapter, VerifyRequestContext,
 };
 use crate::mutation_sanity::{check_weak_spec, WeakSpecVerdict};
 use crate::runner::{CommandRunner, CommandSpec, RunStatus, RunnerLimits};
@@ -285,6 +286,10 @@ enum MicroOp {
         src: Src,
         w64: bool,
     },
+    MovLow8 {
+        dst: u8,
+        src: Src,
+    },
     Movk {
         dst: u8,
         imm16: u16,
@@ -330,6 +335,11 @@ enum MicroOp {
         rhs: Src,
         w64: bool,
         set_flags: bool,
+    },
+    MulWide {
+        src: u8,
+        signed: bool,
+        w64: bool,
     },
     DivMod {
         src: u8,
@@ -498,6 +508,32 @@ pub fn verify_binary_b2_smt(
     expected_target: Option<TargetTriple>,
     limits: &RunnerLimits,
 ) -> AdapterVerifyResult {
+    verify_binary_b2_smt_with_callees(
+        runner,
+        binary_path,
+        contract,
+        param_order,
+        return_type,
+        strict_spec,
+        expected_target,
+        limits,
+        &BTreeMap::new(),
+    )
+}
+
+/// Layer B1 + B2 with optional inter-procedural modular callee contract summaries.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_binary_b2_smt_with_callees(
+    runner: &dyn CommandRunner,
+    binary_path: &Path,
+    contract: &ContractSpec,
+    param_order: &[String],
+    return_type: &str,
+    strict_spec: bool,
+    expected_target: Option<TargetTriple>,
+    limits: &RunnerLimits,
+    callee_contracts: &BTreeMap<String, CalleeContractSummary>,
+) -> AdapterVerifyResult {
     let b1_opts = BinaryCheckOptions {
         expected_target,
         function_name: Some(contract.function.clone()),
@@ -582,15 +618,17 @@ pub fn verify_binary_b2_smt(
         );
     }
 
-    let problem = match lift_binary_to_dag(
+    let problem = match lift_binary_to_dag_with_callees(
         &ops,
         Some(&bytes),
+        extracted.addr,
         extracted.arch,
         extracted.abi,
         contract,
         param_order,
         return_type,
         limits.smt_seed,
+        callee_contracts,
     ) {
         Ok(p) => p,
         Err(e) => {
@@ -601,6 +639,10 @@ pub fn verify_binary_b2_smt(
             );
         }
     };
+
+    let (cex_file, cex_line) = resolve_binary_addr_line(&bytes, extracted.addr)
+        .map(|loc| (loc.file, loc.line.max(1) as usize))
+        .unwrap_or_else(|| (dto.path.clone(), 1));
 
     let vac_ob = ObligationRecord {
         detail: format!("witness={:?}", vac.witness),
@@ -681,8 +723,8 @@ pub fn verify_binary_b2_smt(
                     ],
                     counterexamples: vec![CounterexampleRecord {
                         function: contract.function.clone(),
-                        file: dto.path.clone(),
-                        line: 1,
+                        file: cex_file.clone(),
+                        line: cex_line,
                         property_violated: format!(
                             "Compiled binary {} ({}) violates ensures `{}` (or loop unwinding bound)",
                             extracted.raw_name,
@@ -770,8 +812,8 @@ pub fn verify_binary_b2_smt(
                 ],
                 counterexamples: vec![CounterexampleRecord {
                     function: contract.function.clone(),
-                    file: dto.path.clone(),
-                    line: 1,
+                    file: cex_file.clone(),
+                    line: cex_line,
                     property_violated: format!(
                         "Compiled binary {} ({}) violates ensures `{}` (or loop unwinding bound)",
                         extracted.raw_name,
@@ -883,8 +925,8 @@ pub fn verify_binary_b2_smt(
                     ],
                     counterexamples: vec![CounterexampleRecord {
                         function: contract.function.clone(),
-                        file: dto.path.clone(),
-                        line: 1,
+                        file: cex_file.clone(),
+                        line: cex_line,
                         property_violated: format!(
                             "Compiled binary {} returned {} violating ensures `{}`",
                             extracted.raw_name,
@@ -914,38 +956,16 @@ pub fn verify_binary_b2_smt(
         }
     }
 
-    AdapterVerifyResult {
-        status: AdapterStatus::Proved,
-        assurance_level: String::from("V1"),
-        obligations: vec![
-            vac_ob,
-            b1_ob,
-            ObligationRecord {
-                detail: format!(
-                    "verified {checked} concrete boundary witnesses on {} decoded {} ({}) instructions",
-                    ops.len(),
-                    extracted.arch.as_str(),
-                    extracted.abi.as_str()
-                ),
-                elapsed_ms: 1,
-                function: contract.function.clone(),
-                kind: String::from("safety"),
-                obligation_id: format!("{}::binary_isa_sim", contract.function),
-                solver: String::from("isa-boundary-sim"),
-                status: String::from("Proved"),
-            },
-        ],
-        counterexamples: Vec::new(),
-        subset_findings: Vec::new(),
-        verifier_tool: String::from("cellproof-binary-b2"),
-        verifier_version: String::from("isa-boundary-sim"),
-        artifact_path: Some(dto.path),
-        artifact_sha256: Some(dto.sha256),
-        raw_output: format!(
-            "B1 + offline ISA simulation passed ({checked} witnesses)"
+    AdapterVerifyResult::blocked(
+        AdapterStatus::Timeout,
+        "cellproof-binary-b2",
+        format!(
+            "QF_BV solvers returned Unknown after checking {checked} concrete witnesses on {} decoded {} ({}) instructions (refusing unsound V1 Proved fallback)",
+            ops.len(),
+            extracted.arch.as_str(),
+            extracted.abi.as_str()
         ),
-        weak_spec_warning: weak_warning,
-    }
+    )
 }
 
 pub struct BinarySmtAdapter;
@@ -967,7 +987,7 @@ impl VerifierAdapter for BinarySmtAdapter {
         runner: &dyn CommandRunner,
         ctx: &VerifyRequestContext,
     ) -> AdapterVerifyResult {
-        verify_binary_b2_smt(
+        verify_binary_b2_smt_with_callees(
             runner,
             &ctx.entry_file,
             &ctx.contract,
@@ -976,6 +996,7 @@ impl VerifierAdapter for BinarySmtAdapter {
             ctx.strict_spec,
             None,
             &ctx.limits,
+            &ctx.callee_contracts,
         )
     }
 }

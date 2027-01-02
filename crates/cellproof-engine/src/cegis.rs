@@ -18,10 +18,14 @@ use cellproof_core::subsets::{check_language_subset, extract_function_param_orde
 use cellproof_core::vacuity_ast::ContractSpec;
 use serde::{Deserialize, Serialize};
 
-use crate::adapters::{AdapterRegistry, AdapterStatus, AdapterVerifyResult, VerifyRequestContext};
-use crate::binary_verify::verify_binary_b2_smt;
+use crate::adapters::{
+    AdapterRegistry, AdapterStatus, AdapterVerifyResult, CalleeContractSummary,
+    VerifyRequestContext,
+};
+use crate::binary_verify::verify_binary_b2_smt_with_callees;
 use crate::compiler::{
     build_and_verify, ArtifactKind, BuildAndVerifyOpts, BuildMode, BuildRequest, CompilerBackend,
+    FunctionVerifyTarget,
 };
 use crate::freshness::sha256_file;
 use crate::runner::{CommandRunner, CommandSpec, RunStatus, RunnerLimits};
@@ -219,6 +223,7 @@ pub struct CegisDiagnoseOpts {
     pub contract: ContractSpec,
     pub param_order: Vec<String>,
     pub return_type: String,
+    pub extra_contracts: Vec<FunctionVerifyTarget>,
     pub binary_path: Option<PathBuf>,
     pub strict_spec: bool,
     pub iteration: u32,
@@ -226,8 +231,30 @@ pub struct CegisDiagnoseOpts {
     pub limits: RunnerLimits,
 }
 
-/// Run a single diagnostic verification pass and emit a structured `CegisFeedbackPacket`
-/// for Haily, Omy, Claude Code, OpenCode, or custom agent loops.
+fn build_callee_summary_map(
+    targets: &[FunctionVerifyTarget],
+    src_text: Option<&str>,
+    language: &str,
+) -> BTreeMap<String, CalleeContractSummary> {
+    targets
+        .iter()
+        .map(|t| {
+            let ordered = ordered_param_pairs(&t.contract, &t.param_order, src_text, language);
+            let po: Vec<String> = ordered.into_iter().map(|(n, _)| n).collect();
+            (
+                t.contract.function.clone(),
+                CalleeContractSummary {
+                    contract: t.contract.clone(),
+                    param_order: po,
+                    return_type: t.return_type.clone(),
+                },
+            )
+        })
+        .collect()
+}
+
+/// Run a single diagnostic verification pass across all functions in the spec and emit a
+/// structured `CegisFeedbackPacket` for Haily, Omy, Claude Code, OpenCode, or custom agent loops.
 pub fn diagnose_for_cegis(
     runner: &dyn CommandRunner,
     opts: &CegisDiagnoseOpts,
@@ -239,69 +266,111 @@ pub fn diagnose_for_cegis(
     let src_text = (!entry_is_bin)
         .then(|| std::fs::read_to_string(&opts.entry).ok())
         .flatten();
-    let ordered = ordered_param_pairs(
-        &opts.contract,
-        &opts.param_order,
-        src_text.as_deref(),
-        &opts.language,
-    );
-    let param_names: Vec<String> = ordered.iter().map(|(n, _)| n.clone()).collect();
 
-    let res = if let Some(bin_p) = &opts.binary_path {
-        verify_binary_b2_smt(
-            runner,
-            bin_p,
-            &opts.contract,
-            &param_names,
-            &opts.return_type,
-            opts.strict_spec,
-            None,
-            &opts.limits,
-        )
-    } else if entry_is_bin {
-        verify_binary_b2_smt(
-            runner,
-            &opts.entry,
-            &opts.contract,
-            &param_names,
-            &opts.return_type,
-            opts.strict_spec,
-            None,
-            &opts.limits,
-        )
-    } else {
-        let ctx = VerifyRequestContext {
-            language: opts.language.clone(),
-            entry_file: opts.entry.clone(),
-            function_name: opts.contract.function.clone(),
-            contract: opts.contract.clone(),
-            param_order: param_names,
-            return_type: opts.return_type.clone(),
-            strict_spec: opts.strict_spec,
-            unwind: 16,
-            lean_model_path: None,
-            theorem_name: None,
-            v4_spec_path: None,
-            v4_spec_sha256: None,
-            v4_proof_path: None,
-            v4_auto: false,
-            x86_lean_pkg_dir: None,
-            binary_artifact: None,
-            limits: opts.limits.clone(),
+    let mut all_targets = vec![FunctionVerifyTarget {
+        contract: opts.contract.clone(),
+        param_order: opts.param_order.clone(),
+        return_type: opts.return_type.clone(),
+    }];
+    all_targets.extend(opts.extra_contracts.clone());
+    let all_summaries = build_callee_summary_map(&all_targets, src_text.as_deref(), &opts.language);
+
+    let mut last_proved: Option<CegisFeedbackPacket> = None;
+    for ft in &all_targets {
+        let ordered = ordered_param_pairs(
+            &ft.contract,
+            &ft.param_order,
+            src_text.as_deref(),
+            &opts.language,
+        );
+        let param_names: Vec<String> = ordered.iter().map(|(n, _)| n.clone()).collect();
+        let mut sibs = all_summaries.clone();
+        sibs.remove(&ft.contract.function);
+
+        let res = if let Some(bin_p) = &opts.binary_path {
+            verify_binary_b2_smt_with_callees(
+                runner,
+                bin_p,
+                &ft.contract,
+                &param_names,
+                &ft.return_type,
+                opts.strict_spec,
+                None,
+                &opts.limits,
+                &sibs,
+            )
+        } else if entry_is_bin {
+            verify_binary_b2_smt_with_callees(
+                runner,
+                &opts.entry,
+                &ft.contract,
+                &param_names,
+                &ft.return_type,
+                opts.strict_spec,
+                None,
+                &opts.limits,
+                &sibs,
+            )
+        } else {
+            let ctx = VerifyRequestContext {
+                language: opts.language.clone(),
+                entry_file: opts.entry.clone(),
+                function_name: ft.contract.function.clone(),
+                contract: ft.contract.clone(),
+                param_order: param_names,
+                return_type: ft.return_type.clone(),
+                strict_spec: opts.strict_spec,
+                unwind: 16,
+                lean_model_path: None,
+                theorem_name: None,
+                v4_spec_path: None,
+                v4_spec_sha256: None,
+                v4_proof_path: None,
+                v4_auto: false,
+                x86_lean_pkg_dir: None,
+                binary_artifact: None,
+                callee_contracts: sibs,
+                limits: opts.limits.clone(),
+            };
+            AdapterRegistry::verify(runner, &ctx)
         };
-        AdapterRegistry::verify(runner, &ctx)
-    };
 
-    build_packet_from_adapter(
-        &res,
-        &opts.contract,
-        ordered,
-        &opts.return_type,
-        &opts.language,
-        spec_sha,
-        opts.iteration,
-        opts.max_iters,
-    )
+        let pkt = build_packet_from_adapter(
+            &res,
+            &ft.contract,
+            ordered,
+            &ft.return_type,
+            &opts.language,
+            spec_sha.clone(),
+            opts.iteration,
+            opts.max_iters,
+        );
+        if pkt.status != CegisFailureClass::Proved {
+            return pkt;
+        }
+        if last_proved.is_none() {
+            last_proved = Some(pkt);
+        }
+    }
+
+    last_proved.unwrap_or_else(|| {
+        let ordered = ordered_param_pairs(
+            &opts.contract,
+            &opts.param_order,
+            src_text.as_deref(),
+            &opts.language,
+        );
+        build_packet_from_adapter(
+            &AdapterVerifyResult::blocked(AdapterStatus::Failed, "cegis", "no functions to verify"),
+            &opts.contract,
+            ordered,
+            &opts.return_type,
+            &opts.language,
+            spec_sha,
+            opts.iteration,
+            opts.max_iters,
+        )
+    })
 }
 
 /// Plug-in synthesizer interface implemented by external agent commands (`CommandCegisSynthesizer`)
@@ -407,6 +476,7 @@ pub struct CegisLoopOpts {
     pub contract: ContractSpec,
     pub param_order: Vec<String>,
     pub return_type: String,
+    pub extra_contracts: Vec<FunctionVerifyTarget>,
     pub target: TargetTriple,
     pub out_dir: PathBuf,
     pub project_root: PathBuf,
@@ -530,7 +600,28 @@ pub fn run_cegis_loop(
             }
         }
 
-        // 2. Verify candidate (FastNative Compile + B2 `cellproof-qfbv-cdcl` V3, or source adapter)
+        // 2. Verify candidate across ALL functions in the spec (FastNative Compile + B2 `V3`, or source adapter)
+        let mut all_targets = vec![FunctionVerifyTarget {
+            contract: opts.contract.clone(),
+            param_order: param_names.clone(),
+            return_type: opts.return_type.clone(),
+        }];
+        for extra in &opts.extra_contracts {
+            let ex_ord = ordered_param_pairs(
+                &extra.contract,
+                &extra.param_order,
+                Some(&current_source),
+                &opts.language,
+            );
+            all_targets.push(FunctionVerifyTarget {
+                contract: extra.contract.clone(),
+                param_order: ex_ord.into_iter().map(|(n, _)| n).collect(),
+                return_type: extra.return_type.clone(),
+            });
+        }
+        let all_summaries =
+            build_callee_summary_map(&all_targets, Some(&current_source), &opts.language);
+
         if opts.verify_binary && is_compiled_binary_language(&opts.language) {
             let (build_rep, receipt_opt) = build_and_verify(
                 runner,
@@ -550,7 +641,7 @@ pub fn run_cegis_loop(
                     contract: Some(opts.contract.clone()),
                     param_order: param_names.clone(),
                     return_type: opts.return_type.clone(),
-                    extra_contracts: Vec::new(),
+                    extra_contracts: all_targets[1..].to_vec(),
                     spec_path: Some(opts.spec_path.clone()),
                     strict_spec: opts.strict_spec,
                     verify_source: false,
@@ -605,31 +696,66 @@ pub fn run_cegis_loop(
                 .join(opts.target.canonical_slug())
                 .join(opts.target.artifact_filename(stem, true));
             let packet = if candidate_bin.is_file() {
-                let bin_res = verify_binary_b2_smt(
-                    runner,
-                    &candidate_bin,
-                    &opts.contract,
-                    &param_names,
-                    &opts.return_type,
-                    opts.strict_spec,
-                    Some(opts.target),
-                    &opts.limits,
-                );
-                for cex in &bin_res.counterexamples {
-                    if !cex.inputs.is_empty() && !learned_inputs.contains(&cex.inputs) {
-                        learned_inputs.push(cex.inputs.clone());
+                let mut failing_pkt = None;
+                for ft in &all_targets {
+                    let mut sibs = all_summaries.clone();
+                    sibs.remove(&ft.contract.function);
+                    let ft_ord = ordered_param_pairs(
+                        &ft.contract,
+                        &ft.param_order,
+                        Some(&current_source),
+                        &opts.language,
+                    );
+                    let bin_res = verify_binary_b2_smt_with_callees(
+                        runner,
+                        &candidate_bin,
+                        &ft.contract,
+                        &ft.param_order,
+                        &ft.return_type,
+                        opts.strict_spec,
+                        Some(opts.target),
+                        &opts.limits,
+                        &sibs,
+                    );
+                    if bin_res.status != AdapterStatus::Proved {
+                        for cex in &bin_res.counterexamples {
+                            if !cex.inputs.is_empty() && !learned_inputs.contains(&cex.inputs) {
+                                learned_inputs.push(cex.inputs.clone());
+                            }
+                        }
+                        failing_pkt = Some(build_packet_from_adapter(
+                            &bin_res,
+                            &ft.contract,
+                            ft_ord,
+                            &ft.return_type,
+                            &opts.language,
+                            spec_sha.clone(),
+                            iter,
+                            max_iters,
+                        ));
+                        break;
                     }
                 }
-                build_packet_from_adapter(
-                    &bin_res,
-                    &opts.contract,
-                    ordered,
-                    &opts.return_type,
-                    &opts.language,
-                    spec_sha.clone(),
-                    iter,
+                failing_pkt.unwrap_or_else(|| CegisFeedbackPacket {
+                    schema_version: 1,
+                    iteration: iter,
                     max_iters,
-                )
+                    status: CegisFailureClass::ToolError,
+                    assurance_level: String::from("V0"),
+                    language: opts.language.clone(),
+                    function: opts.contract.function.clone(),
+                    ordered_params: ordered,
+                    return_type: opts.return_type.clone(),
+                    requires_expr: opts.contract.requires_expr.clone(),
+                    ensures_expr: opts.contract.ensures_expr.clone(),
+                    spec_sha256: spec_sha.clone(),
+                    counterexamples: Vec::new(),
+                    violations: build_rep.errors,
+                    repair_directives: vec![String::from(
+                        "Resolve build/verification errors reported in `violations`.",
+                    )],
+                    forbidden_mutations: default_forbidden_mutations(),
+                })
             } else {
                 CegisFeedbackPacket {
                     schema_version: 1,
@@ -657,49 +783,84 @@ pub fn run_cegis_loop(
                 current_source = synth.propose_repair(&current_source, &packet)?;
             }
         } else {
-            let ctx = VerifyRequestContext {
-                language: opts.language.clone(),
-                entry_file: opts.entry.clone(),
-                function_name: opts.contract.function.clone(),
-                contract: opts.contract.clone(),
-                param_order: param_names,
-                return_type: opts.return_type.clone(),
-                strict_spec: opts.strict_spec,
-                unwind: 16,
-                lean_model_path: None,
-                theorem_name: None,
-                v4_spec_path: None,
-                v4_spec_sha256: None,
-                v4_proof_path: None,
-                v4_auto: false,
-                x86_lean_pkg_dir: None,
-                binary_artifact: None,
-                limits: opts.limits.clone(),
-            };
-            let res = AdapterRegistry::verify(runner, &ctx);
-            let packet = build_packet_from_adapter(
-                &res,
-                &opts.contract,
-                ordered,
-                &opts.return_type,
-                &opts.language,
-                spec_sha.clone(),
-                iter,
-                max_iters,
-            );
-            history.push(packet.clone());
-            if res.status == AdapterStatus::Proved {
+            let mut failed_pkt: Option<CegisFeedbackPacket> = None;
+            let mut min_rank = u8::MAX;
+            let mut last_art = None;
+            let mut primary_proved_pkt: Option<CegisFeedbackPacket> = None;
+            for ft in &all_targets {
+                let mut sibs = all_summaries.clone();
+                sibs.remove(&ft.contract.function);
+                let ft_ord = ordered_param_pairs(
+                    &ft.contract,
+                    &ft.param_order,
+                    Some(&current_source),
+                    &opts.language,
+                );
+                let ctx = VerifyRequestContext {
+                    language: opts.language.clone(),
+                    entry_file: opts.entry.clone(),
+                    function_name: ft.contract.function.clone(),
+                    contract: ft.contract.clone(),
+                    param_order: ft.param_order.clone(),
+                    return_type: ft.return_type.clone(),
+                    strict_spec: opts.strict_spec,
+                    unwind: 16,
+                    lean_model_path: None,
+                    theorem_name: None,
+                    v4_spec_path: None,
+                    v4_spec_sha256: None,
+                    v4_proof_path: None,
+                    v4_auto: false,
+                    x86_lean_pkg_dir: None,
+                    binary_artifact: None,
+                    callee_contracts: sibs,
+                    limits: opts.limits.clone(),
+                };
+                let res = AdapterRegistry::verify(runner, &ctx);
+                let pkt = build_packet_from_adapter(
+                    &res,
+                    &ft.contract,
+                    ft_ord,
+                    &ft.return_type,
+                    &opts.language,
+                    spec_sha.clone(),
+                    iter,
+                    max_iters,
+                );
+                if res.status != AdapterStatus::Proved {
+                    failed_pkt = Some(pkt);
+                    break;
+                }
+                let r = cellproof_core::receipt::assurance_code(&res.assurance_level).unwrap_or(2);
+                min_rank = min_rank.min(r);
+                if res.artifact_path.is_some() {
+                    last_art = res.artifact_path;
+                }
+                if primary_proved_pkt.is_none() {
+                    primary_proved_pkt = Some(pkt);
+                }
+            }
+            if let Some(packet) = failed_pkt {
+                history.push(packet.clone());
+                if iter < max_iters {
+                    current_source = synth.propose_repair(&current_source, &packet)?;
+                }
+            } else {
+                let assurance_level = String::from(
+                    cellproof_core::receipt::assurance_from_code(min_rank).unwrap_or("V2"),
+                );
+                if let Some(mut pkt) = primary_proved_pkt {
+                    pkt.assurance_level = assurance_level.clone();
+                    history.push(pkt);
+                }
                 return Ok(CegisLoopReport {
                     ok: true,
                     iterations_used: iter,
-                    assurance_level: res.assurance_level,
-                    artifact_path: res.artifact_path,
+                    assurance_level,
+                    artifact_path: last_art,
                     history,
                     receipt: None,
                 });
-            }
-            if iter < max_iters {
-                current_source = synth.propose_repair(&current_source, &packet)?;
             }
         }
     }
@@ -783,6 +944,7 @@ mod tests {
                 contract,
                 param_order: vec![String::from("x")],
                 return_type: String::from("u64"),
+                extra_contracts: Vec::new(),
                 target: TargetTriple::host_default(),
                 out_dir: tmp.path().join("dist"),
                 project_root: tmp.path().to_path_buf(),

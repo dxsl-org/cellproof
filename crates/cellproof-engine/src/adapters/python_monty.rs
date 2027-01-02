@@ -237,23 +237,31 @@ impl VerifierAdapter for CrossHairMontyAdapter {
         }
 
         let _harness_tmp;
-        let check_path = if let Some(harness_code) = synthesize_python_harness(ctx, &src_text) {
-            match tempfile::tempdir() {
-                Ok(tmp) => {
-                    let hp = tmp.path().join("__cellproof_monty_harness.py");
-                    if std::fs::write(&hp, &harness_code).is_ok() {
-                        let hp_str = hp.to_string_lossy().into_owned();
-                        _harness_tmp = Some(tmp);
-                        hp_str
-                    } else {
-                        _harness_tmp = None;
-                        ctx.entry_file.to_string_lossy().into_owned()
-                    }
+        let check_path = if has_nontrivial_contract(ctx) {
+            let synth = synthesize_python_harness(ctx, &src_text).and_then(|harness_code| {
+                let tmp = tempfile::tempdir().ok()?;
+                let hp = tmp.path().join("__cellproof_monty_harness.py");
+                std::fs::write(&hp, &harness_code).ok()?;
+                Some((tmp, hp.to_string_lossy().into_owned()))
+            });
+            if let Some((tmp, hp_str)) = synth {
+                _harness_tmp = Some(tmp);
+                hp_str
+            } else {
+                if let Ok(res) = crate::source_qfbv::verify_source_function_qfbv(
+                    &src_text,
+                    "python",
+                    ctx,
+                    &vac,
+                    weak_warning.clone(),
+                ) {
+                    return res;
                 }
-                Err(_) => {
-                    _harness_tmp = None;
-                    ctx.entry_file.to_string_lossy().into_owned()
-                }
+                return AdapterVerifyResult::blocked(
+                    AdapterStatus::SubsetRefused,
+                    "crosshair",
+                    "cannot synthesize CrossHair contract harness for nontrivial .spec.toml contract and source_qfbv fallback refused",
+                );
             }
         } else {
             _harness_tmp = None;
@@ -409,6 +417,7 @@ mod tests {
             v4_auto: false,
             x86_lean_pkg_dir: None,
             binary_artifact: None,
+            callee_contracts: BTreeMap::new(),
             limits: crate::runner::RunnerLimits::default(),
         };
 

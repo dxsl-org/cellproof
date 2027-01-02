@@ -976,3 +976,217 @@ fn b2_unified_68bit_contract_refutes_unguarded_u64_overflow_and_proves_wrap64() 
     );
     assert_eq!(proved_wadd.assurance_level, "V3");
 }
+
+#[test]
+fn b2_v015_v016_x86_flags_div_trap_dwarf_and_modular_call_summary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let offline = MockRunner::new(Vec::<String>::new(), vec![]);
+
+    // 1. x86_64 `add rax, rsi; setb al; movzx eax, al; ret` carry-flag test (exact FlagOp::AddX86):
+    let carry_code: &[u8] = &[
+        0x48, 0x89, 0xf8, 0x48, 0x01, 0xf0, 0x0f, 0x92, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3,
+    ];
+    let elf_carry = tmp.path().join("carry.elf");
+    std::fs::write(
+        &elf_carry,
+        make_test_elf64_multi(62, &[("add_ovf", 0x1000, carry_code)]),
+    )
+    .unwrap();
+    let carry_contract = ContractSpec {
+        function: String::from("add_ovf"),
+        params: BTreeMap::from([
+            (String::from("a"), String::from("u64")),
+            (String::from("b"), String::from("u64")),
+        ]),
+        requires_expr: String::from("true"),
+        ensures_expr: String::from(
+            "((a + b > 18446744073709551615) ==> (result == 1)) && ((a + b <= 18446744073709551615) ==> (result == 0))",
+        ),
+    };
+    let carry_res = verify_binary_b2_smt(
+        &offline,
+        &elf_carry,
+        &carry_contract,
+        &[String::from("a"), String::from("b")],
+        "u64",
+        true,
+        None,
+        &RunnerLimits::default(),
+    );
+    assert_eq!(
+        carry_res.status,
+        AdapterStatus::Proved,
+        "x86 add carry flag failed: {}",
+        carry_res.raw_output
+    );
+
+    // 2. x86_64 `#DE` divide-by-zero trap detection (`xor edx, edx; mov rax, rdi; div rsi; ret`)
+    let div_code: &[u8] = &[0x31, 0xd2, 0x48, 0x89, 0xf8, 0x48, 0xf7, 0xf6, 0xc3];
+    let elf_div = tmp.path().join("div_trap.elf");
+    std::fs::write(
+        &elf_div,
+        make_test_elf64_multi(62, &[("raw_div", 0x1000, div_code)]),
+    )
+    .unwrap();
+    let div_unsafe = ContractSpec {
+        function: String::from("raw_div"),
+        params: BTreeMap::from([
+            (String::from("a"), String::from("u64")),
+            (String::from("b"), String::from("u64")),
+        ]),
+        requires_expr: String::from("a <= 100 && b <= 10"),
+        ensures_expr: String::from("result <= 100"),
+    };
+    let div_trap_res = verify_binary_b2_smt(
+        &offline,
+        &elf_div,
+        &div_unsafe,
+        &[String::from("a"), String::from("b")],
+        "u64",
+        false,
+        None,
+        &RunnerLimits::default(),
+    );
+    assert_eq!(
+        div_trap_res.status,
+        AdapterStatus::Counterexample,
+        "expected #DE trap counterexample at b=0, got: {}",
+        div_trap_res.raw_output
+    );
+
+    // 3. Modular call summary in B2 (`caller` calls `callee` via `e8 rel32`; `callee` body is
+    //    intentionally unsupported `0f 0b` ud2 so ONLY modular summary can prove it!)
+    //    caller @ 0x1000: call 0x1010 (rel32 = 0x1010 - 0x1005 = 0x0b); add rax, 1; ret
+    let caller_code: &[u8] = &[
+        0xe8, 0x0b, 0x00, 0x00, 0x00, // call 0x1010
+        0x48, 0x83, 0xc0, 0x01, // add rax, 1
+        0xc3, // ret
+    ];
+    let callee_stub: &[u8] = &[0x0f, 0x0b]; // ud2 (cannot be inlined!)
+    let elf_mod = tmp.path().join("mod_call.elf");
+    std::fs::write(
+        &elf_mod,
+        make_test_elf64_multi(
+            62,
+            &[
+                ("caller", 0x1000, caller_code),
+                ("callee", 0x1010, callee_stub),
+            ],
+        ),
+    )
+    .unwrap();
+    let mut callees = BTreeMap::new();
+    callees.insert(
+        String::from("callee"),
+        crate::adapters::CalleeContractSummary {
+            contract: ContractSpec {
+                function: String::from("callee"),
+                params: BTreeMap::from([(String::from("x"), String::from("u64"))]),
+                requires_expr: String::from("x <= 50"),
+                ensures_expr: String::from("result == x + 10"),
+            },
+            param_order: vec![String::from("x")],
+            return_type: String::from("u64"),
+        },
+    );
+    let caller_ok_contract = ContractSpec {
+        function: String::from("caller"),
+        params: BTreeMap::from([(String::from("x"), String::from("u64"))]),
+        requires_expr: String::from("x <= 50"),
+        ensures_expr: String::from("result == x + 11"),
+    };
+    let mod_ok = verify_binary_b2_smt_with_callees(
+        &offline,
+        &elf_mod,
+        &caller_ok_contract,
+        &[String::from("x")],
+        "u64",
+        true,
+        None,
+        &RunnerLimits::default(),
+        &callees,
+    );
+    assert_eq!(
+        mod_ok.status,
+        AdapterStatus::Proved,
+        "B2 modular call summary failed: {}",
+        mod_ok.raw_output
+    );
+
+    // Violating callee precondition (`x <= 100` vs callee `x <= 50`) MUST produce Counterexample!
+    let mut caller_bad_contract = caller_ok_contract;
+    caller_bad_contract.requires_expr = String::from("x <= 100");
+    let mod_bad = verify_binary_b2_smt_with_callees(
+        &offline,
+        &elf_mod,
+        &caller_bad_contract,
+        &[String::from("x")],
+        "u64",
+        true,
+        None,
+        &RunnerLimits::default(),
+        &callees,
+    );
+    assert_eq!(
+        mod_bad.status,
+        AdapterStatus::Counterexample,
+        "expected B2 modular callee precondition violation, got: {}",
+        mod_bad.raw_output
+    );
+
+    // 4. Real `gcc -g` DWARF `.debug_line` counterexample line resolution
+    let local = crate::runner::local::LocalSandboxedRunner::new();
+    if local.tool_available("gcc") {
+        let c_src = tmp.path().join("bug_line.c");
+        let bin_g = tmp.path().join("libbug.so");
+        std::fs::write(
+            &c_src,
+            "#include <stdint.h>\n\n\nuint64_t bad_inc(uint64_t x) {\n    return x + 2;\n}\n",
+        )
+        .unwrap();
+        let cc = local.run(
+            &CommandSpec::new(
+                "gcc",
+                [
+                    "-g",
+                    "-shared",
+                    "-fPIC",
+                    "-O0",
+                    c_src.to_str().unwrap(),
+                    "-o",
+                    bin_g.to_str().unwrap(),
+                ],
+            ),
+            &RunnerLimits::default(),
+        );
+        if cc.status == RunStatus::Success {
+            let bad_c = ContractSpec {
+                function: String::from("bad_inc"),
+                params: BTreeMap::from([(String::from("x"), String::from("u64"))]),
+                requires_expr: String::from("x <= 100"),
+                ensures_expr: String::from("result == x + 1"),
+            };
+            let res = verify_binary_b2_smt(
+                &offline,
+                &bin_g,
+                &bad_c,
+                &[String::from("x")],
+                "u64",
+                false,
+                None,
+                &RunnerLimits::default(),
+            );
+            assert_eq!(res.status, AdapterStatus::Counterexample);
+            assert!(
+                res.counterexamples[0].file.ends_with("bug_line.c"),
+                "expected DWARF file bug_line.c, got: {:?}",
+                res.counterexamples[0]
+            );
+            assert!(
+                res.counterexamples[0].line >= 4,
+                "expected DWARF line >= 4, got: {}",
+                res.counterexamples[0].line
+            );
+        }
+    }
+}

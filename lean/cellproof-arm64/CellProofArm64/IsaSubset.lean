@@ -32,6 +32,9 @@ structure Nzcv where
 structure ArmState where
   regs : Reg → BitVec 64 := fun _ => 0#64
   flags : Nzcv := {}
+  stack : List (BitVec 64) := []
+  memBase : BitVec 64 := 0#64
+  memSlice : List (BitVec 8) := []
 
 @[simp] def maskW : Width → BitVec 64 → BitVec 64
   | .w64, v => v
@@ -70,6 +73,21 @@ structure ArmState where
 
 @[simp] def subFlags64 (a b : BitVec 64) : BitVec 64 × Nzcv :=
   subFlags .w64 a b
+
+@[simp] def addFlags : Width → BitVec 64 → BitVec 64 → BitVec 64 × Nzcv
+  | .w64, a, b =>
+    let res := a + b
+    (res, { n := res.msb, z := (res == 0#64), c := BitVec.ult res a, v := (a.msb == b.msb) && (res.msb != a.msb) })
+  | .w32, a, b =>
+    let a32 := a.truncate 32
+    let b32 := b.truncate 32
+    let res32 := a32 + b32
+    (res32.zeroExtend 64, { n := res32.msb, z := (res32 == 0#32), c := BitVec.ult res32 a32, v := (a32.msb == b32.msb) && (res32.msb != a32.msb) })
+
+@[simp] def fetchByte : List (BitVec 8) → Nat → Option (BitVec 8)
+  | [], _ => none
+  | b :: _, 0 => some b
+  | _ :: bs, n + 1 => fetchByte bs n
 
 @[simp] def logicFlags : Width → BitVec 64 → Nzcv
   | .w64, v => { n := v.msb, z := (v == 0#64), c := false, v := false }
@@ -115,8 +133,17 @@ inductive Instr where
   | mvn (w : Width) (dst : Reg) (rm : Reg)
   | addReg (w : Width) (dst : Reg) (rn : Reg) (rm : Reg)
   | addImm (w : Width) (dst : Reg) (rn : Reg) (imm : BitVec 64)
+  | addsReg (w : Width) (dst : Reg) (rn : Reg) (rm : Reg)
+  | addsImm (w : Width) (dst : Reg) (rn : Reg) (imm : BitVec 64)
   | subReg (w : Width) (dst : Reg) (rn : Reg) (rm : Reg)
   | subImm (w : Width) (dst : Reg) (rn : Reg) (imm : BitVec 64)
+  | subsReg (w : Width) (dst : Reg) (rn : Reg) (rm : Reg)
+  | subsImm (w : Width) (dst : Reg) (rn : Reg) (imm : BitVec 64)
+  | cmnReg (w : Width) (rn : Reg) (rm : Reg)
+  | cmnImm (w : Width) (rn : Reg) (imm : BitVec 64)
+  | pushReg (src : Reg)
+  | popReg (dst : Reg)
+  | loadByteChecked (dst : Reg) (idx : Nat)
   | andReg (w : Width) (dst : Reg) (rn : Reg) (rm : Reg)
   | bicReg (w : Width) (dst : Reg) (rn : Reg) (rm : Reg)
   | orrReg (w : Width) (dst : Reg) (rn : Reg) (rm : Reg)
@@ -183,10 +210,47 @@ inductive Instr where
         stepProg prog entry fuel (pc + 1) (s.set w dst (maskW w (s.get rn) + maskW w (s.get rm)))
       | .addImm w dst rn imm =>
         stepProg prog entry fuel (pc + 1) (s.set w dst (maskW w (s.get rn) + maskW w imm))
+      | .addsReg w dst rn rm =>
+        let p := addFlags w (s.get rn) (s.get rm)
+        let s1 := s.set w dst p.1
+        stepProg prog entry fuel (pc + 1) { s1 with flags := p.2 }
+      | .addsImm w dst rn imm =>
+        let p := addFlags w (s.get rn) imm
+        let s1 := s.set w dst p.1
+        stepProg prog entry fuel (pc + 1) { s1 with flags := p.2 }
       | .subReg w dst rn rm =>
         stepProg prog entry fuel (pc + 1) (s.set w dst (maskW w (s.get rn) - maskW w (s.get rm)))
       | .subImm w dst rn imm =>
         stepProg prog entry fuel (pc + 1) (s.set w dst (maskW w (s.get rn) - maskW w imm))
+      | .subsReg w dst rn rm =>
+        let p := subFlags w (s.get rn) (s.get rm)
+        let s1 := s.set w dst p.1
+        stepProg prog entry fuel (pc + 1) { s1 with flags := p.2 }
+      | .subsImm w dst rn imm =>
+        let p := subFlags w (s.get rn) imm
+        let s1 := s.set w dst p.1
+        stepProg prog entry fuel (pc + 1) { s1 with flags := p.2 }
+      | .cmnReg w rn rm =>
+        let p := addFlags w (s.get rn) (s.get rm)
+        stepProg prog entry fuel (pc + 1) { s with flags := p.2 }
+      | .cmnImm w rn imm =>
+        let p := addFlags w (s.get rn) imm
+        stepProg prog entry fuel (pc + 1) { s with flags := p.2 }
+      | .pushReg src =>
+        if s.stack.length < 16 then
+          stepProg prog entry fuel (pc + 1) { s with stack := (s.get src) :: s.stack }
+        else
+          (false, 0#64)
+      | .popReg dst =>
+        match s.stack with
+        | [] => (false, 0#64)
+        | top :: rest =>
+          let s1 := { s with stack := rest }
+          stepProg prog entry fuel (pc + 1) (s1.set .w64 dst top)
+      | .loadByteChecked dst idx =>
+        match fetchByte s.memSlice idx with
+        | none => (false, 0#64)
+        | some b => stepProg prog entry fuel (pc + 1) (s.set .w64 dst (b.zeroExtend 64))
       | .andReg w dst rn rm =>
         stepProg prog entry fuel (pc + 1) (s.set w dst (maskW w (s.get rn) &&& maskW w (s.get rm)))
       | .bicReg w dst rn rm =>
@@ -259,7 +323,7 @@ inductive Instr where
         if maskW w (s.get rt) != 0#64 then stepProg prog entry fuel tgt s
         else stepProg prog entry fuel (pc + 1) s
       | .ret =>
-        if calleeSavedPreserved entry s then (true, s.get .x0) else (false, 0#64)
+        if s.stack.isEmpty && calleeSavedPreserved entry s then (true, s.get .x0) else (false, 0#64)
       | .unsupported _ => (false, 0#64)
 
 /-- Execute up to `fuel` steps starting at `pc`, returning `(ok, x0, x1)` for 2-register
@@ -286,10 +350,47 @@ inductive Instr where
         stepProgPair prog entry fuel (pc + 1) (s.set w dst (maskW w (s.get rn) + maskW w (s.get rm)))
       | .addImm w dst rn imm =>
         stepProgPair prog entry fuel (pc + 1) (s.set w dst (maskW w (s.get rn) + maskW w imm))
+      | .addsReg w dst rn rm =>
+        let p := addFlags w (s.get rn) (s.get rm)
+        let s1 := s.set w dst p.1
+        stepProgPair prog entry fuel (pc + 1) { s1 with flags := p.2 }
+      | .addsImm w dst rn imm =>
+        let p := addFlags w (s.get rn) imm
+        let s1 := s.set w dst p.1
+        stepProgPair prog entry fuel (pc + 1) { s1 with flags := p.2 }
       | .subReg w dst rn rm =>
         stepProgPair prog entry fuel (pc + 1) (s.set w dst (maskW w (s.get rn) - maskW w (s.get rm)))
       | .subImm w dst rn imm =>
         stepProgPair prog entry fuel (pc + 1) (s.set w dst (maskW w (s.get rn) - maskW w imm))
+      | .subsReg w dst rn rm =>
+        let p := subFlags w (s.get rn) (s.get rm)
+        let s1 := s.set w dst p.1
+        stepProgPair prog entry fuel (pc + 1) { s1 with flags := p.2 }
+      | .subsImm w dst rn imm =>
+        let p := subFlags w (s.get rn) imm
+        let s1 := s.set w dst p.1
+        stepProgPair prog entry fuel (pc + 1) { s1 with flags := p.2 }
+      | .cmnReg w rn rm =>
+        let p := addFlags w (s.get rn) (s.get rm)
+        stepProgPair prog entry fuel (pc + 1) { s with flags := p.2 }
+      | .cmnImm w rn imm =>
+        let p := addFlags w (s.get rn) imm
+        stepProgPair prog entry fuel (pc + 1) { s with flags := p.2 }
+      | .pushReg src =>
+        if s.stack.length < 16 then
+          stepProgPair prog entry fuel (pc + 1) { s with stack := (s.get src) :: s.stack }
+        else
+          (false, 0#64, 0#64)
+      | .popReg dst =>
+        match s.stack with
+        | [] => (false, 0#64, 0#64)
+        | top :: rest =>
+          let s1 := { s with stack := rest }
+          stepProgPair prog entry fuel (pc + 1) (s1.set .w64 dst top)
+      | .loadByteChecked dst idx =>
+        match fetchByte s.memSlice idx with
+        | none => (false, 0#64, 0#64)
+        | some b => stepProgPair prog entry fuel (pc + 1) (s.set .w64 dst (b.zeroExtend 64))
       | .andReg w dst rn rm =>
         stepProgPair prog entry fuel (pc + 1) (s.set w dst (maskW w (s.get rn) &&& maskW w (s.get rm)))
       | .bicReg w dst rn rm =>
@@ -362,7 +463,7 @@ inductive Instr where
         if maskW w (s.get rt) != 0#64 then stepProgPair prog entry fuel tgt s
         else stepProgPair prog entry fuel (pc + 1) s
       | .ret =>
-        if calleeSavedPreserved entry s then (true, s.get .x0, s.get .x1) else (false, 0#64, 0#64)
+        if s.stack.isEmpty && calleeSavedPreserved entry s then (true, s.get .x0, s.get .x1) else (false, 0#64, 0#64)
       | .unsupported _ => (false, 0#64, 0#64)
 
 end CellProofArm64

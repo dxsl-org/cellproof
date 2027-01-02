@@ -6,17 +6,20 @@ namespace CellProofArm64
 AAPCS64 / Apple Darwin ARM64 calling convention (`x0..x7` → `x0`).
 -/
 
+@[simp] def entryState (s0 : ArmState) : ArmState :=
+  { s0 with stack := [], memBase := 0#64, memSlice := [] }
+
 @[simp] def initAapcs1 (s0 : ArmState) (a0 : BitVec 64) : ArmState :=
-  s0.set .w64 .x0 a0
+  (entryState s0).set .w64 .x0 a0
 
 @[simp] def initAapcs2 (s0 : ArmState) (a0 a1 : BitVec 64) : ArmState :=
-  (s0.set .w64 .x0 a0).set .w64 .x1 a1
+  ((entryState s0).set .w64 .x0 a0).set .w64 .x1 a1
 
 @[simp] def initAapcs3 (s0 : ArmState) (a0 a1 a2 : BitVec 64) : ArmState :=
-  ((s0.set .w64 .x0 a0).set .w64 .x1 a1).set .w64 .x2 a2
+  (((entryState s0).set .w64 .x0 a0).set .w64 .x1 a1).set .w64 .x2 a2
 
 @[simp] def initAapcs4 (s0 : ArmState) (a0 a1 a2 a3 : BitVec 64) : ArmState :=
-  (((s0.set .w64 .x0 a0).set .w64 .x1 a1).set .w64 .x2 a2).set .w64 .x3 a3
+  ((((entryState s0).set .w64 .x0 a0).set .w64 .x1 a1).set .w64 .x2 a2).set .w64 .x3 a3
 
 @[simp] def initAapcs5 (s0 : ArmState) (a0 a1 a2 a3 a4 : BitVec 64) : ArmState :=
   (initAapcs4 s0 a0 a1 a2 a3).set .w64 .x4 a4
@@ -32,7 +35,8 @@ AAPCS64 / Apple Darwin ARM64 calling convention (`x0..x7` → `x0`).
 
 @[simp] def runAapcs0 (prog : List Instr) (fuel : Nat) (s0 : ArmState) :
     Bool × BitVec 64 :=
-  stepProg prog s0 fuel 0 s0
+  let st := entryState s0
+  stepProg prog st fuel 0 st
 
 @[simp] def runAapcs1 (prog : List Instr) (fuel : Nat) (s0 : ArmState) (a0 : BitVec 64) :
     Bool × BitVec 64 :=
@@ -76,7 +80,8 @@ AAPCS64 / Apple Darwin ARM64 calling convention (`x0..x7` → `x0`).
 
 @[simp] def runAapcsPair0 (prog : List Instr) (fuel : Nat) (s0 : ArmState) :
     Bool × BitVec 64 × BitVec 64 :=
-  stepProgPair prog s0 fuel 0 s0
+  let st := entryState s0
+  stepProgPair prog st fuel 0 st
 
 @[simp] def runAapcsPair1 (prog : List Instr) (fuel : Nat) (s0 : ArmState)
     (a0 : BitVec 64) : Bool × BitVec 64 × BitVec 64 :=

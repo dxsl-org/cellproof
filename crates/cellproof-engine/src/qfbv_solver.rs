@@ -1057,6 +1057,28 @@ impl BvSolver {
         Bv { bits }
     }
 
+    /// Construct a sign-extended two's-complement `Bv` of arbitrary `width` from `val: i128`.
+    pub fn bv_const_i128(&self, val: i128, width: usize) -> Bv {
+        let raw = val as u128;
+        let neg = val < 0;
+        let mut bits = Vec::with_capacity(width);
+        for i in 0..width {
+            let bit = if i < 128 {
+                if ((raw >> i) & 1) != 0 {
+                    LIT_TRUE
+                } else {
+                    LIT_FALSE
+                }
+            } else if neg {
+                LIT_TRUE
+            } else {
+                LIT_FALSE
+            };
+            bits.push(bit);
+        }
+        Bv { bits }
+    }
+
     pub fn bv_const_ones(&self, width: usize) -> Bv {
         Bv {
             bits: vec![LIT_TRUE; width],
@@ -1318,9 +1340,16 @@ impl BvSolver {
     }
 
     fn shift_overflow_mask(&mut self, sh: &Bv, width: usize) -> i32 {
-        // Any bit at index >= log2_ceil(width) set, OR value >= width
-        let w_bv = self.bv_const(width as u128, sh.width());
-        -self.bv_ult(sh, &w_bv)
+        // Widen `sh` to at least 16 bits before comparing against `width` so narrow shift
+        // amounts (e.g. 8-bit shifting a 256-bit BV) never truncate `width`.
+        let cmp_w = sh.width().max(16);
+        let sh_ext = if sh.width() < cmp_w {
+            self.bv_zero_extend(sh, cmp_w - sh.width())
+        } else {
+            sh.clone()
+        };
+        let w_bv = self.bv_const(width as u128, cmp_w);
+        -self.bv_ult(&sh_ext, &w_bv)
     }
 
     pub fn bv_shl(&mut self, a: &Bv, sh: &Bv) -> Bv {
@@ -1546,236 +1575,508 @@ impl Default for BvSolver {
 }
 
 // ---------------------------------------------------------------------------
-// Part 3: Offline Contract Vacuity & WeakSpec Helpers (68-bit widened integers)
+// Part 3: Dynamic Arbitrary-Width Exact Contract Lowering + Offline Vacuity / WeakSpec
 // ---------------------------------------------------------------------------
 
-const MATH_BV_WIDTH: usize = 68;
+/// Maximum exact bit-width for dynamically widened signed contract expressions (`<= 256` bits).
+pub const MAX_CONTRACT_DYN_WIDTH: usize = 256;
 
 #[derive(Clone)]
-enum MathTerm {
-    Int(Bv),
+pub enum ContractBvTerm {
+    Int {
+        bv: Bv,
+        orig_width: usize,
+        orig_signed: bool,
+    },
     Bool(i32),
 }
 
-fn i128_to_twos_comp(v: i128, width: usize) -> u128 {
-    if width >= 128 {
-        v as u128
+fn align_signed_pair(solver: &BvSolver, a: &Bv, b: &Bv, extra: usize) -> Result<(Bv, Bv), String> {
+    let target = a.width().max(b.width()).saturating_add(extra);
+    if target > MAX_CONTRACT_DYN_WIDTH {
+        return Err(format!(
+            "contract arithmetic width {target} exceeds {MAX_CONTRACT_DYN_WIDTH}-bit exact ceiling"
+        ));
+    }
+    let ae = if a.width() < target {
+        solver.bv_sign_extend(a, target - a.width())
     } else {
-        let mask = (1u128 << width) - 1;
-        (v as u128) & mask
+        a.clone()
+    };
+    let be = if b.width() < target {
+        solver.bv_sign_extend(b, target - b.width())
+    } else {
+        b.clone()
+    };
+    Ok((ae, be))
+}
+
+fn to_low64(solver: &BvSolver, a: &Bv) -> Bv {
+    if a.width() == 64 {
+        a.clone()
+    } else if a.width() > 64 {
+        solver.bv_extract(a, 63, 0)
+    } else {
+        solver.bv_sign_extend(a, 64 - a.width())
     }
 }
 
-fn lower_contract_expr_math(
+fn min_signed_lit_width(v: i128) -> usize {
+    if v >= i128::from(i64::MIN) && v <= i128::from(i64::MAX) {
+        65
+    } else {
+        129
+    }
+}
+
+/// Lower a `.spec.toml` `Expr` into `BvSolver` using **dynamic arbitrary-width signed bitvectors**
+/// so intermediate `+`, `-`, `neg`, `abs`, and `*` operations NEVER wrap modulo 64 or 68 bits
+/// (up to `MAX_CONTRACT_DYN_WIDTH = 256` bits, failing closed if exceeded).
+pub fn lower_contract_expr_dyn(
     solver: &mut BvSolver,
     expr: &Expr,
-    vars: &BTreeMap<String, MathTerm>,
-) -> Option<MathTerm> {
+    vars: &BTreeMap<String, ContractBvTerm>,
+) -> Result<ContractBvTerm, String> {
     match expr {
         Expr::Int(v) => {
-            let max_mag = (1i128 << (MATH_BV_WIDTH - 2)) - 1;
-            if *v < -max_mag || *v > max_mag {
-                return None;
-            }
-            Some(MathTerm::Int(solver.bv_const(
-                i128_to_twos_comp(*v, MATH_BV_WIDTH),
-                MATH_BV_WIDTH,
-            )))
+            let w = min_signed_lit_width(*v);
+            Ok(ContractBvTerm::Int {
+                bv: solver.bv_const_i128(*v, w),
+                orig_width: w,
+                orig_signed: true,
+            })
         }
-        Expr::Bool(b) => Some(MathTerm::Bool(if *b { LIT_TRUE } else { LIT_FALSE })),
-        Expr::Str(_) => None,
-        Expr::Var(name) => match vars.get(name)? {
-            MathTerm::Int(bv) => Some(MathTerm::Int(bv.clone())),
-            MathTerm::Bool(l) => Some(MathTerm::Bool(*l)),
-        },
+        Expr::Bool(b) => Ok(ContractBvTerm::Bool(if *b { LIT_TRUE } else { LIT_FALSE })),
+        Expr::Str(_) => Err(String::from("string predicates unsupported in QF_BV")),
+        Expr::Var(name) => vars
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("unknown variable '{name}' in contract")),
         Expr::Unary(UnaryOp::Not, inner) => {
-            let MathTerm::Bool(b) = lower_contract_expr_math(solver, inner, vars)? else {
-                return None;
+            let ContractBvTerm::Bool(b) = lower_contract_expr_dyn(solver, inner, vars)? else {
+                return Err(String::from("logical '!' requires boolean operand"));
             };
-            Some(MathTerm::Bool(solver.not(b)))
+            Ok(ContractBvTerm::Bool(solver.not(b)))
         }
         Expr::Unary(UnaryOp::Neg, inner) => {
-            let MathTerm::Int(v) = lower_contract_expr_math(solver, inner, vars)? else {
-                return None;
+            let ContractBvTerm::Int { bv: v, .. } = lower_contract_expr_dyn(solver, inner, vars)?
+            else {
+                return Err(String::from("unary '-' requires integer operand"));
             };
-            Some(MathTerm::Int(solver.bv_neg(&v)))
+            let w = v.width().saturating_add(1);
+            if w > MAX_CONTRACT_DYN_WIDTH {
+                return Err(format!(
+                    "contract negation width {w} exceeds {MAX_CONTRACT_DYN_WIDTH}-bit ceiling"
+                ));
+            }
+            let ext = solver.bv_sign_extend(&v, 1);
+            Ok(ContractBvTerm::Int {
+                bv: solver.bv_neg(&ext),
+                orig_width: w,
+                orig_signed: true,
+            })
         }
         Expr::Unary(UnaryOp::BitNot, inner) => {
-            let MathTerm::Int(v) = lower_contract_expr_math(solver, inner, vars)? else {
-                return None;
+            let ContractBvTerm::Int {
+                bv: v,
+                orig_width,
+                orig_signed,
+            } = lower_contract_expr_dyn(solver, inner, vars)?
+            else {
+                return Err(String::from("bitwise '~' requires integer operand"));
             };
-            Some(MathTerm::Int(solver.bv_not(&v)))
+            let inv = if !orig_signed && orig_width > 0 && orig_width <= v.width() {
+                let low = solver.bv_extract(&v, orig_width - 1, 0);
+                let nlow = solver.bv_not(&low);
+                solver.bv_zero_extend(&nlow, 1)
+            } else {
+                solver.bv_not(&v)
+            };
+            Ok(ContractBvTerm::Int {
+                bv: inv,
+                orig_width,
+                orig_signed,
+            })
         }
         Expr::Binary(op, l, r) => {
-            let lv = lower_contract_expr_math(solver, l, vars)?;
-            let rv = lower_contract_expr_math(solver, r, vars)?;
+            let lv = lower_contract_expr_dyn(solver, l, vars)?;
+            let rv = lower_contract_expr_dyn(solver, r, vars)?;
             match (op, lv, rv) {
-                (BinaryOp::Implies, MathTerm::Bool(a), MathTerm::Bool(b)) => {
-                    Some(MathTerm::Bool(solver.implies(a, b)))
+                (BinaryOp::Implies, ContractBvTerm::Bool(a), ContractBvTerm::Bool(b)) => {
+                    Ok(ContractBvTerm::Bool(solver.implies(a, b)))
                 }
-                (BinaryOp::Or, MathTerm::Bool(a), MathTerm::Bool(b)) => {
-                    Some(MathTerm::Bool(solver.or(a, b)))
+                (BinaryOp::Or, ContractBvTerm::Bool(a), ContractBvTerm::Bool(b)) => {
+                    Ok(ContractBvTerm::Bool(solver.or(a, b)))
                 }
-                (BinaryOp::And, MathTerm::Bool(a), MathTerm::Bool(b)) => {
-                    Some(MathTerm::Bool(solver.and(a, b)))
+                (BinaryOp::And, ContractBvTerm::Bool(a), ContractBvTerm::Bool(b)) => {
+                    Ok(ContractBvTerm::Bool(solver.and(a, b)))
                 }
-                (BinaryOp::Eq, MathTerm::Bool(a), MathTerm::Bool(b)) => {
-                    Some(MathTerm::Bool(solver.iff(a, b)))
+                (BinaryOp::Eq, ContractBvTerm::Bool(a), ContractBvTerm::Bool(b)) => {
+                    Ok(ContractBvTerm::Bool(solver.iff(a, b)))
                 }
-                (BinaryOp::Ne, MathTerm::Bool(a), MathTerm::Bool(b)) => {
-                    Some(MathTerm::Bool(solver.xor(a, b)))
+                (BinaryOp::Ne, ContractBvTerm::Bool(a), ContractBvTerm::Bool(b)) => {
+                    Ok(ContractBvTerm::Bool(solver.xor(a, b)))
                 }
-                (BinaryOp::Eq, MathTerm::Int(a), MathTerm::Int(b)) => {
-                    Some(MathTerm::Bool(solver.bv_eq(&a, &b)))
+                (
+                    BinaryOp::Eq,
+                    ContractBvTerm::Int { bv: a, .. },
+                    ContractBvTerm::Int { bv: b, .. },
+                ) => {
+                    let (ae, be) = align_signed_pair(solver, &a, &b, 0)?;
+                    Ok(ContractBvTerm::Bool(solver.bv_eq(&ae, &be)))
                 }
-                (BinaryOp::Ne, MathTerm::Int(a), MathTerm::Int(b)) => {
-                    let eq = solver.bv_eq(&a, &b);
-                    Some(MathTerm::Bool(solver.not(eq)))
+                (
+                    BinaryOp::Ne,
+                    ContractBvTerm::Int { bv: a, .. },
+                    ContractBvTerm::Int { bv: b, .. },
+                ) => {
+                    let (ae, be) = align_signed_pair(solver, &a, &b, 0)?;
+                    let eq = solver.bv_eq(&ae, &be);
+                    Ok(ContractBvTerm::Bool(solver.not(eq)))
                 }
-                (BinaryOp::Lt, MathTerm::Int(a), MathTerm::Int(b)) => {
-                    Some(MathTerm::Bool(solver.bv_slt(&a, &b)))
+                (
+                    BinaryOp::Lt,
+                    ContractBvTerm::Int { bv: a, .. },
+                    ContractBvTerm::Int { bv: b, .. },
+                ) => {
+                    let (ae, be) = align_signed_pair(solver, &a, &b, 0)?;
+                    Ok(ContractBvTerm::Bool(solver.bv_slt(&ae, &be)))
                 }
-                (BinaryOp::Le, MathTerm::Int(a), MathTerm::Int(b)) => {
-                    Some(MathTerm::Bool(solver.bv_sle(&a, &b)))
+                (
+                    BinaryOp::Le,
+                    ContractBvTerm::Int { bv: a, .. },
+                    ContractBvTerm::Int { bv: b, .. },
+                ) => {
+                    let (ae, be) = align_signed_pair(solver, &a, &b, 0)?;
+                    Ok(ContractBvTerm::Bool(solver.bv_sle(&ae, &be)))
                 }
-                (BinaryOp::Gt, MathTerm::Int(a), MathTerm::Int(b)) => {
-                    Some(MathTerm::Bool(solver.bv_slt(&b, &a)))
+                (
+                    BinaryOp::Gt,
+                    ContractBvTerm::Int { bv: a, .. },
+                    ContractBvTerm::Int { bv: b, .. },
+                ) => {
+                    let (ae, be) = align_signed_pair(solver, &a, &b, 0)?;
+                    Ok(ContractBvTerm::Bool(solver.bv_slt(&be, &ae)))
                 }
-                (BinaryOp::Ge, MathTerm::Int(a), MathTerm::Int(b)) => {
-                    Some(MathTerm::Bool(solver.bv_sle(&b, &a)))
+                (
+                    BinaryOp::Ge,
+                    ContractBvTerm::Int { bv: a, .. },
+                    ContractBvTerm::Int { bv: b, .. },
+                ) => {
+                    let (ae, be) = align_signed_pair(solver, &a, &b, 0)?;
+                    Ok(ContractBvTerm::Bool(solver.bv_sle(&be, &ae)))
                 }
-                (BinaryOp::Add, MathTerm::Int(a), MathTerm::Int(b)) => {
-                    Some(MathTerm::Int(solver.bv_add(&a, &b)))
+                (
+                    BinaryOp::Add,
+                    ContractBvTerm::Int { bv: a, .. },
+                    ContractBvTerm::Int { bv: b, .. },
+                ) => {
+                    let (ae, be) = align_signed_pair(solver, &a, &b, 1)?;
+                    let w = ae.width();
+                    Ok(ContractBvTerm::Int {
+                        bv: solver.bv_add(&ae, &be),
+                        orig_width: w,
+                        orig_signed: true,
+                    })
                 }
-                (BinaryOp::Sub, MathTerm::Int(a), MathTerm::Int(b)) => {
-                    Some(MathTerm::Int(solver.bv_sub(&a, &b)))
+                (
+                    BinaryOp::Sub,
+                    ContractBvTerm::Int { bv: a, .. },
+                    ContractBvTerm::Int { bv: b, .. },
+                ) => {
+                    let (ae, be) = align_signed_pair(solver, &a, &b, 1)?;
+                    let w = ae.width();
+                    Ok(ContractBvTerm::Int {
+                        bv: solver.bv_sub(&ae, &be),
+                        orig_width: w,
+                        orig_signed: true,
+                    })
                 }
-                (BinaryOp::Mul, MathTerm::Int(a), MathTerm::Int(b)) => {
-                    Some(MathTerm::Int(solver.bv_mul(&a, &b)))
+                (
+                    BinaryOp::Mul,
+                    ContractBvTerm::Int { bv: a, .. },
+                    ContractBvTerm::Int { bv: b, .. },
+                ) => {
+                    let w = a.width().saturating_add(b.width());
+                    if w > MAX_CONTRACT_DYN_WIDTH {
+                        return Err(format!(
+                            "contract multiply width {w} exceeds {MAX_CONTRACT_DYN_WIDTH}-bit exact ceiling"
+                        ));
+                    }
+                    let ae = solver.bv_sign_extend(&a, w - a.width());
+                    let be = solver.bv_sign_extend(&b, w - b.width());
+                    Ok(ContractBvTerm::Int {
+                        bv: solver.bv_mul(&ae, &be),
+                        orig_width: w,
+                        orig_signed: true,
+                    })
                 }
-                (BinaryOp::Div, MathTerm::Int(a), MathTerm::Int(b)) => {
-                    Some(MathTerm::Int(solver.bv_sdiv_srem(&a, &b).0))
+                (
+                    BinaryOp::Div,
+                    ContractBvTerm::Int { bv: a, .. },
+                    ContractBvTerm::Int { bv: b, .. },
+                ) => {
+                    let (ae, be) = align_signed_pair(solver, &a, &b, 1)?;
+                    let w = ae.width();
+                    Ok(ContractBvTerm::Int {
+                        bv: solver.bv_sdiv_srem(&ae, &be).0,
+                        orig_width: w,
+                        orig_signed: true,
+                    })
                 }
-                (BinaryOp::Mod, MathTerm::Int(a), MathTerm::Int(b)) => {
-                    Some(MathTerm::Int(solver.bv_sdiv_srem(&a, &b).1))
+                (
+                    BinaryOp::Mod,
+                    ContractBvTerm::Int { bv: a, .. },
+                    ContractBvTerm::Int { bv: b, .. },
+                ) => {
+                    let (ae, be) = align_signed_pair(solver, &a, &b, 1)?;
+                    let w = ae.width();
+                    Ok(ContractBvTerm::Int {
+                        bv: solver.bv_sdiv_srem(&ae, &be).1,
+                        orig_width: w,
+                        orig_signed: true,
+                    })
                 }
-                (BinaryOp::BitAnd, MathTerm::Int(a), MathTerm::Int(b)) => {
-                    Some(MathTerm::Int(solver.bv_and(&a, &b)))
+                (
+                    BinaryOp::BitAnd,
+                    ContractBvTerm::Int {
+                        bv: a,
+                        orig_width,
+                        orig_signed,
+                    },
+                    ContractBvTerm::Int { bv: b, .. },
+                ) => {
+                    let (ae, be) = align_signed_pair(solver, &a, &b, 0)?;
+                    Ok(ContractBvTerm::Int {
+                        bv: solver.bv_and(&ae, &be),
+                        orig_width,
+                        orig_signed,
+                    })
                 }
-                (BinaryOp::BitOr, MathTerm::Int(a), MathTerm::Int(b)) => {
-                    Some(MathTerm::Int(solver.bv_or(&a, &b)))
+                (
+                    BinaryOp::BitOr,
+                    ContractBvTerm::Int {
+                        bv: a,
+                        orig_width,
+                        orig_signed,
+                    },
+                    ContractBvTerm::Int { bv: b, .. },
+                ) => {
+                    let (ae, be) = align_signed_pair(solver, &a, &b, 0)?;
+                    Ok(ContractBvTerm::Int {
+                        bv: solver.bv_or(&ae, &be),
+                        orig_width,
+                        orig_signed,
+                    })
                 }
-                (BinaryOp::BitXor, MathTerm::Int(a), MathTerm::Int(b)) => {
-                    Some(MathTerm::Int(solver.bv_xor(&a, &b)))
+                (
+                    BinaryOp::BitXor,
+                    ContractBvTerm::Int {
+                        bv: a,
+                        orig_width,
+                        orig_signed,
+                    },
+                    ContractBvTerm::Int { bv: b, .. },
+                ) => {
+                    let (ae, be) = align_signed_pair(solver, &a, &b, 0)?;
+                    Ok(ContractBvTerm::Int {
+                        bv: solver.bv_xor(&ae, &be),
+                        orig_width,
+                        orig_signed,
+                    })
                 }
-                (BinaryOp::Shl, MathTerm::Int(a), MathTerm::Int(b)) => {
-                    Some(MathTerm::Int(solver.bv_shl(&a, &b)))
+                (
+                    BinaryOp::Shl,
+                    ContractBvTerm::Int { bv: a, .. },
+                    ContractBvTerm::Int { bv: b, .. },
+                ) => {
+                    let extra = b.as_const_u64().map(|k| (k as usize).min(64)).unwrap_or(64);
+                    let target = a
+                        .width()
+                        .saturating_add(extra)
+                        .max(b.width())
+                        .min(MAX_CONTRACT_DYN_WIDTH);
+                    let ae = if a.width() < target {
+                        solver.bv_sign_extend(&a, target - a.width())
+                    } else {
+                        a
+                    };
+                    let be = if b.width() < target {
+                        solver.bv_sign_extend(&b, target - b.width())
+                    } else {
+                        b
+                    };
+                    Ok(ContractBvTerm::Int {
+                        bv: solver.bv_shl(&ae, &be),
+                        orig_width: target,
+                        orig_signed: true,
+                    })
                 }
-                (BinaryOp::Shr, MathTerm::Int(a), MathTerm::Int(b)) => {
-                    Some(MathTerm::Int(solver.bv_ashr(&a, &b)))
+                (
+                    BinaryOp::Shr,
+                    ContractBvTerm::Int { bv: a, .. },
+                    ContractBvTerm::Int { bv: b, .. },
+                ) => {
+                    let (ae, be) = align_signed_pair(solver, &a, &b, 0)?;
+                    let w = ae.width();
+                    Ok(ContractBvTerm::Int {
+                        bv: solver.bv_ashr(&ae, &be),
+                        orig_width: w,
+                        orig_signed: true,
+                    })
                 }
-                _ => None,
+                _ => Err(format!("type mismatch in contract operator {op:?}")),
             }
         }
-        Expr::Call(name, args) => match name.as_str() {
-            "min" if args.len() == 2 => {
-                let MathTerm::Int(a) = lower_contract_expr_math(solver, &args[0], vars)? else {
-                    return None;
+        Expr::Call(name, args) => match (name.as_str(), args.len()) {
+            ("min", 2) => {
+                let ContractBvTerm::Int { bv: a, .. } =
+                    lower_contract_expr_dyn(solver, &args[0], vars)?
+                else {
+                    return Err(String::from("min() requires integer arguments"));
                 };
-                let MathTerm::Int(b) = lower_contract_expr_math(solver, &args[1], vars)? else {
-                    return None;
+                let ContractBvTerm::Int { bv: b, .. } =
+                    lower_contract_expr_dyn(solver, &args[1], vars)?
+                else {
+                    return Err(String::from("min() requires integer arguments"));
                 };
-                let lt = solver.bv_slt(&a, &b);
-                Some(MathTerm::Int(solver.bv_ite(lt, &a, &b)))
+                let (ae, be) = align_signed_pair(solver, &a, &b, 0)?;
+                let w = ae.width();
+                let lt = solver.bv_slt(&ae, &be);
+                Ok(ContractBvTerm::Int {
+                    bv: solver.bv_ite(lt, &ae, &be),
+                    orig_width: w,
+                    orig_signed: true,
+                })
             }
-            "max" if args.len() == 2 => {
-                let MathTerm::Int(a) = lower_contract_expr_math(solver, &args[0], vars)? else {
-                    return None;
+            ("max", 2) => {
+                let ContractBvTerm::Int { bv: a, .. } =
+                    lower_contract_expr_dyn(solver, &args[0], vars)?
+                else {
+                    return Err(String::from("max() requires integer arguments"));
                 };
-                let MathTerm::Int(b) = lower_contract_expr_math(solver, &args[1], vars)? else {
-                    return None;
+                let ContractBvTerm::Int { bv: b, .. } =
+                    lower_contract_expr_dyn(solver, &args[1], vars)?
+                else {
+                    return Err(String::from("max() requires integer arguments"));
                 };
-                let gt = solver.bv_slt(&b, &a);
-                Some(MathTerm::Int(solver.bv_ite(gt, &a, &b)))
+                let (ae, be) = align_signed_pair(solver, &a, &b, 0)?;
+                let w = ae.width();
+                let gt = solver.bv_slt(&be, &ae);
+                Ok(ContractBvTerm::Int {
+                    bv: solver.bv_ite(gt, &ae, &be),
+                    orig_width: w,
+                    orig_signed: true,
+                })
             }
-            "abs" if args.len() == 1 => {
-                let MathTerm::Int(a) = lower_contract_expr_math(solver, &args[0], vars)? else {
-                    return None;
+            ("abs", 1) => {
+                let ContractBvTerm::Int { bv: a, .. } =
+                    lower_contract_expr_dyn(solver, &args[0], vars)?
+                else {
+                    return Err(String::from("abs() requires integer argument"));
                 };
-                let zero = solver.bv_const(0, MATH_BV_WIDTH);
-                let neg_cond = solver.bv_slt(&a, &zero);
-                let neg_a = solver.bv_neg(&a);
-                Some(MathTerm::Int(solver.bv_ite(neg_cond, &neg_a, &a)))
+                let w = a.width().saturating_add(1);
+                if w > MAX_CONTRACT_DYN_WIDTH {
+                    return Err(format!(
+                        "abs() width {w} exceeds {MAX_CONTRACT_DYN_WIDTH}-bit ceiling"
+                    ));
+                }
+                let ext = solver.bv_sign_extend(&a, 1);
+                let neg_a = solver.bv_neg(&ext);
+                Ok(ContractBvTerm::Int {
+                    bv: solver.bv_ite(ext.sign_bit(), &neg_a, &ext),
+                    orig_width: w,
+                    orig_signed: true,
+                })
             }
-            "wrap64" if args.len() == 1 => {
-                let MathTerm::Int(a) = lower_contract_expr_math(solver, &args[0], vars)? else {
-                    return None;
+            ("floor_div" | "floor_mod", 2) => {
+                let ContractBvTerm::Int { bv: a, .. } =
+                    lower_contract_expr_dyn(solver, &args[0], vars)?
+                else {
+                    return Err(format!("{name}() requires integer arguments"));
                 };
-                let lo64 = solver.bv_extract(&a, 63, 0);
-                Some(MathTerm::Int(
-                    solver.bv_zero_extend(&lo64, MATH_BV_WIDTH - 64),
-                ))
+                let ContractBvTerm::Int { bv: b, .. } =
+                    lower_contract_expr_dyn(solver, &args[1], vars)?
+                else {
+                    return Err(format!("{name}() requires integer arguments"));
+                };
+                let (ae, be) = align_signed_pair(solver, &a, &b, 1)?;
+                let w = ae.width();
+                let (qt, rt) = solver.bv_sdiv_srem(&ae, &be);
+                let zero = solver.bv_const(0, w);
+                let r_nz = -solver.bv_eq(&rt, &zero);
+                let diff_sign = solver.xor(ae.sign_bit(), be.sign_bit());
+                let adj = solver.and(r_nz, diff_sign);
+                let one = solver.bv_const(1, w);
+                let q_adj = solver.bv_sub(&qt, &one);
+                let r_adj = solver.bv_add(&rt, &be);
+                let res = if name == "floor_div" {
+                    solver.bv_ite(adj, &q_adj, &qt)
+                } else {
+                    solver.bv_ite(adj, &r_adj, &rt)
+                };
+                Ok(ContractBvTerm::Int {
+                    bv: res,
+                    orig_width: w,
+                    orig_signed: true,
+                })
             }
-            "wrapping_add" if args.len() == 2 => {
-                let MathTerm::Int(a) = lower_contract_expr_math(solver, &args[0], vars)? else {
-                    return None;
+            ("wrap64", 1) => {
+                let ContractBvTerm::Int { bv: a, .. } =
+                    lower_contract_expr_dyn(solver, &args[0], vars)?
+                else {
+                    return Err(String::from("wrap64() requires integer argument"));
                 };
-                let MathTerm::Int(b) = lower_contract_expr_math(solver, &args[1], vars)? else {
-                    return None;
-                };
-                let a64 = solver.bv_extract(&a, 63, 0);
-                let b64 = solver.bv_extract(&b, 63, 0);
-                let sum64 = solver.bv_add(&a64, &b64);
-                Some(MathTerm::Int(
-                    solver.bv_zero_extend(&sum64, MATH_BV_WIDTH - 64),
-                ))
+                let lo64 = to_low64(solver, &a);
+                Ok(ContractBvTerm::Int {
+                    bv: solver.bv_zero_extend(&lo64, 1),
+                    orig_width: 64,
+                    orig_signed: false,
+                })
             }
-            "wrapping_sub" if args.len() == 2 => {
-                let MathTerm::Int(a) = lower_contract_expr_math(solver, &args[0], vars)? else {
-                    return None;
+            ("wrapping_add" | "wrapping_sub" | "wrapping_mul", 2) => {
+                let ContractBvTerm::Int { bv: a, .. } =
+                    lower_contract_expr_dyn(solver, &args[0], vars)?
+                else {
+                    return Err(format!("{name}() requires integer arguments"));
                 };
-                let MathTerm::Int(b) = lower_contract_expr_math(solver, &args[1], vars)? else {
-                    return None;
+                let ContractBvTerm::Int { bv: b, .. } =
+                    lower_contract_expr_dyn(solver, &args[1], vars)?
+                else {
+                    return Err(format!("{name}() requires integer arguments"));
                 };
-                let a64 = solver.bv_extract(&a, 63, 0);
-                let b64 = solver.bv_extract(&b, 63, 0);
-                let diff64 = solver.bv_sub(&a64, &b64);
-                Some(MathTerm::Int(
-                    solver.bv_zero_extend(&diff64, MATH_BV_WIDTH - 64),
-                ))
+                let a64 = to_low64(solver, &a);
+                let b64 = to_low64(solver, &b);
+                let r64 = match name.as_str() {
+                    "wrapping_add" => solver.bv_add(&a64, &b64),
+                    "wrapping_sub" => solver.bv_sub(&a64, &b64),
+                    _ => solver.bv_mul(&a64, &b64),
+                };
+                Ok(ContractBvTerm::Int {
+                    bv: solver.bv_zero_extend(&r64, 1),
+                    orig_width: 64,
+                    orig_signed: false,
+                })
             }
-            "wrapping_mul" if args.len() == 2 => {
-                let MathTerm::Int(a) = lower_contract_expr_math(solver, &args[0], vars)? else {
-                    return None;
-                };
-                let MathTerm::Int(b) = lower_contract_expr_math(solver, &args[1], vars)? else {
-                    return None;
-                };
-                let a64 = solver.bv_extract(&a, 63, 0);
-                let b64 = solver.bv_extract(&b, 63, 0);
-                let prod64 = solver.bv_mul(&a64, &b64);
-                Some(MathTerm::Int(
-                    solver.bv_zero_extend(&prod64, MATH_BV_WIDTH - 64),
-                ))
-            }
-            "old" if args.len() == 1 => {
+            ("old", 1) => {
                 let mut old_vars = vars.clone();
                 for (k, v) in vars {
                     if let Some(stripped) = k.strip_prefix("old::") {
                         old_vars.insert(String::from(stripped), v.clone());
                     }
                 }
-                lower_contract_expr_math(solver, &args[0], &old_vars)
+                lower_contract_expr_dyn(solver, &args[0], &old_vars)
             }
-            "index" if args.len() == 2 => {
+            ("index", 2) => {
                 let Expr::Var(base) = &args[0] else {
-                    return None;
+                    return Err(String::from("index() requires array variable"));
                 };
-                let MathTerm::Int(idx_bv) = lower_contract_expr_math(solver, &args[1], vars)?
+                let ContractBvTerm::Int { bv: idx_bv, .. } =
+                    lower_contract_expr_dyn(solver, &args[1], vars)?
                 else {
-                    return None;
+                    return Err(String::from("index() subscript must be integer"));
                 };
-                let mut elems: Vec<(usize, &MathTerm)> = Vec::new();
+                let mut elems: Vec<(usize, &ContractBvTerm)> = Vec::new();
                 for k in 0..64usize {
                     let key = format!("{base}[{k}]");
                     if let Some(val) = vars.get(&key) {
@@ -1785,50 +2086,66 @@ fn lower_contract_expr_math(
                     }
                 }
                 if elems.is_empty() {
-                    return None;
+                    return Err(format!("unknown spec array '{base}'"));
                 }
                 match elems[0].1 {
-                    MathTerm::Int(first_bv) => {
+                    ContractBvTerm::Int {
+                        bv: first_bv,
+                        orig_width,
+                        orig_signed,
+                    } => {
                         let mut acc = first_bv.clone();
                         for (k, term) in elems.into_iter().skip(1) {
-                            let MathTerm::Int(ev) = term else {
-                                return None;
+                            let ContractBvTerm::Int { bv: ev, .. } = term else {
+                                return Err(String::from("mixed element types in spec array"));
                             };
-                            let k_bv = solver.bv_const(k as u128, MATH_BV_WIDTH);
+                            let (a_al, e_al) = align_signed_pair(solver, &acc, ev, 0)?;
+                            let k_bv = solver.bv_const_i128(k as i128, idx_bv.width());
                             let eq = solver.bv_eq(&idx_bv, &k_bv);
-                            acc = solver.bv_ite(eq, ev, &acc);
+                            acc = solver.bv_ite(eq, &e_al, &a_al);
                         }
-                        Some(MathTerm::Int(acc))
+                        Ok(ContractBvTerm::Int {
+                            bv: acc,
+                            orig_width: *orig_width,
+                            orig_signed: *orig_signed,
+                        })
                     }
-                    MathTerm::Bool(first_b) => {
+                    ContractBvTerm::Bool(first_b) => {
                         let mut acc = *first_b;
                         for (k, term) in elems.into_iter().skip(1) {
-                            let MathTerm::Bool(eb) = term else {
-                                return None;
+                            let ContractBvTerm::Bool(eb) = term else {
+                                return Err(String::from("mixed element types in spec array"));
                             };
-                            let k_bv = solver.bv_const(k as u128, MATH_BV_WIDTH);
+                            let k_bv = solver.bv_const_i128(k as i128, idx_bv.width());
                             let eq = solver.bv_eq(&idx_bv, &k_bv);
                             acc = solver.mux(eq, *eb, acc);
                         }
-                        Some(MathTerm::Bool(acc))
+                        Ok(ContractBvTerm::Bool(acc))
                     }
                 }
             }
-            "len" if args.len() == 1 => {
+            ("len", 1) => {
                 let Expr::Var(base) = &args[0] else {
-                    return None;
+                    return Err(String::from("len() requires array variable"));
                 };
+                if let Some(term) = vars.get(&format!("{base}.len")) {
+                    return Ok(term.clone());
+                }
                 let mut count = 0usize;
                 while vars.contains_key(&format!("{base}[{count}]")) {
                     count += 1;
                 }
                 if count > 0 {
-                    Some(MathTerm::Int(solver.bv_const(count as u128, MATH_BV_WIDTH)))
+                    Ok(ContractBvTerm::Int {
+                        bv: solver.bv_const_i128(count as i128, 65),
+                        orig_width: 64,
+                        orig_signed: false,
+                    })
                 } else {
-                    None
+                    Err(format!("unknown array length for '{base}'"))
                 }
             }
-            _ => None,
+            _ => Err(format!("builtin '{name}' unsupported in QF_BV")),
         },
     }
 }
@@ -1836,31 +2153,52 @@ fn lower_contract_expr_math(
 fn declare_math_params(
     solver: &mut BvSolver,
     params: &BTreeMap<String, String>,
-) -> Option<BTreeMap<String, MathTerm>> {
+) -> Option<BTreeMap<String, ContractBvTerm>> {
     let expanded = expand_composite_params(params);
     let mut vars = BTreeMap::new();
     for (name, ty) in &expanded {
         let t = ty.trim().to_ascii_lowercase();
         if t == "bool" || t == "boolean" {
             let b = solver.bv_var(name, 1);
-            vars.insert(name.clone(), MathTerm::Bool(b.bits[0]));
+            vars.insert(name.clone(), ContractBvTerm::Bool(b.bits[0]));
         } else if let Some((lo, hi)) = type_bounds(&t) {
             let signed = lo < 0;
             let raw = solver.bv_var(name, 64);
             let widened = if signed {
-                solver.bv_sign_extend(&raw, MATH_BV_WIDTH - 64)
+                solver.bv_sign_extend(&raw, 1)
             } else {
-                solver.bv_zero_extend(&raw, MATH_BV_WIDTH - 64)
+                solver.bv_zero_extend(&raw, 1)
             };
-            let lo_bv = solver.bv_const(i128_to_twos_comp(lo, MATH_BV_WIDTH), MATH_BV_WIDTH);
-            let hi_bv = solver.bv_const(i128_to_twos_comp(hi, MATH_BV_WIDTH), MATH_BV_WIDTH);
+            let lo_bv = solver.bv_const_i128(lo, 65);
+            let hi_bv = solver.bv_const_i128(hi, 65);
             let ge_lo = solver.bv_sle(&lo_bv, &widened);
             let le_hi = solver.bv_sle(&widened, &hi_bv);
             solver.assert_true(ge_lo);
             solver.assert_true(le_hi);
-            vars.insert(name.clone(), MathTerm::Int(widened));
+            vars.insert(
+                name.clone(),
+                ContractBvTerm::Int {
+                    bv: widened,
+                    orig_width: 64,
+                    orig_signed: signed,
+                },
+            );
         } else {
             return None;
+        }
+    }
+    for (pname, pty) in params {
+        if let Some(cellproof_core::vacuity_ast::CompositeType::BoundedSlice { max_len, .. }) =
+            cellproof_core::vacuity_ast::parse_composite_type(pty)
+        {
+            if let Some(ContractBvTerm::Int { bv, .. }) = vars.get(&format!("{pname}.len")) {
+                let zero = solver.bv_const_i128(0, bv.width());
+                let cap = solver.bv_const_i128(max_len as i128, bv.width());
+                let ge0 = solver.bv_sle(&zero, bv);
+                let le_cap = solver.bv_sle(bv, &cap);
+                solver.assert_true(ge0);
+                solver.assert_true(le_cap);
+            }
         }
     }
     Some(vars)
@@ -1876,7 +2214,9 @@ pub fn check_contract_non_vacuous_qfbv(
     let expanded = expand_composite_params(&spec.params);
     let mut solver = BvSolver::new();
     let vars = declare_math_params(&mut solver, &spec.params)?;
-    let MathTerm::Bool(req_lit) = lower_contract_expr_math(&mut solver, &req_ast, &vars)? else {
+    let ContractBvTerm::Bool(req_lit) =
+        lower_contract_expr_dyn(&mut solver, &req_ast, &vars).ok()?
+    else {
         return None;
     };
     solver.assert_true(req_lit);
@@ -1912,14 +2252,22 @@ pub fn check_contract_non_vacuous_qfbv(
                 weak_spec_warning: weak,
             })
         }
-        SatOutcome::Unsat => Some(VacuityResult {
-            function: spec.function.clone(),
-            satisfiable: false,
-            witness: None,
-            engine: String::from("cellproof-qfbv-cdcl"),
-            reason: String::from("Built-in QF_BV CDCL solver proved requires UNSAT (vacuous)"),
-            weak_spec_warning: None,
-        }),
+        SatOutcome::Unsat => {
+            // Independently verify UNSAT proof via RUP checker before declaring vacuous.
+            if solver.verify_last_unsat_rup().is_err() {
+                return None;
+            }
+            Some(VacuityResult {
+                function: spec.function.clone(),
+                satisfiable: false,
+                witness: None,
+                engine: String::from("cellproof-qfbv-cdcl+rup"),
+                reason: String::from(
+                    "Built-in QF_BV CDCL+RUP solver proved requires UNSAT (vacuous)",
+                ),
+                weak_spec_warning: None,
+            })
+        }
         SatOutcome::Unknown(_) => None,
     }
 }
@@ -1951,27 +2299,38 @@ pub fn check_weak_spec_qfbv(
         let rt = rty.trim().to_ascii_lowercase();
         if rt == "bool" || rt == "boolean" {
             let b = solver.bv_var(rname, 1);
-            vars.insert(rname.clone(), MathTerm::Bool(b.bits[0]));
+            vars.insert(rname.clone(), ContractBvTerm::Bool(b.bits[0]));
             ret_bit_vars.push((rname.clone(), true, false, b.bits));
         } else if let Some((lo, _)) = type_bounds(&rt) {
             let signed = lo < 0;
             let raw = solver.bv_var(rname, 64);
             let widened = if signed {
-                solver.bv_sign_extend(&raw, MATH_BV_WIDTH - 64)
+                solver.bv_sign_extend(&raw, 1)
             } else {
-                solver.bv_zero_extend(&raw, MATH_BV_WIDTH - 64)
+                solver.bv_zero_extend(&raw, 1)
             };
-            vars.insert(rname.clone(), MathTerm::Int(widened));
+            vars.insert(
+                rname.clone(),
+                ContractBvTerm::Int {
+                    bv: widened,
+                    orig_width: 64,
+                    orig_signed: signed,
+                },
+            );
             ret_bit_vars.push((rname.clone(), false, signed, raw.bits));
         } else {
             return None;
         }
     }
 
-    let MathTerm::Bool(req_lit) = lower_contract_expr_math(&mut solver, &req_ast, &vars)? else {
+    let ContractBvTerm::Bool(req_lit) =
+        lower_contract_expr_dyn(&mut solver, &req_ast, &vars).ok()?
+    else {
         return None;
     };
-    let MathTerm::Bool(ens_lit) = lower_contract_expr_math(&mut solver, &ens_ast, &vars)? else {
+    let ContractBvTerm::Bool(ens_lit) =
+        lower_contract_expr_dyn(&mut solver, &ens_ast, &vars).ok()?
+    else {
         return None;
     };
     solver.assert_true(req_lit);
@@ -1979,7 +2338,6 @@ pub fn check_weak_spec_qfbv(
 
     let is_composite = ret_expanded.len() > 1 || !ret_expanded.contains_key("result");
     let candidates: Vec<(&'static str, bool, i128)> = if is_composite {
-        // Test all-false/zero (e.g. None / Err(0) / {0,0}), tag-true+zero (Some(0) / Ok(0)), and all-one
         vec![("0", false, 0), ("Some(0)/Ok(0)", true, 0), ("1", true, 1)]
     } else {
         let (_, is_bool, is_signed, _) = &ret_bit_vars[0];
@@ -1999,9 +2357,9 @@ pub fn check_weak_spec_qfbv(
                 let lit = bits[0];
                 assumps.push(if bool_val { lit } else { -lit });
             } else {
-                let raw_bits = i128_to_twos_comp(int_val, bits.len());
+                let raw_bits = int_val as u128;
                 for (i, &lit) in bits.iter().enumerate() {
-                    let bit_set = ((raw_bits >> i) & 1) != 0;
+                    let bit_set = i < 128 && ((raw_bits >> i) & 1) != 0;
                     assumps.push(if bit_set { lit } else { -lit });
                 }
             }
@@ -2013,13 +2371,16 @@ pub fn check_weak_spec_qfbv(
             limits.cancel_token.as_ref(),
         ) {
             SatOutcome::Unsat => {
+                if solver.verify_last_unsat_rup().is_err() {
+                    return None;
+                }
                 let detail = if is_composite {
                     format!(
-                        "trivial constant composite result={label} satisfies `requires => ensures` universally (cellproof-qfbv-cdcl)"
+                        "trivial constant composite result={label} satisfies `requires => ensures` universally (cellproof-qfbv-cdcl+rup)"
                     )
                 } else {
                     format!(
-                        "trivial constant result={label} satisfies `requires => ensures` universally (cellproof-qfbv-cdcl)"
+                        "trivial constant result={label} satisfies `requires => ensures` universally (cellproof-qfbv-cdcl+rup)"
                     )
                 };
                 return Some(if strict_spec {
@@ -2055,7 +2416,9 @@ pub fn explain_spec_witnesses_qfbv(
     }
     let mut solver = BvSolver::new();
     let vars = declare_math_params(&mut solver, &spec.params)?;
-    let MathTerm::Bool(req_lit) = lower_contract_expr_math(&mut solver, &req_ast, &vars)? else {
+    let ContractBvTerm::Bool(req_lit) =
+        lower_contract_expr_dyn(&mut solver, &req_ast, &vars).ok()?
+    else {
         return None;
     };
     solver.assert_true(req_lit);

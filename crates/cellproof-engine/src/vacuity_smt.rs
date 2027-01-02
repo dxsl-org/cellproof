@@ -57,8 +57,18 @@ pub fn expr_to_smtlib(
                 BinaryOp::Add => "+",
                 BinaryOp::Sub => "-",
                 BinaryOp::Mul => "*",
-                BinaryOp::Div => "div",
-                BinaryOp::Mod => "mod",
+                // Truncated-toward-zero integer division & remainder (matches Rust/C/Zig/TS/BvSolver).
+                // SMT-LIB2's built-in `(div a b)` / `(mod a b)` is Boute's Euclidean division.
+                BinaryOp::Div => {
+                    return Ok(format!(
+                        "(ite (>= {ls} 0) (ite (>= {rs} 0) (div {ls} {rs}) (- (div {ls} (- {rs})))) (ite (>= {rs} 0) (- (div (- {ls}) {rs})) (div (- {ls}) (- {rs}))))"
+                    ));
+                }
+                BinaryOp::Mod => {
+                    return Ok(format!(
+                        "(ite (>= {ls} 0) (mod {ls} (abs {rs})) (- (mod (- {ls}) (abs {rs}))))"
+                    ));
+                }
                 BinaryOp::BitAnd
                 | BinaryOp::BitOr
                 | BinaryOp::BitXor
@@ -83,6 +93,21 @@ pub fn expr_to_smtlib(
                 let a = expr_to_smtlib(&args[0], known_vars)?;
                 let b = expr_to_smtlib(&args[1], known_vars)?;
                 Ok(format!("(ite (>= {a} {b}) {a} {b})"))
+            }
+            // Floor division toward -infinity (matches Python `//` and `%`)
+            "floor_div" if args.len() == 2 => {
+                let a = expr_to_smtlib(&args[0], known_vars)?;
+                let b = expr_to_smtlib(&args[1], known_vars)?;
+                Ok(format!(
+                    "(ite (>= {b} 0) (div {a} {b}) (- (div (- {a}) (- {b}))))"
+                ))
+            }
+            "floor_mod" if args.len() == 2 => {
+                let a = expr_to_smtlib(&args[0], known_vars)?;
+                let b = expr_to_smtlib(&args[1], known_vars)?;
+                Ok(format!(
+                    "(ite (>= {b} 0) (mod {a} {b}) (- (mod (- {a}) (- {b}))))"
+                ))
             }
             _ => Err(format!("call '{name}' delegates to AST engine")),
         },

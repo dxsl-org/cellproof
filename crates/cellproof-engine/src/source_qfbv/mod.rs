@@ -17,17 +17,20 @@ use cellproof_core::lexer::{
 };
 use cellproof_core::receipt::ObligationRecord;
 use cellproof_core::vacuity_ast::{
-    parse_composite_type, parse_predicate, type_bounds, BinaryOp, CompositeType, Expr as SpecExpr,
-    UnaryOp as SpecUnaryOp, VacuityResult,
+    is_mutable_param_type, parse_composite_type, parse_predicate, type_bounds, CompositeType,
+    VacuityResult,
 };
 
 use crate::adapters::{
-    resolve_ordered_params, AdapterStatus, AdapterVerifyResult, CounterexampleRecord,
-    VerifyRequestContext,
+    resolve_ordered_params, AdapterStatus, AdapterVerifyResult, CalleeContractSummary,
+    CounterexampleRecord, VerifyRequestContext,
 };
-use crate::qfbv_solver::{Bv, BvSolver, SatOutcome, DEFAULT_MAX_CONFLICTS, LIT_FALSE, LIT_TRUE};
+use crate::qfbv_solver::{
+    lower_contract_expr_dyn, Bv, BvSolver, ContractBvTerm, SatOutcome, DEFAULT_MAX_CONFLICTS,
+    LIT_FALSE, LIT_TRUE,
+};
 
-const MATH_WIDTH: usize = 68;
+const MATH_WIDTH: usize = 132;
 const MAX_SOURCE_CALL_DEPTH: usize = 4;
 const MAX_SOURCE_UNROLL: usize = 32;
 const MAX_ARRAY_LEN: usize = 64;
@@ -174,6 +177,10 @@ enum SymVal {
         ty: SymType,
     },
     Array(Vec<SymVal>),
+    Slice {
+        elems: Vec<SymVal>,
+        len_bv: Bv,
+    },
     Struct(BTreeMap<String, SymVal>),
     /// Internal placeholder for the inactive payload slot of `None`, `Ok`, or `Err`.
     Uninit,
@@ -184,7 +191,7 @@ impl SymVal {
         match self {
             Self::Bool(_) => SymType::BOOL,
             Self::Int { ty, .. } => *ty,
-            Self::Array(elems) => elems
+            Self::Array(elems) | Self::Slice { elems, .. } => elems
                 .first()
                 .map(Self::ty)
                 .unwrap_or_else(|| SymType::fixed(64, false)),
@@ -251,6 +258,10 @@ fn zero_symval_like(solver: &BvSolver, template: &SymVal) -> SymVal {
         SymVal::Array(elems) => {
             SymVal::Array(elems.iter().map(|e| zero_symval_like(solver, e)).collect())
         }
+        SymVal::Slice { elems, len_bv } => SymVal::Slice {
+            elems: elems.iter().map(|e| zero_symval_like(solver, e)).collect(),
+            len_bv: solver.bv_const(0, len_bv.width()),
+        },
         SymVal::Struct(fields) => SymVal::Struct(
             fields
                 .iter()
@@ -271,6 +282,17 @@ fn zero_symval_for_type(
         Some(CompositeType::FixedArray { elem, len, .. }) => {
             let z = zero_symval_for_type(solver, &elem, lang)?;
             Ok(SymVal::Array(vec![z; len]))
+        }
+        Some(CompositeType::BoundedSlice { elem, max_len, .. }) => {
+            let z = zero_symval_for_type(solver, &elem, lang)?;
+            let len_w = match lang {
+                SourceLang::Python | SourceLang::TypeScript => MATH_WIDTH,
+                _ => 64,
+            };
+            Ok(SymVal::Slice {
+                elems: vec![z; max_len],
+                len_bv: solver.bv_const(0, len_w),
+            })
         }
         Some(CompositeType::Struct { fields, .. }) => {
             let mut m = BTreeMap::new();
@@ -403,14 +425,23 @@ fn parse_int_literal(raw: &str, lang: SourceLang) -> Result<(u128, Option<SymTyp
     Ok((val, ty_hint))
 }
 
-fn lex_code(stripped: &str, lang: SourceLang) -> Result<Vec<Tok>, String> {
+fn lex_code(stripped: &str, lang: SourceLang) -> Result<(Vec<Tok>, Vec<u32>), String> {
     let mut out = Vec::new();
+    let mut lines = Vec::new();
     let bytes = stripped.as_bytes();
     let n = bytes.len();
     let mut i = 0usize;
+    let mut cur_line = 1u32;
     let mut indent_stack: Vec<usize> = vec![0];
     let mut at_line_start = true;
     let mut paren_depth = 0usize;
+
+    macro_rules! push_tok {
+        ($tok:expr) => {{
+            out.push($tok);
+            lines.push(cur_line);
+        }};
+    }
 
     while i < n {
         // Skip C/C++ preprocessor directives (`#include`, `#define`, etc.)
@@ -422,6 +453,9 @@ fn lex_code(stripped: &str, lang: SourceLang) -> Result<Vec<Tok>, String> {
             if k < n && bytes[k] == b'#' {
                 while k < n && bytes[k] != b'\n' {
                     k += 1;
+                }
+                if k < n && bytes[k] == b'\n' {
+                    cur_line = cur_line.saturating_add(1);
                 }
                 i = (k + 1).min(n);
                 continue;
@@ -439,6 +473,9 @@ fn lex_code(stripped: &str, lang: SourceLang) -> Result<Vec<Tok>, String> {
                 break;
             }
             if bytes[k] == b'\n' || bytes[k] == b'\r' {
+                if bytes[k] == b'\n' {
+                    cur_line = cur_line.saturating_add(1);
+                }
                 i = k + 1;
                 continue;
             }
@@ -447,11 +484,11 @@ fn lex_code(stripped: &str, lang: SourceLang) -> Result<Vec<Tok>, String> {
             let top = *indent_stack.last().unwrap_or(&0);
             if col > top {
                 indent_stack.push(col);
-                out.push(Tok::Indent);
+                push_tok!(Tok::Indent);
             } else {
                 while col < *indent_stack.last().unwrap_or(&0) {
                     indent_stack.pop();
-                    out.push(Tok::Dedent);
+                    push_tok!(Tok::Dedent);
                 }
                 if col != *indent_stack.last().unwrap_or(&0) {
                     return Err(String::from("inconsistent Python indentation"));
@@ -471,12 +508,13 @@ fn lex_code(stripped: &str, lang: SourceLang) -> Result<Vec<Tok>, String> {
                     out.last(),
                     None | Some(Tok::Newline | Tok::Indent | Tok::Dedent)
                 ) {
-                    out.push(Tok::Newline);
+                    push_tok!(Tok::Newline);
                 }
                 at_line_start = true;
             } else if lang.is_c_like() {
                 at_line_start = true;
             }
+            cur_line = cur_line.saturating_add(1);
             continue;
         }
         at_line_start = false;
@@ -493,7 +531,7 @@ fn lex_code(stripped: &str, lang: SourceLang) -> Result<Vec<Tok>, String> {
                 ));
             }
             let (val, hint) = parse_int_literal(&stripped[start..i], lang)?;
-            out.push(Tok::Int(val, hint));
+            push_tok!(Tok::Int(val, hint));
             continue;
         }
 
@@ -505,11 +543,11 @@ fn lex_code(stripped: &str, lang: SourceLang) -> Result<Vec<Tok>, String> {
             }
             let word = &stripped[start..i];
             match (lang, word) {
-                (SourceLang::Python, "True") => out.push(Tok::Bool(true)),
-                (SourceLang::Python, "False") => out.push(Tok::Bool(false)),
-                (_, "true") if lang != SourceLang::Python => out.push(Tok::Bool(true)),
-                (_, "false") if lang != SourceLang::Python => out.push(Tok::Bool(false)),
-                _ => out.push(Tok::Ident(word.to_string())),
+                (SourceLang::Python, "True") => push_tok!(Tok::Bool(true)),
+                (SourceLang::Python, "False") => push_tok!(Tok::Bool(false)),
+                (_, "true") if lang != SourceLang::Python => push_tok!(Tok::Bool(true)),
+                (_, "false") if lang != SourceLang::Python => push_tok!(Tok::Bool(false)),
+                _ => push_tok!(Tok::Ident(word.to_string())),
             }
             continue;
         }
@@ -528,7 +566,7 @@ fn lex_code(stripped: &str, lang: SourceLang) -> Result<Vec<Tok>, String> {
             }
         }
         if let Some(sym) = matched {
-            out.push(Tok::Sym(sym));
+            push_tok!(Tok::Sym(sym));
             i += sym.len();
             continue;
         }
@@ -575,7 +613,7 @@ fn lex_code(stripped: &str, lang: SourceLang) -> Result<Vec<Tok>, String> {
             _ => None,
         };
         if let Some(s) = single {
-            out.push(Tok::Sym(s));
+            push_tok!(Tok::Sym(s));
             i += 1;
             continue;
         }
@@ -587,14 +625,14 @@ fn lex_code(stripped: &str, lang: SourceLang) -> Result<Vec<Tok>, String> {
             out.last(),
             None | Some(Tok::Newline | Tok::Indent | Tok::Dedent)
         ) {
-            out.push(Tok::Newline);
+            push_tok!(Tok::Newline);
         }
         while indent_stack.len() > 1 {
             indent_stack.pop();
-            out.push(Tok::Dedent);
+            push_tok!(Tok::Dedent);
         }
     }
-    Ok(out)
+    Ok((out, lines))
 }
 
 // ---------------------------------------------------------------------------
@@ -605,15 +643,23 @@ fn lex_code(stripped: &str, lang: SourceLang) -> Result<Vec<Tok>, String> {
 struct SourceFnDef {
     name: String,
     params: Vec<(String, Option<SymType>)>,
+    param_specs: Vec<Option<String>>,
     ret_type: Option<SymType>,
+    ret_spec: Option<String>,
+    start_line: u32,
     body: Vec<Stmt>,
 }
 
 #[derive(Clone, Debug)]
 enum Stmt {
+    Line(u32),
     Let {
         name: String,
         ty: Option<SymType>,
+        init: SExpr,
+    },
+    LetTuple {
+        names: Vec<String>,
         init: SExpr,
     },
     Assign {
@@ -648,6 +694,9 @@ enum Stmt {
         cond: SExpr,
         body: Vec<Stmt>,
     },
+    Loop {
+        body: Vec<Stmt>,
+    },
     ForRange {
         var: String,
         start: SExpr,
@@ -656,7 +705,16 @@ enum Stmt {
         step: Option<SExpr>,
         body: Vec<Stmt>,
     },
+    ForEach {
+        var: String,
+        iter: SExpr,
+        body: Vec<Stmt>,
+    },
+    Break,
+    Continue,
     Assert(SExpr),
+    LoopInvariant(SExpr),
+    LoopDecreases(SExpr),
     Expr(SExpr),
     Return(SExpr),
     TailExpr(SExpr),
@@ -711,6 +769,13 @@ enum SExpr {
         base: Box<SExpr>,
         index: Box<SExpr>,
     },
+    Subslice {
+        base: Box<SExpr>,
+        start: Option<Box<SExpr>>,
+        end: Option<Box<SExpr>>,
+        inclusive: bool,
+    },
+    ExplicitTrap(&'static str),
     FieldAccess {
         base: Box<SExpr>,
         field: String,
@@ -726,9 +791,11 @@ enum SExpr {
 
 struct Parser<'a> {
     toks: &'a [Tok],
+    tok_lines: &'a [u32],
     pos: usize,
     lang: SourceLang,
     enums: BTreeMap<String, i128>,
+    structs: BTreeMap<String, String>,
 }
 
 mod exec;
@@ -740,13 +807,27 @@ mod tests;
 // Part 3: Symbolic Execution Engine over `BvSolver`
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Debug)]
+struct SafetySite {
+    cond: i32,
+    line: u32,
+    bug_class: &'static str,
+    reason: String,
+}
+
 struct SymExec<'a> {
     solver: &'a mut BvSolver,
     lang: SourceLang,
     fns: &'a BTreeMap<String, SourceFnDef>,
+    callee_contracts: &'a BTreeMap<String, CalleeContractSummary>,
+    root_fn: &'a str,
+    active_calls: Vec<String>,
+    summary_counter: usize,
+    havoc_counter: usize,
     unwind: usize,
+    cur_line: u32,
     safety_fail: i32,
-    safety_reason: Option<String>,
+    safety_sites: Vec<SafetySite>,
     unwind_fail: i32,
     envelope_overflow: i32,
 }
@@ -755,6 +836,8 @@ struct SymExec<'a> {
 struct ExecEnv {
     vars: BTreeMap<String, SymVal>,
     has_returned: i32,
+    has_broken: i32,
+    has_continued: i32,
     ret_val: Option<SymVal>,
 }
 
@@ -762,41 +845,24 @@ struct ExecEnv {
 // Part 4: Contract Predicate Lowering & Top-Level Verification Entrypoint
 // ---------------------------------------------------------------------------
 
-#[derive(Clone)]
-enum ContractTerm {
-    Int {
-        bv: Bv,
-        orig_width: usize,
-        orig_signed: bool,
-    },
-    Bool(i32),
-}
-
-fn to_contract_term(solver: &BvSolver, val: &SymVal) -> Result<ContractTerm, String> {
+fn to_contract_term(solver: &BvSolver, val: &SymVal) -> Result<ContractBvTerm, String> {
     match val {
-        SymVal::Bool(b) => Ok(ContractTerm::Bool(*b)),
+        SymVal::Bool(b) => Ok(ContractBvTerm::Bool(*b)),
         SymVal::Int { bv, ty } => {
-            let widened = if bv.width() == MATH_WIDTH {
+            let signed_bv = if ty.signed {
                 bv.clone()
-            } else if bv.width() < MATH_WIDTH {
-                let extra = MATH_WIDTH - bv.width();
-                if ty.signed {
-                    solver.bv_sign_extend(bv, extra)
-                } else {
-                    solver.bv_zero_extend(bv, extra)
-                }
             } else {
-                solver.bv_extract(bv, MATH_WIDTH - 1, 0)
+                solver.bv_zero_extend(bv, 1)
             };
-            Ok(ContractTerm::Int {
-                bv: widened,
+            Ok(ContractBvTerm::Int {
+                bv: signed_bv,
                 orig_width: ty.width,
                 orig_signed: ty.signed,
             })
         }
-        SymVal::Array(_) | SymVal::Struct(_) | SymVal::Uninit => Err(String::from(
-            "aggregate values cannot appear directly in scalar contract",
-        )),
+        SymVal::Array(_) | SymVal::Slice { .. } | SymVal::Struct(_) | SymVal::Uninit => Err(
+            String::from("aggregate values cannot appear directly in scalar contract"),
+        ),
     }
 }
 
@@ -804,7 +870,7 @@ fn flatten_symval_to_contract(
     solver: &BvSolver,
     prefix: &str,
     val: &SymVal,
-    out: &mut BTreeMap<String, ContractTerm>,
+    out: &mut BTreeMap<String, ContractBvTerm>,
 ) -> Result<(), String> {
     match val {
         SymVal::Bool(_) | SymVal::Int { .. } => {
@@ -817,6 +883,21 @@ fn flatten_symval_to_contract(
             }
             Ok(())
         }
+        SymVal::Slice { elems, len_bv } => {
+            let signed_len = solver.bv_zero_extend(len_bv, 1);
+            out.insert(
+                format!("{prefix}.len"),
+                ContractBvTerm::Int {
+                    bv: signed_len,
+                    orig_width: len_bv.width(),
+                    orig_signed: false,
+                },
+            );
+            for (k, el) in elems.iter().enumerate() {
+                flatten_symval_to_contract(solver, &format!("{prefix}[{k}]"), el, out)?;
+            }
+            Ok(())
+        }
         SymVal::Struct(fields) => {
             for (fname, fval) in fields {
                 flatten_symval_to_contract(solver, &format!("{prefix}.{fname}"), fval, out)?;
@@ -824,430 +905,6 @@ fn flatten_symval_to_contract(
             Ok(())
         }
         SymVal::Uninit => Ok(()),
-    }
-}
-
-fn lower_spec_expr(
-    solver: &mut BvSolver,
-    expr: &SpecExpr,
-    vars: &BTreeMap<String, ContractTerm>,
-) -> Result<ContractTerm, String> {
-    match expr {
-        SpecExpr::Int(v) => {
-            let mask = (1u128 << MATH_WIDTH) - 1;
-            let raw = (*v as u128) & mask;
-            Ok(ContractTerm::Int {
-                bv: solver.bv_const(raw, MATH_WIDTH),
-                orig_width: MATH_WIDTH,
-                orig_signed: true,
-            })
-        }
-        SpecExpr::Bool(b) => Ok(ContractTerm::Bool(if *b { LIT_TRUE } else { LIT_FALSE })),
-        SpecExpr::Str(_) => Err(String::from(
-            "string predicates are not modeled in source_qfbv",
-        )),
-        SpecExpr::Var(name) => match vars.get(name) {
-            Some(ContractTerm::Bool(b)) => Ok(ContractTerm::Bool(*b)),
-            Some(ContractTerm::Int {
-                bv,
-                orig_width,
-                orig_signed,
-            }) => Ok(ContractTerm::Int {
-                bv: bv.clone(),
-                orig_width: *orig_width,
-                orig_signed: *orig_signed,
-            }),
-            None => Err(format!("unknown spec variable '{name}'")),
-        },
-        SpecExpr::Unary(SpecUnaryOp::Not, inner) => {
-            let ContractTerm::Bool(b) = lower_spec_expr(solver, inner, vars)? else {
-                return Err(String::from("spec '!' expects boolean"));
-            };
-            Ok(ContractTerm::Bool(-b))
-        }
-        SpecExpr::Unary(SpecUnaryOp::Neg, inner) => {
-            let ContractTerm::Int { bv, .. } = lower_spec_expr(solver, inner, vars)? else {
-                return Err(String::from("spec '-' expects integer"));
-            };
-            Ok(ContractTerm::Int {
-                bv: solver.bv_neg(&bv),
-                orig_width: MATH_WIDTH,
-                orig_signed: true,
-            })
-        }
-        SpecExpr::Unary(SpecUnaryOp::BitNot, inner) => {
-            let ContractTerm::Int {
-                bv,
-                orig_width,
-                orig_signed,
-            } = lower_spec_expr(solver, inner, vars)?
-            else {
-                return Err(String::from("spec '~' expects integer"));
-            };
-            let inv = if !orig_signed && orig_width < MATH_WIDTH {
-                let low = solver.bv_extract(&bv, orig_width - 1, 0);
-                let nlow = solver.bv_not(&low);
-                solver.bv_zero_extend(&nlow, MATH_WIDTH - orig_width)
-            } else {
-                solver.bv_not(&bv)
-            };
-            Ok(ContractTerm::Int {
-                bv: inv,
-                orig_width,
-                orig_signed,
-            })
-        }
-        SpecExpr::Binary(op, l, r) => {
-            let lv = lower_spec_expr(solver, l, vars)?;
-            let rv = lower_spec_expr(solver, r, vars)?;
-            match (op, lv, rv) {
-                (BinaryOp::Implies, ContractTerm::Bool(a), ContractTerm::Bool(b)) => {
-                    Ok(ContractTerm::Bool(solver.implies(a, b)))
-                }
-                (BinaryOp::Or, ContractTerm::Bool(a), ContractTerm::Bool(b)) => {
-                    Ok(ContractTerm::Bool(solver.or(a, b)))
-                }
-                (BinaryOp::And, ContractTerm::Bool(a), ContractTerm::Bool(b)) => {
-                    Ok(ContractTerm::Bool(solver.and(a, b)))
-                }
-                (BinaryOp::Eq, ContractTerm::Bool(a), ContractTerm::Bool(b)) => {
-                    Ok(ContractTerm::Bool(solver.iff(a, b)))
-                }
-                (BinaryOp::Ne, ContractTerm::Bool(a), ContractTerm::Bool(b)) => {
-                    Ok(ContractTerm::Bool(solver.xor(a, b)))
-                }
-                (
-                    BinaryOp::Eq,
-                    ContractTerm::Int { bv: a, .. },
-                    ContractTerm::Int { bv: b, .. },
-                ) => Ok(ContractTerm::Bool(solver.bv_eq(&a, &b))),
-                (
-                    BinaryOp::Ne,
-                    ContractTerm::Int { bv: a, .. },
-                    ContractTerm::Int { bv: b, .. },
-                ) => {
-                    let eq = solver.bv_eq(&a, &b);
-                    Ok(ContractTerm::Bool(-eq))
-                }
-                (
-                    BinaryOp::Lt,
-                    ContractTerm::Int { bv: a, .. },
-                    ContractTerm::Int { bv: b, .. },
-                ) => Ok(ContractTerm::Bool(solver.bv_slt(&a, &b))),
-                (
-                    BinaryOp::Le,
-                    ContractTerm::Int { bv: a, .. },
-                    ContractTerm::Int { bv: b, .. },
-                ) => Ok(ContractTerm::Bool(solver.bv_sle(&a, &b))),
-                (
-                    BinaryOp::Gt,
-                    ContractTerm::Int { bv: a, .. },
-                    ContractTerm::Int { bv: b, .. },
-                ) => Ok(ContractTerm::Bool(solver.bv_slt(&b, &a))),
-                (
-                    BinaryOp::Ge,
-                    ContractTerm::Int { bv: a, .. },
-                    ContractTerm::Int { bv: b, .. },
-                ) => Ok(ContractTerm::Bool(solver.bv_sle(&b, &a))),
-                (
-                    BinaryOp::Add,
-                    ContractTerm::Int { bv: a, .. },
-                    ContractTerm::Int { bv: b, .. },
-                ) => Ok(ContractTerm::Int {
-                    bv: solver.bv_add(&a, &b),
-                    orig_width: MATH_WIDTH,
-                    orig_signed: true,
-                }),
-                (
-                    BinaryOp::Sub,
-                    ContractTerm::Int { bv: a, .. },
-                    ContractTerm::Int { bv: b, .. },
-                ) => Ok(ContractTerm::Int {
-                    bv: solver.bv_sub(&a, &b),
-                    orig_width: MATH_WIDTH,
-                    orig_signed: true,
-                }),
-                (
-                    BinaryOp::Mul,
-                    ContractTerm::Int { bv: a, .. },
-                    ContractTerm::Int { bv: b, .. },
-                ) => Ok(ContractTerm::Int {
-                    bv: solver.bv_mul(&a, &b),
-                    orig_width: MATH_WIDTH,
-                    orig_signed: true,
-                }),
-                (
-                    BinaryOp::Div,
-                    ContractTerm::Int { bv: a, .. },
-                    ContractTerm::Int { bv: b, .. },
-                ) => Ok(ContractTerm::Int {
-                    bv: solver.bv_sdiv_srem(&a, &b).0,
-                    orig_width: MATH_WIDTH,
-                    orig_signed: true,
-                }),
-                (
-                    BinaryOp::Mod,
-                    ContractTerm::Int { bv: a, .. },
-                    ContractTerm::Int { bv: b, .. },
-                ) => Ok(ContractTerm::Int {
-                    bv: solver.bv_sdiv_srem(&a, &b).1,
-                    orig_width: MATH_WIDTH,
-                    orig_signed: true,
-                }),
-                (
-                    BinaryOp::BitAnd,
-                    ContractTerm::Int {
-                        bv: a,
-                        orig_width,
-                        orig_signed,
-                    },
-                    ContractTerm::Int { bv: b, .. },
-                ) => Ok(ContractTerm::Int {
-                    bv: solver.bv_and(&a, &b),
-                    orig_width,
-                    orig_signed,
-                }),
-                (
-                    BinaryOp::BitOr,
-                    ContractTerm::Int {
-                        bv: a,
-                        orig_width,
-                        orig_signed,
-                    },
-                    ContractTerm::Int { bv: b, .. },
-                ) => Ok(ContractTerm::Int {
-                    bv: solver.bv_or(&a, &b),
-                    orig_width,
-                    orig_signed,
-                }),
-                (
-                    BinaryOp::BitXor,
-                    ContractTerm::Int {
-                        bv: a,
-                        orig_width,
-                        orig_signed,
-                    },
-                    ContractTerm::Int { bv: b, .. },
-                ) => Ok(ContractTerm::Int {
-                    bv: solver.bv_xor(&a, &b),
-                    orig_width,
-                    orig_signed,
-                }),
-                (
-                    BinaryOp::Shl,
-                    ContractTerm::Int { bv: a, .. },
-                    ContractTerm::Int { bv: b, .. },
-                ) => Ok(ContractTerm::Int {
-                    bv: solver.bv_shl(&a, &b),
-                    orig_width: MATH_WIDTH,
-                    orig_signed: true,
-                }),
-                (
-                    BinaryOp::Shr,
-                    ContractTerm::Int { bv: a, .. },
-                    ContractTerm::Int { bv: b, .. },
-                ) => Ok(ContractTerm::Int {
-                    bv: solver.bv_ashr(&a, &b),
-                    orig_width: MATH_WIDTH,
-                    orig_signed: true,
-                }),
-                _ => Err(format!("type mismatch in contract operator {op:?}")),
-            }
-        }
-        SpecExpr::Call(name, args) => match (name.as_str(), args.len()) {
-            ("min", 2) => {
-                let ContractTerm::Int { bv: a, .. } = lower_spec_expr(solver, &args[0], vars)?
-                else {
-                    return Err(String::from("min() expects integer"));
-                };
-                let ContractTerm::Int { bv: b, .. } = lower_spec_expr(solver, &args[1], vars)?
-                else {
-                    return Err(String::from("min() expects integer"));
-                };
-                let lt = solver.bv_slt(&a, &b);
-                Ok(ContractTerm::Int {
-                    bv: solver.bv_ite(lt, &a, &b),
-                    orig_width: MATH_WIDTH,
-                    orig_signed: true,
-                })
-            }
-            ("max", 2) => {
-                let ContractTerm::Int { bv: a, .. } = lower_spec_expr(solver, &args[0], vars)?
-                else {
-                    return Err(String::from("max() expects integer"));
-                };
-                let ContractTerm::Int { bv: b, .. } = lower_spec_expr(solver, &args[1], vars)?
-                else {
-                    return Err(String::from("max() expects integer"));
-                };
-                let gt = solver.bv_slt(&b, &a);
-                Ok(ContractTerm::Int {
-                    bv: solver.bv_ite(gt, &a, &b),
-                    orig_width: MATH_WIDTH,
-                    orig_signed: true,
-                })
-            }
-            ("abs", 1) => {
-                let ContractTerm::Int { bv: a, .. } = lower_spec_expr(solver, &args[0], vars)?
-                else {
-                    return Err(String::from("abs() expects integer"));
-                };
-                let neg = solver.bv_neg(&a);
-                Ok(ContractTerm::Int {
-                    bv: solver.bv_ite(a.sign_bit(), &neg, &a),
-                    orig_width: MATH_WIDTH,
-                    orig_signed: true,
-                })
-            }
-            ("wrap64", 1) => {
-                let ContractTerm::Int { bv: a, .. } = lower_spec_expr(solver, &args[0], vars)?
-                else {
-                    return Err(String::from("wrap64() expects integer"));
-                };
-                let lo64 = solver.bv_extract(&a, 63, 0);
-                Ok(ContractTerm::Int {
-                    bv: solver.bv_zero_extend(&lo64, MATH_WIDTH - 64),
-                    orig_width: 64,
-                    orig_signed: false,
-                })
-            }
-            ("wrapping_add", 2) => {
-                let ContractTerm::Int { bv: a, .. } = lower_spec_expr(solver, &args[0], vars)?
-                else {
-                    return Err(String::from("wrapping_add() expects integer"));
-                };
-                let ContractTerm::Int { bv: b, .. } = lower_spec_expr(solver, &args[1], vars)?
-                else {
-                    return Err(String::from("wrapping_add() expects integer"));
-                };
-                let a64 = solver.bv_extract(&a, 63, 0);
-                let b64 = solver.bv_extract(&b, 63, 0);
-                let sum64 = solver.bv_add(&a64, &b64);
-                Ok(ContractTerm::Int {
-                    bv: solver.bv_zero_extend(&sum64, MATH_WIDTH - 64),
-                    orig_width: 64,
-                    orig_signed: false,
-                })
-            }
-            ("wrapping_sub", 2) => {
-                let ContractTerm::Int { bv: a, .. } = lower_spec_expr(solver, &args[0], vars)?
-                else {
-                    return Err(String::from("wrapping_sub() expects integer"));
-                };
-                let ContractTerm::Int { bv: b, .. } = lower_spec_expr(solver, &args[1], vars)?
-                else {
-                    return Err(String::from("wrapping_sub() expects integer"));
-                };
-                let a64 = solver.bv_extract(&a, 63, 0);
-                let b64 = solver.bv_extract(&b, 63, 0);
-                let diff64 = solver.bv_sub(&a64, &b64);
-                Ok(ContractTerm::Int {
-                    bv: solver.bv_zero_extend(&diff64, MATH_WIDTH - 64),
-                    orig_width: 64,
-                    orig_signed: false,
-                })
-            }
-            ("wrapping_mul", 2) => {
-                let ContractTerm::Int { bv: a, .. } = lower_spec_expr(solver, &args[0], vars)?
-                else {
-                    return Err(String::from("wrapping_mul() expects integer"));
-                };
-                let ContractTerm::Int { bv: b, .. } = lower_spec_expr(solver, &args[1], vars)?
-                else {
-                    return Err(String::from("wrapping_mul() expects integer"));
-                };
-                let a64 = solver.bv_extract(&a, 63, 0);
-                let b64 = solver.bv_extract(&b, 63, 0);
-                let prod64 = solver.bv_mul(&a64, &b64);
-                Ok(ContractTerm::Int {
-                    bv: solver.bv_zero_extend(&prod64, MATH_WIDTH - 64),
-                    orig_width: 64,
-                    orig_signed: false,
-                })
-            }
-            ("old", 1) => {
-                let mut old_vars = vars.clone();
-                for (k, v) in vars {
-                    if let Some(stripped) = k.strip_prefix("old::") {
-                        old_vars.insert(String::from(stripped), v.clone());
-                    }
-                }
-                lower_spec_expr(solver, &args[0], &old_vars)
-            }
-            ("index", 2) => {
-                let SpecExpr::Var(base) = &args[0] else {
-                    return Err(String::from("index() requires array variable"));
-                };
-                let ContractTerm::Int { bv: idx_bv, .. } = lower_spec_expr(solver, &args[1], vars)?
-                else {
-                    return Err(String::from("index() subscript must be integer"));
-                };
-                let mut elems: Vec<(usize, &ContractTerm)> = Vec::new();
-                for k in 0..MAX_ARRAY_LEN {
-                    if let Some(v) = vars.get(&format!("{base}[{k}]")) {
-                        elems.push((k, v));
-                    } else {
-                        break;
-                    }
-                }
-                if elems.is_empty() {
-                    return Err(format!("unknown spec array '{base}'"));
-                }
-                match elems[0].1 {
-                    ContractTerm::Int {
-                        bv: first_bv,
-                        orig_width,
-                        orig_signed,
-                    } => {
-                        let mut acc = first_bv.clone();
-                        for (k, term) in elems.into_iter().skip(1) {
-                            let ContractTerm::Int { bv: ebv, .. } = term else {
-                                return Err(String::from("mixed element types in spec array"));
-                            };
-                            let k_bv = solver.bv_const(k as u128, MATH_WIDTH);
-                            let eq = solver.bv_eq(&idx_bv, &k_bv);
-                            acc = solver.bv_ite(eq, ebv, &acc);
-                        }
-                        Ok(ContractTerm::Int {
-                            bv: acc,
-                            orig_width: *orig_width,
-                            orig_signed: *orig_signed,
-                        })
-                    }
-                    ContractTerm::Bool(first_b) => {
-                        let mut acc = *first_b;
-                        for (k, term) in elems.into_iter().skip(1) {
-                            let ContractTerm::Bool(eb) = term else {
-                                return Err(String::from("mixed element types in spec array"));
-                            };
-                            let k_bv = solver.bv_const(k as u128, MATH_WIDTH);
-                            let eq = solver.bv_eq(&idx_bv, &k_bv);
-                            acc = solver.mux(eq, *eb, acc);
-                        }
-                        Ok(ContractTerm::Bool(acc))
-                    }
-                }
-            }
-            ("len", 1) => {
-                let SpecExpr::Var(base) = &args[0] else {
-                    return Err(String::from("len() requires array variable"));
-                };
-                let mut count = 0usize;
-                while vars.contains_key(&format!("{base}[{count}]")) {
-                    count += 1;
-                }
-                if count > 0 {
-                    Ok(ContractTerm::Int {
-                        bv: solver.bv_const(count as u128, MATH_WIDTH),
-                        orig_width: MATH_WIDTH,
-                        orig_signed: false,
-                    })
-                } else {
-                    Err(format!("unknown array length for '{base}'"))
-                }
-            }
-            _ => Err(format!("unsupported contract function '{name}'")),
-        },
     }
 }
 
@@ -1267,13 +924,15 @@ fn parse_closure_functions(
 ) -> Result<BTreeMap<String, SourceFnDef>, String> {
     let mut all_fns = BTreeMap::new();
     let mut all_enums = BTreeMap::new();
+    let mut all_structs = BTreeMap::new();
     let entry_canon = std::fs::canonicalize(entry_file).ok();
 
     let stripped = strip_for_lang(src_text, lang);
-    let toks = lex_code(&stripped, lang)?;
+    let (toks, tok_lines) = lex_code(&stripped, lang)?;
     all_enums.extend(parser::collect_module_enums(&toks, lang));
+    all_structs.extend(parser::collect_module_structs(&toks, lang));
 
-    let mut sib_lexed: Vec<(String, Vec<Tok>)> = Vec::new();
+    let mut sib_lexed: Vec<(String, Vec<Tok>, Vec<u32>)> = Vec::new();
     if entry_file.is_file() {
         if let Ok(closure) = crate::freshness::discover_source_closure(entry_file) {
             for f in closure {
@@ -1283,22 +942,29 @@ fn parse_closure_functions(
                 }
                 if let Ok(sib_text) = std::fs::read_to_string(&f) {
                     let sib_stripped = strip_for_lang(&sib_text, lang);
-                    if let Ok(sib_toks) = lex_code(&sib_stripped, lang) {
+                    if let Ok((sib_toks, sib_lines)) = lex_code(&sib_stripped, lang) {
                         all_enums.extend(parser::collect_module_enums(&sib_toks, lang));
+                        all_structs.extend(parser::collect_module_structs(&sib_toks, lang));
                         let stem = f
                             .file_stem()
                             .and_then(|s| s.to_str())
                             .unwrap_or("")
                             .to_string();
-                        sib_lexed.push((stem, sib_toks));
+                        sib_lexed.push((stem, sib_toks, sib_lines));
                     }
                 }
             }
         }
     }
 
-    for (stem, sib_toks) in &sib_lexed {
-        let mut sib_parser = Parser::new_with_enums(sib_toks, lang, all_enums.clone());
+    for (stem, sib_toks, sib_lines) in &sib_lexed {
+        let mut sib_parser = Parser::new_with_context(
+            sib_toks,
+            sib_lines,
+            lang,
+            all_enums.clone(),
+            all_structs.clone(),
+        );
         if let Ok(sib_fns) = sib_parser.parse_module_functions() {
             for (fname, def) in sib_fns {
                 if !stem.is_empty() {
@@ -1310,7 +976,7 @@ fn parse_closure_functions(
         }
     }
 
-    let mut parser = Parser::new_with_enums(&toks, lang, all_enums);
+    let mut parser = Parser::new_with_context(&toks, &tok_lines, lang, all_enums, all_structs);
     let entry_fns = parser.parse_module_functions()?;
     for (k, v) in entry_fns {
         all_fns.insert(k, v);
@@ -1390,7 +1056,11 @@ fn sexpr_to_spec_str(expr: &SExpr, params: &[String]) -> Option<String> {
 }
 
 fn stmts_to_ensures_hint(stmts: &[Stmt], params: &[String]) -> Option<String> {
-    match stmts {
+    let clean: Vec<&Stmt> = stmts
+        .iter()
+        .filter(|s| !matches!(s, Stmt::Line(_) | Stmt::Noop))
+        .collect();
+    match clean.as_slice() {
         [Stmt::Return(e)] | [Stmt::TailExpr(e)] => match e {
             SExpr::Ternary {
                 cond,
@@ -1448,9 +1118,10 @@ fn stmts_to_ensures_hint(stmts: &[Stmt], params: &[String]) -> Option<String> {
         }, rest @ ..]
             if else_body.is_empty() && !rest.is_empty() =>
         {
+            let rest_owned: Vec<Stmt> = rest.iter().map(|s| (*s).clone()).collect();
             let c = sexpr_to_spec_str(cond, params)?;
             let t = stmts_to_ensures_hint(then_body, params)?;
-            let el = stmts_to_ensures_hint(rest, params)?;
+            let el = stmts_to_ensures_hint(&rest_owned, params)?;
             Some(format!("(({c}) ==> ({t})) && ((!({c})) ==> ({el}))"))
         }
         _ => None,
@@ -1516,6 +1187,18 @@ fn scan_stmt_features(
                 scan_expr(base, uses_loops, uses_div, uses_sub);
                 scan_expr(index, uses_loops, uses_div, uses_sub);
             }
+            SExpr::Subslice {
+                base, start, end, ..
+            } => {
+                scan_expr(base, uses_loops, uses_div, uses_sub);
+                if let Some(s) = start {
+                    scan_expr(s, uses_loops, uses_div, uses_sub);
+                }
+                if let Some(e) = end {
+                    scan_expr(e, uses_loops, uses_div, uses_sub);
+                }
+            }
+            SExpr::ExplicitTrap(_) => {}
             SExpr::Match {
                 scrutinee,
                 arms,
@@ -1552,6 +1235,10 @@ fn scan_stmt_features(
                 scan_expr(cond, uses_loops, uses_div, uses_sub);
                 scan_stmt_features(body, uses_loops, uses_div, uses_sub);
             }
+            Stmt::Loop { body } => {
+                *uses_loops = true;
+                scan_stmt_features(body, uses_loops, uses_div, uses_sub);
+            }
             Stmt::ForRange {
                 start,
                 end,
@@ -1565,6 +1252,11 @@ fn scan_stmt_features(
                 if let Some(st) = step {
                     scan_expr(st, uses_loops, uses_div, uses_sub);
                 }
+                scan_stmt_features(body, uses_loops, uses_div, uses_sub);
+            }
+            Stmt::ForEach { iter, body, .. } => {
+                *uses_loops = true;
+                scan_expr(iter, uses_loops, uses_div, uses_sub);
                 scan_stmt_features(body, uses_loops, uses_div, uses_sub);
             }
             Stmt::If {
@@ -1587,10 +1279,13 @@ fn scan_stmt_features(
                 scan_stmt_features(else_body, uses_loops, uses_div, uses_sub);
             }
             Stmt::Let { init, .. }
+            | Stmt::LetTuple { init, .. }
             | Stmt::Return(init)
             | Stmt::TailExpr(init)
             | Stmt::Expr(init)
-            | Stmt::Assert(init) => {
+            | Stmt::Assert(init)
+            | Stmt::LoopInvariant(init)
+            | Stmt::LoopDecreases(init) => {
                 scan_expr(init, uses_loops, uses_div, uses_sub);
             }
             Stmt::Assign { op, rhs, .. } => {
@@ -1609,13 +1304,13 @@ fn scan_stmt_features(
                 }
                 scan_expr(rhs, uses_loops, uses_div, uses_sub);
             }
-            Stmt::Noop => {}
+            Stmt::Line(_) | Stmt::Break | Stmt::Continue | Stmt::Noop => {}
         }
     }
 }
 
 /// Inspect all top-level pure functions in `src_text` (preserving ABI parameter order,
-/// inferred types, and candidate exact `ensures` hints) for `spec_infer`.
+/// inferred types, and candidate exact `ensures` hints) for `spec_infer` and `bug_hunt`.
 pub(crate) fn inspect_source_functions(
     src_text: &str,
     lang_str: &str,
@@ -1623,8 +1318,8 @@ pub(crate) fn inspect_source_functions(
     let lang =
         SourceLang::parse(lang_str).ok_or_else(|| format!("unsupported language '{lang_str}'"))?;
     let stripped = strip_for_lang(src_text, lang);
-    let toks = lex_code(&stripped, lang)?;
-    let mut parser = Parser::new(&toks, lang);
+    let (toks, tok_lines) = lex_code(&stripped, lang)?;
+    let mut parser = Parser::new(&toks, &tok_lines, lang);
     let fns = parser.parse_module_functions()?;
     let default_ty = match lang {
         SourceLang::Python | SourceLang::TypeScript => "int",
@@ -1638,17 +1333,21 @@ pub(crate) fn inspect_source_functions(
         let params: Vec<(String, String)> = def
             .params
             .iter()
-            .map(|(n, ty)| {
-                (
-                    n.clone(),
-                    ty.map_or(default_ty, SymType::to_spec_str).to_string(),
-                )
+            .enumerate()
+            .map(|(idx, (n, ty))| {
+                let spec_s = def
+                    .param_specs
+                    .get(idx)
+                    .and_then(|s| s.clone())
+                    .unwrap_or_else(|| ty.map_or(default_ty, SymType::to_spec_str).to_string());
+                (n.clone(), spec_s)
             })
             .collect();
-        let return_type = def
-            .ret_type
-            .map_or(default_ty, SymType::to_spec_str)
-            .to_string();
+        let return_type = def.ret_spec.clone().unwrap_or_else(|| {
+            def.ret_type
+                .map_or(default_ty, SymType::to_spec_str)
+                .to_string()
+        });
         let exact_ensures_hint = stmts_to_ensures_hint(&def.body, &param_names);
         let mut uses_loops = false;
         let mut uses_div_or_mod = false;
@@ -1695,14 +1394,14 @@ fn alloc_param_symval(
             let bv = solver.bv_var(var_name, ty.width);
             if ty.safe_int53 {
                 let max53: i128 = (1i128 << 53) - 1;
-                let hi = solver.bv_const(max53 as u128, MATH_WIDTH);
-                let lo = solver.bv_const((-max53) as u128, MATH_WIDTH);
+                let hi = solver.bv_const_i128(max53, MATH_WIDTH);
+                let lo = solver.bv_const_i128(-max53, MATH_WIDTH);
                 let le_hi = solver.bv_sle(&bv, &hi);
                 let ge_lo = solver.bv_sle(&lo, &bv);
                 extra_preconds.push(solver.and(le_hi, ge_lo));
             } else if ty.math_unbounded {
-                let max64 = solver.bv_const(i64::MAX as u128, MATH_WIDTH);
-                let min64 = solver.bv_const((i64::MIN as i128) as u128, MATH_WIDTH);
+                let max64 = solver.bv_const_i128(i128::from(i64::MAX), MATH_WIDTH);
+                let min64 = solver.bv_const_i128(i128::from(i64::MIN), MATH_WIDTH);
                 let le_hi = solver.bv_sle(&bv, &max64);
                 let ge_lo = solver.bv_sle(&min64, &bv);
                 extra_preconds.push(solver.and(le_hi, ge_lo));
@@ -1741,6 +1440,40 @@ fn alloc_param_symval(
                 )?);
             }
             Ok(SymVal::Array(elems))
+        }
+        Some(CompositeType::BoundedSlice { elem, max_len, .. }) => {
+            let len_ty = match lang {
+                SourceLang::Python | SourceLang::TypeScript => SymType::MATH_INT,
+                _ => SymType::fixed(64, false),
+            };
+            let len_name = format!("{spec_name}.len");
+            let len_bv = solver.bv_var(&len_name, len_ty.width);
+            let max_bv = solver.bv_const(max_len as u128, len_ty.width);
+            let le_max = if len_ty.signed {
+                let zero = solver.bv_const(0, len_ty.width);
+                let ge0 = solver.bv_sle(&zero, &len_bv);
+                let le = solver.bv_sle(&len_bv, &max_bv);
+                solver.and(ge0, le)
+            } else {
+                solver.bv_ule(&len_bv, &max_bv)
+            };
+            extra_preconds.push(le_max);
+            param_meta.push((len_name, len_ty));
+
+            let mut elems = Vec::with_capacity(max_len);
+            for k in 0..max_len {
+                let ename = format!("{spec_name}[{k}]");
+                elems.push(alloc_param_symval(
+                    solver,
+                    &ename,
+                    None,
+                    &elem,
+                    lang,
+                    extra_preconds,
+                    param_meta,
+                )?);
+            }
+            Ok(SymVal::Slice { elems, len_bv })
         }
         Some(CompositeType::Struct { fields, .. }) => {
             let mut map = BTreeMap::new();
@@ -1998,25 +1731,33 @@ pub fn verify_source_function_qfbv(
     let mut env = ExecEnv {
         vars: init_vars,
         has_returned: LIT_FALSE,
+        has_broken: LIT_FALSE,
+        has_continued: LIT_FALSE,
         ret_val: None,
     };
 
     let unwind = (ctx.unwind as usize).clamp(1, MAX_SOURCE_UNROLL);
-    let (safety_fail, safety_reason, unwind_fail, envelope_overflow) = {
+    let (safety_fail, safety_sites, unwind_fail, envelope_overflow) = {
         let mut exec = SymExec {
             solver: &mut solver,
             lang,
             fns: &fns,
+            callee_contracts: &ctx.callee_contracts,
+            root_fn: &ctx.function_name,
+            active_calls: vec![ctx.function_name.clone()],
+            summary_counter: 0,
+            havoc_counter: 0,
             unwind,
+            cur_line: target_fn.start_line.max(1),
             safety_fail: LIT_FALSE,
-            safety_reason: None,
+            safety_sites: Vec::new(),
             unwind_fail: LIT_FALSE,
             envelope_overflow: LIT_FALSE,
         };
         exec.exec_stmts(&target_fn.body, &mut env, LIT_TRUE, ret_ty, 0)?;
         (
             exec.safety_fail,
-            exec.safety_reason,
+            exec.safety_sites,
             exec.unwind_fail,
             exec.envelope_overflow,
         )
@@ -2043,11 +1784,13 @@ pub fn verify_source_function_qfbv(
 
     let req_ast = parse_predicate(&ctx.contract.requires_expr)?;
     let ens_ast = parse_predicate(&ctx.contract.ensures_expr)?;
-    let ContractTerm::Bool(req_lit) = lower_spec_expr(&mut solver, &req_ast, &pre_contract_vars)?
+    let ContractBvTerm::Bool(req_lit) =
+        lower_contract_expr_dyn(&mut solver, &req_ast, &pre_contract_vars)?
     else {
         return Err(String::from("requires must be boolean"));
     };
-    let ContractTerm::Bool(ens_lit) = lower_spec_expr(&mut solver, &ens_ast, &post_contract_vars)?
+    let ContractBvTerm::Bool(ens_lit) =
+        lower_contract_expr_dyn(&mut solver, &ens_ast, &post_contract_vars)?
     else {
         return Err(String::from("ensures must be boolean"));
     };
@@ -2158,23 +1901,41 @@ pub fn verify_source_function_qfbv(
                 }
             }
 
-            let property_violated = if eval_lit(unwind_fail) {
-                format!(
-                    "loop unwinding bound ({unwind}) exceeded for `{}`",
-                    ctx.function_name
+            let (property_violated, fail_line) = if eval_lit(unwind_fail) {
+                (
+                    format!(
+                        "loop unwinding bound ({unwind}) exceeded for `{}`",
+                        ctx.function_name
+                    ),
+                    target_fn.start_line.max(1) as usize,
                 )
             } else if eval_lit(safety_fail) {
-                safety_reason
-                    .unwrap_or_else(|| String::from("arithmetic / division safety violated"))
+                if let Some(site) = safety_sites.iter().find(|s| eval_lit(s.cond)) {
+                    (
+                        format!("[{}] {}", site.bug_class, site.reason),
+                        site.line.max(1) as usize,
+                    )
+                } else {
+                    (
+                        String::from("arithmetic / division safety violated"),
+                        target_fn.start_line.max(1) as usize,
+                    )
+                }
             } else if eval_lit(missing_ret) {
-                format!(
-                    "function `{}` may exit without returning a value",
-                    ctx.function_name
+                (
+                    format!(
+                        "function `{}` may exit without returning a value",
+                        ctx.function_name
+                    ),
+                    target_fn.start_line.max(1) as usize,
                 )
             } else {
-                format!(
-                    "postcondition ensures `{}` violated",
-                    ctx.contract.ensures_expr
+                (
+                    format!(
+                        "postcondition ensures `{}` violated",
+                        ctx.contract.ensures_expr
+                    ),
+                    target_fn.start_line.max(1) as usize,
                 )
             };
 
@@ -2193,11 +1954,11 @@ pub fn verify_source_function_qfbv(
                 counterexamples: vec![CounterexampleRecord {
                     function: ctx.function_name.clone(),
                     file: src_label,
-                    line: 1,
+                    line: fail_line,
                     property_violated: property_violated.clone(),
                     inputs: inputs.clone(),
                     trace_summary: format!(
-                        "cellproof-source-qfbv counterexample for {}: {property_violated} inputs={inputs:?}",
+                        "cellproof-source-qfbv counterexample for {} (line {fail_line}): {property_violated} inputs={inputs:?}",
                         ctx.function_name
                     ),
                 }],
@@ -2206,10 +1967,246 @@ pub fn verify_source_function_qfbv(
                 verifier_version: String::from(env!("CARGO_PKG_VERSION")),
                 artifact_path: None,
                 artifact_sha256: None,
-                raw_output: format!("COUNTEREXAMPLE: {property_violated} inputs={inputs:?}"),
+                raw_output: format!("COUNTEREXAMPLE: {property_violated} (line {fail_line}) inputs={inputs:?}"),
                 weak_spec_warning,
             })
         }
         SatOutcome::Unknown(reason) => Err(format!("cellproof-source-qfbv inconclusive: {reason}")),
+    }
+}
+
+/// Result of a Zero-Spec safety hunt on a single function (`cellproof hunt`).
+#[derive(Clone, Debug)]
+pub(crate) enum HuntSafetyOutcome {
+    VerifiedSafe {
+        original_clauses: usize,
+        derived_clauses: usize,
+    },
+    BugFound {
+        line: usize,
+        bug_class: String,
+        message: String,
+        inputs: BTreeMap<String, String>,
+    },
+    UnwindInconclusive {
+        detail: String,
+    },
+}
+
+/// Zero-Spec symbolic safety check on a single function: proves absence of panics, arithmetic
+/// overflow, div-by-zero, shift UB, slice/array OOB, unwrap-on-None/Err, and assertion failures
+/// across all inputs (with independent RUP check), OR returns a concrete crashing counterexample
+/// pinned to the exact source line.
+pub(crate) fn hunt_function_safety_qfbv(
+    entry_file: &std::path::Path,
+    src_text: &str,
+    lang_str: &str,
+    fn_name: &str,
+    unwind_limit: u32,
+    timeout_ms: u32,
+) -> Result<HuntSafetyOutcome, String> {
+    let lang = SourceLang::parse(lang_str)
+        .ok_or_else(|| format!("unsupported source_qfbv language '{lang_str}'"))?;
+    let fns = parse_closure_functions(entry_file, src_text, lang)?;
+    let target_fn = fns
+        .get(fn_name)
+        .ok_or_else(|| format!("function '{fn_name}' not found"))?;
+    let default_ty = match lang {
+        SourceLang::Python | SourceLang::TypeScript => "int",
+        SourceLang::C | SourceLang::Cpp => "i32",
+        SourceLang::Rust | SourceLang::Zig => "u64",
+    };
+
+    let mut solver = BvSolver::new();
+    let mut init_vars = BTreeMap::new();
+    let mut param_meta: Vec<(String, SymType)> = Vec::new();
+    let mut extra_preconds: Vec<i32> = Vec::new();
+
+    for (idx, (pname, pty_opt)) in target_fn.params.iter().enumerate() {
+        let spec_str = target_fn
+            .param_specs
+            .get(idx)
+            .and_then(|s| s.clone())
+            .unwrap_or_else(|| pty_opt.map_or(default_ty, SymType::to_spec_str).to_string());
+        let sym_val = alloc_param_symval(
+            &mut solver,
+            pname,
+            *pty_opt,
+            &spec_str,
+            lang,
+            &mut extra_preconds,
+            &mut param_meta,
+        )?;
+        init_vars.insert(pname.clone(), sym_val);
+    }
+
+    let mut env = ExecEnv {
+        vars: init_vars,
+        has_returned: LIT_FALSE,
+        has_broken: LIT_FALSE,
+        has_continued: LIT_FALSE,
+        ret_val: None,
+    };
+
+    let empty_callees = BTreeMap::new();
+    let unwind = (unwind_limit as usize).clamp(1, MAX_SOURCE_UNROLL);
+    let (safety_fail, safety_sites, unwind_fail, envelope_overflow) = {
+        let mut exec = SymExec {
+            solver: &mut solver,
+            lang,
+            fns: &fns,
+            callee_contracts: &empty_callees,
+            root_fn: fn_name,
+            active_calls: vec![String::from(fn_name)],
+            summary_counter: 0,
+            havoc_counter: 0,
+            unwind,
+            cur_line: target_fn.start_line.max(1),
+            safety_fail: LIT_FALSE,
+            safety_sites: Vec::new(),
+            unwind_fail: LIT_FALSE,
+            envelope_overflow: LIT_FALSE,
+        };
+        exec.exec_stmts(&target_fn.body, &mut env, LIT_TRUE, target_fn.ret_type, 0)?;
+        (
+            exec.safety_fail,
+            exec.safety_sites,
+            exec.unwind_fail,
+            exec.envelope_overflow,
+        )
+    };
+
+    for ep in extra_preconds {
+        solver.assert_true(ep);
+    }
+
+    // Stage 1: Check strictly for a genuine reachable safety bug (`safety_fail`).
+    if safety_fail != LIT_FALSE {
+        match solver.solve_with_assumptions(
+            &[safety_fail],
+            DEFAULT_MAX_CONFLICTS,
+            timeout_ms.min(8_000),
+            None,
+        ) {
+            SatOutcome::Sat(model) => {
+                let eval_lit = |lit: i32| -> bool {
+                    if lit == LIT_TRUE {
+                        return true;
+                    }
+                    if lit == LIT_FALSE {
+                        return false;
+                    }
+                    let var = (lit.unsigned_abs() - 1) as usize;
+                    let v = model.get(var).copied().unwrap_or(false);
+                    if lit < 0 {
+                        !v
+                    } else {
+                        v
+                    }
+                };
+                let mut inputs = BTreeMap::new();
+                for (name, ty) in &param_meta {
+                    if ty.is_bool {
+                        let v = solver.model_u128(&model, name).unwrap_or(0) != 0;
+                        inputs.insert(name.clone(), v.to_string());
+                    } else if ty.signed {
+                        let v = solver.model_i128(&model, name, true).unwrap_or(0);
+                        inputs.insert(name.clone(), v.to_string());
+                    } else {
+                        let v = solver.model_u128(&model, name).unwrap_or(0);
+                        inputs.insert(name.clone(), v.to_string());
+                    }
+                }
+                let (line, bug_class, message) =
+                    if let Some(site) = safety_sites.iter().find(|s| eval_lit(s.cond)) {
+                        (
+                            site.line.max(1) as usize,
+                            String::from(site.bug_class),
+                            site.reason.clone(),
+                        )
+                    } else {
+                        (
+                            target_fn.start_line.max(1) as usize,
+                            String::from("SafetyViolation"),
+                            String::from("runtime safety / UB property violated"),
+                        )
+                    };
+                return Ok(HuntSafetyOutcome::BugFound {
+                    line,
+                    bug_class,
+                    message,
+                    inputs,
+                });
+            }
+            SatOutcome::Unsat => {
+                let rup = solver
+                    .verify_last_unsat_rup()
+                    .map_err(|e| format!("RUP check failed during bug hunt: {e}"))?;
+                // Stage 2: Check whether loops / 132-bit envelope were bounded cleanly.
+                let incomplete = solver.or(unwind_fail, envelope_overflow);
+                if incomplete == LIT_FALSE {
+                    return Ok(HuntSafetyOutcome::VerifiedSafe {
+                        original_clauses: rup.original_clause_count,
+                        derived_clauses: rup.derived_clause_count,
+                    });
+                }
+                match solver.solve_with_assumptions(
+                    &[incomplete],
+                    DEFAULT_MAX_CONFLICTS,
+                    timeout_ms.min(4_000),
+                    None,
+                ) {
+                    SatOutcome::Unsat => {
+                        let rup2 = solver
+                            .verify_last_unsat_rup()
+                            .map_err(|e| format!("RUP unwind check failed: {e}"))?;
+                        return Ok(HuntSafetyOutcome::VerifiedSafe {
+                            original_clauses: rup2.original_clause_count,
+                            derived_clauses: rup2.derived_clause_count,
+                        });
+                    }
+                    _ => {
+                        return Ok(HuntSafetyOutcome::UnwindInconclusive {
+                            detail: format!(
+                                "no safety bug found within unwind={unwind}, but unbounded loop or 132-bit math envelope exceeded"
+                            ),
+                        });
+                    }
+                }
+            }
+            SatOutcome::Unknown(r) => {
+                return Ok(HuntSafetyOutcome::UnwindInconclusive {
+                    detail: format!("solver inconclusive ({r})"),
+                });
+            }
+        }
+    }
+
+    // No safety sites could even fire structurally; verify unwind/envelope cleanliness.
+    let incomplete = solver.or(unwind_fail, envelope_overflow);
+    if incomplete == LIT_FALSE {
+        return Ok(HuntSafetyOutcome::VerifiedSafe {
+            original_clauses: 0,
+            derived_clauses: 0,
+        });
+    }
+    match solver.solve_with_assumptions(
+        &[incomplete],
+        DEFAULT_MAX_CONFLICTS,
+        timeout_ms.min(4_000),
+        None,
+    ) {
+        SatOutcome::Unsat => {
+            let rup = solver
+                .verify_last_unsat_rup()
+                .map_err(|e| format!("RUP check failed: {e}"))?;
+            Ok(HuntSafetyOutcome::VerifiedSafe {
+                original_clauses: rup.original_clause_count,
+                derived_clauses: rup.derived_clause_count,
+            })
+        }
+        _ => Ok(HuntSafetyOutcome::UnwindInconclusive {
+            detail: format!("no safety bug found within unwind={unwind}, loop bound exceeded"),
+        }),
     }
 }

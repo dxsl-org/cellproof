@@ -312,36 +312,43 @@ impl VerifierAdapter for EsbmcAdapter {
         let unwind_str = ctx.unwind.max(1).to_string();
         let entry_str = ctx.entry_file.to_string_lossy().into_owned();
         let _harness_tmp;
-        let (target_file, target_fn, include_parent) =
-            if let Some(harness_code) = synthesize_esbmc_harness(ctx, &src_text, lang) {
-                match tempfile::tempdir() {
-                    Ok(tmp) => {
-                        let ext = if lang == "cpp" { "cpp" } else { "c" };
-                        let hp = tmp.path().join(format!("esbmc_spec_harness.{ext}"));
-                        if std::fs::write(&hp, &harness_code).is_ok() {
-                            let hp_str = hp.to_string_lossy().into_owned();
-                            _harness_tmp = Some(tmp);
-                            (
-                                hp_str,
-                                String::from("__cellproof_esbmc_spec_harness"),
-                                ctx.entry_file
-                                    .parent()
-                                    .map(|p| p.to_string_lossy().into_owned()),
-                            )
-                        } else {
-                            _harness_tmp = None;
-                            (entry_str.clone(), ctx.function_name.clone(), None)
-                        }
-                    }
-                    Err(_) => {
-                        _harness_tmp = None;
-                        (entry_str.clone(), ctx.function_name.clone(), None)
-                    }
-                }
+        let (target_file, target_fn, include_parent) = if has_nontrivial_contract(ctx) {
+            let synth = synthesize_esbmc_harness(ctx, &src_text, lang).and_then(|harness_code| {
+                let tmp = tempfile::tempdir().ok()?;
+                let ext = if lang == "cpp" { "cpp" } else { "c" };
+                let hp = tmp.path().join(format!("esbmc_spec_harness.{ext}"));
+                std::fs::write(&hp, &harness_code).ok()?;
+                Some((tmp, hp.to_string_lossy().into_owned()))
+            });
+            if let Some((tmp, hp_str)) = synth {
+                _harness_tmp = Some(tmp);
+                (
+                    hp_str,
+                    String::from("__cellproof_esbmc_spec_harness"),
+                    ctx.entry_file
+                        .parent()
+                        .map(|p| p.to_string_lossy().into_owned()),
+                )
             } else {
-                _harness_tmp = None;
-                (entry_str.clone(), ctx.function_name.clone(), None)
-            };
+                if let Ok(res) = crate::source_qfbv::verify_source_function_qfbv(
+                    &src_text,
+                    lang,
+                    ctx,
+                    &vac,
+                    weak_warning.clone(),
+                ) {
+                    return res;
+                }
+                return AdapterVerifyResult::blocked(
+                    AdapterStatus::SubsetRefused,
+                    "esbmc",
+                    "cannot synthesize ESBMC contract harness for nontrivial .spec.toml contract and source_qfbv fallback refused",
+                );
+            }
+        } else {
+            _harness_tmp = None;
+            (entry_str.clone(), ctx.function_name.clone(), None)
+        };
 
         let mut args = vec![target_file];
         if let Some(inc_dir) = include_parent {
@@ -492,6 +499,7 @@ mod tests {
             v4_auto: false,
             x86_lean_pkg_dir: None,
             binary_artifact: None,
+            callee_contracts: BTreeMap::new(),
             limits: RunnerLimits::default(),
         };
 

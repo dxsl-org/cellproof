@@ -51,7 +51,9 @@ pub fn check_receipt_target(
 
     // Check signed 192B `CPRF` v2 Proof-Carrying Executable attestation first
     if let Some(raw_v2) = extract_binary_pce_v2(&raw_bytes) {
-        if let Some(pk_path) = pubkey {
+        let default_pk = root.join(".cellproof/maintainer.pub");
+        let effective_pk = pubkey.or_else(|| default_pk.is_file().then_some(default_pk.as_path()));
+        if let Some(pk_path) = effective_pk {
             let pks = read_trusted_pubkeys(pk_path)?;
             let revoked = read_revoked_pubkeys(None, Some(pk_path), root)?;
             let note = verify_pce_at_exec_with_revocation(
@@ -78,6 +80,11 @@ pub fn check_receipt_target(
                 "receipt_sha256": hex_encode(&note.receipt_sha256),
                 "spec_sha256_prefix": hex_encode(&note.spec_sha256_prefix),
             }));
+        }
+        if lock.is_some() {
+            return Err(String::from(
+                "MissingPubKey: cannot verify CPRF v2 PCE binary against spec.lock without --pubkey or .cellproof/maintainer.pub",
+            ));
         }
         let note = PceNoteV2::unpack(&raw_v2).map_err(|e| e.to_string())?;
         if note.assurance_level == "PartialVerified" && !allow_partial {

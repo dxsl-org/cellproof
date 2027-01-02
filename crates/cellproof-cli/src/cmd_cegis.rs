@@ -6,15 +6,17 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use cellproof_core::binary::{looks_like_binary, TargetTriple};
+use cellproof_core::subsets::extract_function_param_order;
 use cellproof_core::vacuity_ast::ContractSpec;
 use cellproof_engine::cegis::{
     diagnose_for_cegis, run_cegis_loop, CegisDiagnoseOpts, CegisFailureClass, CegisFeedbackPacket,
     CegisLoopOpts, CommandCegisSynthesizer, RunnerBoundSynthesizer,
 };
+use cellproof_engine::compiler::FunctionVerifyTarget;
 use cellproof_engine::runner::local::LocalSandboxedRunner;
 use cellproof_engine::runner::{CommandRunner, RunnerLimits};
 
-use crate::cmd_lock::verify_lock_file;
+use crate::cmd_lock::enforce_workspace_lock_policy;
 use crate::cmd_scan::infer_language;
 use crate::cmd_verify::load_spec_toml;
 
@@ -62,9 +64,14 @@ pub fn execute_cegis_diagnose_with_runner_in_root(
     opts: &CegisDiagnoseCliOpts,
     root: &Path,
 ) -> Result<CegisFeedbackPacket, String> {
-    if let Some(lock_path) = &opts.lock {
-        verify_lock_file(lock_path, opts.pubkey.as_deref(), None, root)?;
-    }
+    enforce_workspace_lock_policy(
+        root,
+        opts.lock.as_deref(),
+        opts.pubkey.as_deref(),
+        None,
+        None,
+        &[opts.spec.as_path()],
+    )?;
     let spec_doc = load_spec_toml(&opts.spec)?;
     let entry_is_bin = std::fs::read(&opts.entry)
         .map(|b| looks_like_binary(&b))
@@ -72,7 +79,7 @@ pub fn execute_cegis_diagnose_with_runner_in_root(
     let lang = opts
         .lang
         .clone()
-        .or(spec_doc.language)
+        .or_else(|| spec_doc.language.clone())
         .or_else(|| {
             if entry_is_bin {
                 Some(String::from("binary"))
@@ -86,18 +93,43 @@ pub fn execute_cegis_diagnose_with_runner_in_root(
                 opts.entry.display()
             )
         })?;
-    let fn_name = opts
-        .function
-        .clone()
-        .or(spec_doc.function)
-        .or(spec_doc.target)
-        .unwrap_or_else(|| String::from("main"));
+    let mut resolved = spec_doc.resolved_functions(opts.function.as_deref())?;
+    let src_text_opt = (!entry_is_bin && opts.entry.is_file())
+        .then(|| std::fs::read_to_string(&opts.entry).ok())
+        .flatten();
+    let resolve_po = |f_name: &str, spec_po: Vec<String>| -> Vec<String> {
+        if let Some(src) = &src_text_opt {
+            let extracted = extract_function_param_order(src, &lang, f_name);
+            if !extracted.is_empty() {
+                return extracted;
+            }
+        }
+        spec_po
+    };
+    let first = resolved.remove(0);
+    let first_po = resolve_po(&first.function, first.param_order);
+    let extra_contracts: Vec<FunctionVerifyTarget> = resolved
+        .into_iter()
+        .map(|f| {
+            let po = resolve_po(&f.function, f.param_order);
+            FunctionVerifyTarget {
+                contract: ContractSpec {
+                    function: f.function,
+                    params: f.params,
+                    requires_expr: f.requires,
+                    ensures_expr: f.ensures,
+                },
+                param_order: po,
+                return_type: f.return_type,
+            }
+        })
+        .collect();
 
     let contract = ContractSpec {
-        function: fn_name,
-        params: spec_doc.params,
-        requires_expr: spec_doc.requires,
-        ensures_expr: spec_doc.ensures,
+        function: first.function,
+        params: first.params,
+        requires_expr: first.requires,
+        ensures_expr: first.ensures,
     };
 
     Ok(diagnose_for_cegis(
@@ -107,8 +139,9 @@ pub fn execute_cegis_diagnose_with_runner_in_root(
             spec_path: opts.spec.clone(),
             language: lang,
             contract,
-            param_order: spec_doc.param_order,
-            return_type: spec_doc.return_type,
+            param_order: first_po,
+            return_type: first.return_type,
+            extra_contracts,
             binary_path: opts.binary.clone(),
             strict_spec: opts.strict_spec,
             iteration: opts.iteration,
@@ -165,11 +198,16 @@ pub fn run_cegis_diagnose(opts: CegisDiagnoseCliOpts) -> ExitCode {
 }
 
 pub fn run_cegis_run(opts: CegisRunCliOpts) -> ExitCode {
-    if let Some(lock_path) = &opts.lock {
-        if let Err(e) = verify_lock_file(lock_path, opts.pubkey.as_deref(), None, Path::new(".")) {
-            eprintln!("cellproof cegis run: {e}");
-            return ExitCode::from(1);
-        }
+    if let Err(e) = enforce_workspace_lock_policy(
+        Path::new("."),
+        opts.lock.as_deref(),
+        opts.pubkey.as_deref(),
+        None,
+        None,
+        &[opts.spec.as_path()],
+    ) {
+        eprintln!("cellproof cegis run: {e}");
+        return ExitCode::from(1);
     }
     let spec_doc = match load_spec_toml(&opts.spec) {
         Ok(d) => d,
@@ -181,7 +219,7 @@ pub fn run_cegis_run(opts: CegisRunCliOpts) -> ExitCode {
     let lang = match opts
         .lang
         .clone()
-        .or(spec_doc.language)
+        .or_else(|| spec_doc.language.clone())
         .or_else(|| infer_language(&opts.entry).map(String::from))
     {
         Some(l) => l,
@@ -193,12 +231,49 @@ pub fn run_cegis_run(opts: CegisRunCliOpts) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let fn_name = opts
-        .function
-        .clone()
-        .or(spec_doc.function)
-        .or(spec_doc.target)
-        .unwrap_or_else(|| String::from("main"));
+    let mut resolved = match spec_doc.resolved_functions(opts.function.as_deref()) {
+        Ok(f) if !f.is_empty() => f,
+        Ok(_) => {
+            eprintln!("cellproof cegis run: spec defines zero functions");
+            return ExitCode::from(1);
+        }
+        Err(e) => {
+            eprintln!("cellproof cegis run: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let src_text_opt = opts
+        .entry
+        .is_file()
+        .then(|| std::fs::read_to_string(&opts.entry).ok())
+        .flatten();
+    let resolve_po = |f_name: &str, spec_po: Vec<String>| -> Vec<String> {
+        if let Some(src) = &src_text_opt {
+            let extracted = extract_function_param_order(src, &lang, f_name);
+            if !extracted.is_empty() {
+                return extracted;
+            }
+        }
+        spec_po
+    };
+    let first = resolved.remove(0);
+    let first_po = resolve_po(&first.function, first.param_order);
+    let extra_contracts: Vec<FunctionVerifyTarget> = resolved
+        .into_iter()
+        .map(|f| {
+            let po = resolve_po(&f.function, f.param_order);
+            FunctionVerifyTarget {
+                contract: ContractSpec {
+                    function: f.function,
+                    params: f.params,
+                    requires_expr: f.requires,
+                    ensures_expr: f.ensures,
+                },
+                param_order: po,
+                return_type: f.return_type,
+            }
+        })
+        .collect();
     let target = match &opts.target {
         Some(t) => match TargetTriple::parse(t) {
             Ok(parsed) => parsed,
@@ -226,13 +301,14 @@ pub fn run_cegis_run(opts: CegisRunCliOpts) -> ExitCode {
         spec_path: opts.spec.clone(),
         language: lang,
         contract: ContractSpec {
-            function: fn_name,
-            params: spec_doc.params,
-            requires_expr: spec_doc.requires,
-            ensures_expr: spec_doc.ensures,
+            function: first.function,
+            params: first.params,
+            requires_expr: first.requires,
+            ensures_expr: first.ensures,
         },
-        param_order: spec_doc.param_order,
-        return_type: spec_doc.return_type,
+        param_order: first_po,
+        return_type: first.return_type,
+        extra_contracts,
         target,
         out_dir: opts.out_dir.clone(),
         project_root: PathBuf::from("."),

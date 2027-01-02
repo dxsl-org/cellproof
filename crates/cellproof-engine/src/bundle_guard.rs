@@ -3,7 +3,7 @@
 //! `proc-macro = true`, `[build-dependencies]`, `.cargo/config*` linker/runner overrides,
 //! symlinks, and path traversal) before any file is written to disk or passed to a verifier.
 
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use cellproof_core::wire::MAX_SOURCE_BUNDLE_BYTES;
 
@@ -42,6 +42,42 @@ fn check_rel_path(rel_path: &str) -> Option<BundleViolation> {
         }
     }
     None
+}
+
+/// Validate that `rel_path` is a safe relative POSIX path with no traversal components.
+pub fn validate_safe_rel_path(rel_path: &str) -> Result<(), BundleViolation> {
+    if let Some(v) = check_rel_path(rel_path) {
+        Err(v)
+    } else {
+        Ok(())
+    }
+}
+
+/// Walk up from `entry_file` (at most 4 parent directories, stopping at `.git`) to locate the
+/// enclosing `Cargo.toml` or `build.zig` project root for `RT-03` auditing.
+pub fn find_audit_root(entry_file: &Path) -> Option<PathBuf> {
+    let start = if entry_file.is_dir() {
+        entry_file.to_path_buf()
+    } else {
+        entry_file.parent()?.to_path_buf()
+    };
+    let mut cur = start.as_path();
+    for _ in 0..=4 {
+        if cur.join("Cargo.toml").is_file() || cur.join("build.zig").is_file() {
+            return Some(cur.to_path_buf());
+        }
+        if cur.join(".git").exists() {
+            break;
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if parent == cur {
+            break;
+        }
+        cur = parent;
+    }
+    Some(start)
 }
 
 fn check_cargo_toml(rel_path: &str, content: &str) -> Option<BundleViolation> {
@@ -83,6 +119,77 @@ fn check_cargo_toml(rel_path: &str, content: &str) -> Option<BundleViolation> {
             });
         }
     }
+    // Structured TOML inspection catches quoted keys, inline tables, and [target.*.build-dependencies]
+    let parsed: toml::Value = match toml::from_str(content) {
+        Ok(v) => v,
+        Err(e) => {
+            return Some(BundleViolation {
+                path: rel_path.to_string(),
+                rule_id: "RT03_MALFORMED_CARGO_TOML",
+                message: format!("malformed Cargo.toml rejected fail-closed: {e}"),
+            });
+        }
+    };
+    if let Some(pkg) = parsed.get("package").and_then(toml::Value::as_table) {
+        if let Some(bval) = pkg.get("build") {
+            if bval.as_bool() != Some(false) {
+                return Some(BundleViolation {
+                    path: rel_path.to_string(),
+                    rule_id: "RT03_BUILD_SCRIPT",
+                    message: String::from(
+                        "Cargo.toml package.build forbidden in untrusted verification bundle",
+                    ),
+                });
+            }
+        }
+    }
+    if let Some(lib) = parsed.get("lib").and_then(toml::Value::as_table) {
+        let is_pm = lib
+            .get("proc-macro")
+            .or_else(|| lib.get("proc_macro"))
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(false);
+        if is_pm {
+            return Some(BundleViolation {
+                path: rel_path.to_string(),
+                rule_id: "RT03_PROC_MACRO",
+                message: String::from(
+                    "Cargo.toml lib.proc-macro = true forbidden in untrusted verification bundle",
+                ),
+            });
+        }
+    }
+    let has_nonempty_table = |v: &toml::Value| v.as_table().is_some_and(|t| !t.is_empty());
+    if parsed
+        .get("build-dependencies")
+        .or_else(|| parsed.get("build_dependencies"))
+        .is_some_and(has_nonempty_table)
+    {
+        return Some(BundleViolation {
+            path: rel_path.to_string(),
+            rule_id: "RT03_BUILD_DEPS",
+            message: String::from(
+                "Cargo.toml [build-dependencies] forbidden in untrusted verification bundle",
+            ),
+        });
+    }
+    if let Some(targets) = parsed.get("target").and_then(toml::Value::as_table) {
+        for (_tname, tval) in targets {
+            if tval
+                .get("build-dependencies")
+                .or_else(|| tval.get("build_dependencies"))
+                .is_some_and(has_nonempty_table)
+            {
+                return Some(BundleViolation {
+                    path: rel_path.to_string(),
+                    rule_id: "RT03_BUILD_DEPS",
+                    message: String::from(
+                        "Cargo.toml [target.*.build-dependencies] forbidden in untrusted verification bundle",
+                    ),
+                });
+            }
+        }
+    }
     None
 }
 
@@ -107,6 +214,82 @@ fn check_cargo_config(rel_path: &str, content: &str) -> Option<BundleViolation> 
                     ".cargo/config execution override (linker/runner/rustc) forbidden",
                 ),
             });
+        }
+    }
+    let parsed: toml::Value = match toml::from_str(content) {
+        Ok(v) => v,
+        Err(e) => {
+            return Some(BundleViolation {
+                path: rel_path.to_string(),
+                rule_id: "RT03_MALFORMED_CARGO_CONFIG",
+                message: format!("malformed .cargo/config rejected fail-closed: {e}"),
+            });
+        }
+    };
+    if let Some(build) = parsed.get("build").and_then(toml::Value::as_table) {
+        for key in [
+            "rustc",
+            "rustc-wrapper",
+            "rustc_wrapper",
+            "rustc-workspace-wrapper",
+            "rustc_workspace_wrapper",
+            "rustdoc",
+        ] {
+            if build.contains_key(key) {
+                return Some(BundleViolation {
+                    path: rel_path.to_string(),
+                    rule_id: "RT03_CARGO_CONFIG_EXEC",
+                    message: format!(".cargo/config [build].{key} override forbidden"),
+                });
+            }
+        }
+    }
+    if let Some(targets) = parsed.get("target").and_then(toml::Value::as_table) {
+        for (_tname, tval) in targets {
+            if let Some(tbl) = tval.as_table() {
+                if tbl.contains_key("linker") || tbl.contains_key("runner") {
+                    return Some(BundleViolation {
+                        path: rel_path.to_string(),
+                        rule_id: "RT03_CARGO_CONFIG_EXEC",
+                        message: String::from(
+                            ".cargo/config [target.*] linker/runner override forbidden",
+                        ),
+                    });
+                }
+                if let Some(rf) = tbl.get("rustflags") {
+                    let s = rf.to_string().to_ascii_lowercase();
+                    if s.contains("linker=") {
+                        return Some(BundleViolation {
+                            path: rel_path.to_string(),
+                            rule_id: "RT03_CARGO_CONFIG_EXEC",
+                            message: String::from(
+                                ".cargo/config rustflags linker override forbidden",
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if let Some(env_tbl) = parsed.get("env").and_then(toml::Value::as_table) {
+        for k in env_tbl.keys() {
+            let ku = k.to_ascii_uppercase();
+            if matches!(
+                ku.as_str(),
+                "RUSTC"
+                    | "RUSTC_WRAPPER"
+                    | "RUSTC_WORKSPACE_WRAPPER"
+                    | "CARGO_BUILD_RUSTC"
+                    | "CARGO_BUILD_RUSTC_WRAPPER"
+                    | "LD_PRELOAD"
+                    | "DYLD_INSERT_LIBRARIES"
+            ) {
+                return Some(BundleViolation {
+                    path: rel_path.to_string(),
+                    rule_id: "RT03_CARGO_CONFIG_EXEC",
+                    message: format!(".cargo/config [env] '{k}' execution override forbidden"),
+                });
+            }
         }
     }
     None

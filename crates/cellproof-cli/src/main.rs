@@ -11,10 +11,14 @@ mod cmd_cegis;
 mod cmd_check;
 mod cmd_doctor;
 mod cmd_explain;
+mod cmd_fuzz;
 mod cmd_gate;
+mod cmd_hunt;
 mod cmd_infer;
 mod cmd_lock;
+mod cmd_lsp;
 mod cmd_receipt;
+mod cmd_sandbox;
 mod cmd_scan;
 mod cmd_toolchain;
 mod cmd_verify;
@@ -368,6 +372,15 @@ enum Commands {
         /// Refuse trivial `WeakSpec` postconditions.
         #[arg(long)]
         strict_spec: bool,
+        /// Only re-verify targets whose source closure or spec changed in git (unaffected targets use validated receipts).
+        #[arg(long)]
+        changed: bool,
+        /// Git revision to diff against for `--changed` (implies `--changed`, e.g. `HEAD~1`, `origin/main`).
+        #[arg(long)]
+        base: Option<String>,
+        /// Optional shared content-addressed proof cache directory (falls back to `CELLPROOF_CACHE_DIR`).
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
         /// Maximum parallel worker threads (defaults to host cores capped at 8).
         #[arg(short = 'j', long)]
         jobs: Option<usize>,
@@ -438,10 +451,27 @@ enum Commands {
     /// Generate concrete positive & boundary input witnesses for human review before locking a spec.
     ExplainSpec {
         spec: PathBuf,
+        /// Optional single function name filter for multi-function specs.
+        #[arg(long = "fn")]
+        function: Option<String>,
         #[arg(long, default_value_t = 3)]
         count: usize,
         #[arg(long)]
         json: bool,
+    },
+    /// Run an AI agent or command inside an OS-level Spec-Guard sandbox with post-run attestation.
+    Sandbox {
+        /// Workspace root directory whose protected trust-root paths are mounted read-only.
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// Fail closed (exit 2) if neither Linux `bwrap` nor macOS `sandbox-exec` is available.
+        #[arg(long)]
+        strict: bool,
+        #[arg(long)]
+        json: bool,
+        /// Command and arguments to execute inside the sandbox (after `--`).
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
     },
     /// Inspect and verify freshness/assurance of a `ProofReceipt` JSON or `.note.cellproof` ELF.
     Receipt {
@@ -480,6 +510,63 @@ enum Commands {
         #[arg(long)]
         once: bool,
     },
+    /// Zero-Spec Symbolic Bug Hunter: proves absence of panics/overflows/OOB/UB or reports exact crashing lines (`v0.18.0`).
+    Hunt {
+        /// Source files or directories to scan (default: `.`).
+        #[arg(default_value = ".")]
+        paths: Vec<PathBuf>,
+        /// Override source language (`rust`, `zig`, `c`, `cpp`, `python`, `typescript`).
+        #[arg(long)]
+        lang: Option<String>,
+        /// Restrict analysis to a single function name.
+        #[arg(long = "fn")]
+        function: Option<String>,
+        /// Bounded loop unwind depth (default 16).
+        #[arg(long, default_value_t = 16)]
+        unwind: u32,
+        /// Per-function solver timeout in milliseconds (default 8000).
+        #[arg(long, default_value_t = 8000)]
+        timeout_ms: u32,
+        /// Number of parallel worker threads.
+        #[arg(short = 'j', long)]
+        jobs: Option<usize>,
+        /// Output format: `text`, `json`, or `sarif` (SARIF 2.1.0 for GitHub Code Scanning).
+        #[arg(long, default_value = "text")]
+        format: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Hybrid Dynamic Spec-Guided Property Fuzzer + `ASAN`/`UBSAN` (probabilistic `V1` max; NEVER `V2+`, `v0.20.0`).
+    Fuzz {
+        /// Source entry file (`.c`, `.cpp`, `.rs`, `.zig`, `.py`).
+        entry: PathBuf,
+        /// Optional `.spec.toml` contract to seed boundary witnesses and check `requires`/`ensures`.
+        #[arg(long)]
+        spec: Option<PathBuf>,
+        /// Target function name to fuzz.
+        #[arg(long = "fn")]
+        function: Option<String>,
+        /// Override language (`c`, `cpp`, `rust`, `zig`, `python`).
+        #[arg(long)]
+        lang: Option<String>,
+        /// Number of fuzzing iterations (default 1000).
+        #[arg(long, default_value_t = 1000)]
+        runs: usize,
+        /// Deterministic PRNG seed (default `0xce11_0020`).
+        #[arg(long, default_value_t = 0xce11_0020)]
+        seed: u64,
+        /// Sanitizer mode for C/C++: `auto`, `address,undefined`, or `none`.
+        #[arg(long, default_value = "auto")]
+        sanitizer: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run the zero-dependency Pure Safe-Rust Language Server Protocol (LSP) stdio server for IDE diagnostics & hover.
+    Lsp {
+        /// Workspace root directory (overridden by LSP `rootUri`/`rootPath` when left at `.`).
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
     /// Optional thin host-pinned stdio JSON-RPC MCP server (`--features mcp`).
     #[cfg(feature = "mcp")]
     Mcp {
@@ -492,8 +579,14 @@ enum Commands {
         /// Trusted `.cellproof/maintainer.pub` pinned by the host.
         #[arg(long)]
         pubkey: PathBuf,
-        /// Enforce `--strict-spec` WeakSpec rejection (pinned by the host).
-        #[arg(long, default_value_t = true)]
+        /// Optional Key Revocation List pinned by the host.
+        #[arg(long)]
+        revoked: Option<PathBuf>,
+        /// Minimum distinct valid maintainer signatures required (`M-of-N`) pinned by the host.
+        #[arg(long)]
+        threshold: Option<usize>,
+        /// Enforce `--strict-spec` WeakSpec rejection (pinned by the host; accepts `--strict-spec=true|false`).
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         strict_spec: bool,
     },
 }
@@ -994,6 +1087,9 @@ fn main() -> ExitCode {
             passphrase_stdin,
             allow_partial,
             strict_spec,
+            changed,
+            base,
+            cache_dir,
             jobs,
             format,
             watch,
@@ -1011,6 +1107,9 @@ fn main() -> ExitCode {
             passphrase_stdin,
             allow_partial,
             strict_spec,
+            changed,
+            base,
+            cache_dir,
             jobs,
             format,
             watch,
@@ -1094,7 +1193,23 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Commands::ExplainSpec { spec, count, json } => cmd_explain::run_explain(&spec, count, json),
+        Commands::ExplainSpec {
+            spec,
+            function,
+            count,
+            json,
+        } => cmd_explain::run_explain(&spec, function.as_deref(), count, json),
+        Commands::Sandbox {
+            root,
+            strict,
+            json,
+            command,
+        } => cmd_sandbox::run_sandbox(cmd_sandbox::SandboxCliOpts {
+            root,
+            strict,
+            json,
+            command,
+        }),
         Commands::Receipt {
             target,
             root,
@@ -1129,16 +1244,59 @@ fn main() -> ExitCode {
             dev_insecure_key,
             once,
         }),
+        Commands::Hunt {
+            paths,
+            lang,
+            function,
+            unwind,
+            timeout_ms,
+            jobs,
+            format,
+            json,
+        } => cmd_hunt::run_hunt(cmd_hunt::HuntCliOpts {
+            paths,
+            lang,
+            function,
+            unwind,
+            timeout_ms,
+            jobs,
+            format,
+            json,
+        }),
+        Commands::Fuzz {
+            entry,
+            spec,
+            function,
+            lang,
+            runs,
+            seed,
+            sanitizer,
+            json,
+        } => cmd_fuzz::run_fuzz(cmd_fuzz::FuzzCliOpts {
+            entry,
+            spec,
+            function,
+            lang,
+            runs,
+            seed,
+            sanitizer,
+            json,
+        }),
+        Commands::Lsp { root } => cmd_lsp::run_lsp(root),
         #[cfg(feature = "mcp")]
         Commands::Mcp {
             project_root,
             lock,
             pubkey,
+            revoked,
+            threshold,
             strict_spec,
         } => mcp::run_mcp_stdio(mcp::McpPinnedConfig {
             project_root,
             lock,
             pubkey,
+            revoked,
+            threshold,
             strict_spec,
         }),
     }

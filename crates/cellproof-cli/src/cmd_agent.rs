@@ -225,6 +225,54 @@ fn write_artifact(
     Ok(())
 }
 
+fn merge_json_hooks_artifact(
+    root: &Path,
+    rel: &str,
+    content: &str,
+    written: &mut Vec<String>,
+) -> Result<(), String> {
+    let dest = root.join(rel);
+    if dest.is_file() {
+        if let (Ok(existing_txt), Ok(incoming_val)) = (
+            std::fs::read_to_string(&dest),
+            serde_json::from_str::<serde_json::Value>(content),
+        ) {
+            if let Ok(mut existing_val) = serde_json::from_str::<serde_json::Value>(&existing_txt) {
+                if let (Some(ex_obj), Some(inc_obj)) =
+                    (existing_val.as_object_mut(), incoming_val.as_object())
+                {
+                    for (k, v) in inc_obj {
+                        ex_obj.insert(k.clone(), v.clone());
+                    }
+                    let merged = serde_json::to_string_pretty(&existing_val)
+                        .map_err(|e| format!("serialize merged {rel}: {e}"))?;
+                    return write_artifact(root, rel, &merged, written);
+                }
+            }
+        }
+    }
+    write_artifact(root, rel, content, written)
+}
+
+fn resolve_git_hooks_dir(dir: &Path) -> Option<PathBuf> {
+    let dot_git = dir.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git.join("hooks"));
+    }
+    if dot_git.is_file() {
+        let raw = std::fs::read_to_string(&dot_git).ok()?;
+        let gitdir = raw.trim().strip_prefix("gitdir:")?.trim();
+        let p = Path::new(gitdir);
+        let resolved = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            dir.join(p)
+        };
+        return Some(resolved.join("hooks"));
+    }
+    None
+}
+
 pub fn install_agents(target_arg: &str, dir: &Path) -> Result<AgentInstallReport, String> {
     let requested: Vec<String> = if target_arg.trim().eq_ignore_ascii_case("all") {
         vec![
@@ -306,9 +354,15 @@ pub fn install_agents(target_arg: &str, dir: &Path) -> Result<AgentInstallReport
                     UNIVERSAL_SKILL_MD,
                     &mut written,
                 )?;
-                write_artifact(
+                merge_json_hooks_artifact(
                     dir,
                     ".claude/hooks/cellproof-settings.json",
+                    CLAUDE_SETTINGS_JSON,
+                    &mut written,
+                )?;
+                merge_json_hooks_artifact(
+                    dir,
+                    ".claude/settings.json",
                     CLAUDE_SETTINGS_JSON,
                     &mut written,
                 )?;
@@ -330,17 +384,22 @@ pub fn install_agents(target_arg: &str, dir: &Path) -> Result<AgentInstallReport
                 )?;
             }
             "git" => {
-                if dir.join(".git").is_dir() {
-                    write_artifact(
-                        dir,
-                        ".git/hooks/pre-commit",
-                        "#!/bin/sh\nexec cellproof gate pre-commit\n",
-                        &mut written,
-                    )?;
+                if let Some(hooks_dir) = resolve_git_hooks_dir(dir) {
+                    std::fs::create_dir_all(&hooks_dir)
+                        .map_err(|e| format!("mkdir {}: {e}", hooks_dir.display()))?;
+                    let hook_path = hooks_dir.join("pre-commit");
+                    std::fs::write(&hook_path, "#!/bin/sh\nexec cellproof gate pre-commit\n")
+                        .map_err(|e| format!("write {}: {e}", hook_path.display()))?;
+                    let rel_label = hook_path
+                        .strip_prefix(dir)
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_else(|_| String::from(".git/hooks/pre-commit"));
+                    if !written.iter().any(|x| x == &rel_label) {
+                        written.push(rel_label);
+                    }
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::PermissionsExt;
-                        let hook_path = dir.join(".git/hooks/pre-commit");
                         if let Ok(meta) = std::fs::metadata(&hook_path) {
                             let mut perms = meta.permissions();
                             perms.set_mode(0o755);

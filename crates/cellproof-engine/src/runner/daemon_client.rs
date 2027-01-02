@@ -178,7 +178,10 @@ fn exchange_watch_dir(
     let deadline = Duration::from_millis(u64::from(timeout_ms.max(500)));
     while start.elapsed() < deadline {
         if rep_path.is_file() {
-            return std::fs::read(&rep_path).map_err(|e| format!("read rep: {e}"));
+            let bytes = std::fs::read(&rep_path).map_err(|e| format!("read rep: {e}"))?;
+            let _ = std::fs::remove_file(&rep_path);
+            let _ = std::fs::remove_file(&req_path);
+            return Ok(bytes);
         }
         std::thread::sleep(Duration::from_millis(25));
     }

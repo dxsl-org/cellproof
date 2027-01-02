@@ -28,6 +28,39 @@ fn is_bool_lean_ty(ty: &str) -> bool {
     matches!(ty.trim().to_ascii_lowercase().as_str(), "bool" | "boolean")
 }
 
+fn infer_expr_signed(
+    expr: &Expr,
+    param_types: &BTreeMap<String, String>,
+    signed_default: bool,
+) -> bool {
+    match expr {
+        Expr::Var(n) => param_types
+            .get(n)
+            .map(|t| is_signed_lean_ty(t))
+            .unwrap_or(signed_default),
+        Expr::Int(v) => *v < 0 || signed_default,
+        Expr::Unary(UnaryOp::Neg, _) => true,
+        Expr::Unary(_, inner) => infer_expr_signed(inner, param_types, signed_default),
+        Expr::Binary(_, l, r) => {
+            let ls = infer_expr_signed(l, param_types, false);
+            let rs = infer_expr_signed(r, param_types, false);
+            ls || rs || signed_default
+        }
+        Expr::Call(name, args) => {
+            if matches!(
+                name.as_str(),
+                "wrap64" | "wrapping_add" | "wrapping_sub" | "wrapping_mul"
+            ) {
+                return false;
+            }
+            args.iter()
+                .any(|a| infer_expr_signed(a, param_types, false))
+                || signed_default
+        }
+        _ => signed_default,
+    }
+}
+
 fn expr_to_lean_bv64_mapped(
     expr: &Expr,
     param_types: &BTreeMap<String, String>,
@@ -73,11 +106,9 @@ fn expr_to_lean_bv64_mapped(
         Expr::Binary(op, l, r) => {
             let ls = expr_to_lean_bv64_mapped(l, param_types, var_map, signed_default)?;
             let rs = expr_to_lean_bv64_mapped(r, param_types, var_map, signed_default)?;
-            let signed = match (l.as_ref(), r.as_ref()) {
-                (Expr::Var(n), _) => param_types.get(n).is_some_and(|t| is_signed_lean_ty(t)),
-                (_, Expr::Var(n)) => param_types.get(n).is_some_and(|t| is_signed_lean_ty(t)),
-                _ => signed_default,
-            };
+            let signed = infer_expr_signed(l, param_types, false)
+                || infer_expr_signed(r, param_types, false)
+                || signed_default;
             let s = match op {
                 BinaryOp::Implies => format!("((!({ls})) || ({rs}))"),
                 BinaryOp::Or => format!("(({ls}) || ({rs}))"),
@@ -152,6 +183,196 @@ fn expr_to_lean_bv64_mapped(
                 let a = expr_to_lean_bv64_mapped(&args[0], param_types, var_map, signed_default)?;
                 Ok(format!(
                     "(if BitVec.slt ({a}) 0#64 then (-({a})) else ({a}))"
+                ))
+            }
+            _ => Err(format!("builtin '{name}' unsupported in V4 auto synthesis")),
+        },
+    }
+}
+
+/// Widen a 64-bit Lean register term to signed `BitVec 132` according to its `.spec.toml` type.
+fn widen_lean_reg_to_bv132(ident: &str, ty: &str) -> String {
+    match ty.trim().to_ascii_lowercase().as_str() {
+        "u8" => format!("((({ident}).truncate 8).zeroExtend 132)"),
+        "i8" => format!("((({ident}).truncate 8).signExtend 132)"),
+        "u16" => format!("((({ident}).truncate 16).zeroExtend 132)"),
+        "i16" => format!("((({ident}).truncate 16).signExtend 132)"),
+        "u32" => format!("((({ident}).truncate 32).zeroExtend 132)"),
+        "i32" => format!("((({ident}).truncate 32).signExtend 132)"),
+        t if is_signed_lean_ty(t) => format!("(({ident}).signExtend 132)"),
+        _ => format!("(({ident}).zeroExtend 132)"),
+    }
+}
+
+/// Optional ABI input register well-formedness hypothesis for sub-64-bit integer parameters.
+fn sub64_abi_input_guard(binder: &str, ty: &str, arch: BinaryArch) -> Option<String> {
+    match ty.trim().to_ascii_lowercase().as_str() {
+        "u8" => Some(format!("({binder} == ({binder}.truncate 8).zeroExtend 64)")),
+        "i8" => Some(format!("({binder} == ({binder}.truncate 8).signExtend 64)")),
+        "u16" => Some(format!(
+            "({binder} == ({binder}.truncate 16).zeroExtend 64)"
+        )),
+        "i16" => Some(format!(
+            "({binder} == ({binder}.truncate 16).signExtend 64)"
+        )),
+        "i32" => Some(format!(
+            "({binder} == ({binder}.truncate 32).signExtend 64)"
+        )),
+        "u32" => {
+            if arch == BinaryArch::Riscv64 {
+                Some(format!(
+                    "({binder} == ({binder}.truncate 32).signExtend 64)"
+                ))
+            } else {
+                Some(format!(
+                    "({binder} == ({binder}.truncate 32).zeroExtend 64)"
+                ))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Translate a `.spec.toml` contract `Expr` into exact signed `BitVec 132` Lean 4 expressions
+/// (`bv_decide`-decidable, zero 64-bit multiplication/addition wraparound!).
+fn expr_to_lean_bv132_mapped(
+    expr: &Expr,
+    param_types: &BTreeMap<String, String>,
+    var_map: &BTreeMap<String, String>,
+) -> Result<String, String> {
+    match expr {
+        Expr::Int(v) => {
+            if *v < 0 {
+                Ok(format!("(-({} : BitVec 132))", v.unsigned_abs()))
+            } else {
+                Ok(format!("({v} : BitVec 132)"))
+            }
+        }
+        Expr::Bool(b) => Ok(String::from(if *b { "true" } else { "false" })),
+        Expr::Str(_) => Err(String::from("string literals unsupported in V4 bv_decide")),
+        Expr::Var(name) => {
+            let ident = if let Some(mapped) = var_map.get(name) {
+                mapped.clone()
+            } else if param_types.contains_key(name) {
+                name.clone()
+            } else {
+                return Err(format!("unknown variable '{name}' in V4 contract"));
+            };
+            let ty = param_types.get(name).map(String::as_str).unwrap_or("u64");
+            if is_bool_lean_ty(ty) {
+                Ok(format!("(({ident}) != 0#64)"))
+            } else {
+                Ok(widen_lean_reg_to_bv132(&ident, ty))
+            }
+        }
+        Expr::Unary(UnaryOp::Not, inner) => Ok(format!(
+            "(!({}))",
+            expr_to_lean_bv132_mapped(inner, param_types, var_map)?
+        )),
+        Expr::Unary(UnaryOp::Neg, inner) => Ok(format!(
+            "(-({}))",
+            expr_to_lean_bv132_mapped(inner, param_types, var_map)?
+        )),
+        Expr::Unary(UnaryOp::BitNot, inner) => {
+            let inner_s = expr_to_lean_bv132_mapped(inner, param_types, var_map)?;
+            // Preserve unsigned bit-width inversion (e.g. `~parent` for `u64` mask ops)
+            if let Expr::Var(vname) = inner.as_ref() {
+                if let Some(ty) = param_types.get(vname) {
+                    let tl = ty.trim().to_ascii_lowercase();
+                    let w_opt = match tl.as_str() {
+                        "u8" => Some(8),
+                        "u16" => Some(16),
+                        "u32" => Some(32),
+                        "u64" | "usize" | "nat" => Some(64),
+                        _ => None,
+                    };
+                    if let Some(w) = w_opt {
+                        return Ok(format!("((~~~(({inner_s}).truncate {w})).zeroExtend 132)"));
+                    }
+                }
+            }
+            Ok(format!("(~~~({inner_s}))"))
+        }
+        Expr::Binary(op, l, r) => {
+            let ls = expr_to_lean_bv132_mapped(l, param_types, var_map)?;
+            let rs = expr_to_lean_bv132_mapped(r, param_types, var_map)?;
+            let s = match op {
+                BinaryOp::Implies => format!("((!({ls})) || ({rs}))"),
+                BinaryOp::Or => format!("(({ls}) || ({rs}))"),
+                BinaryOp::And => format!("(({ls}) && ({rs}))"),
+                BinaryOp::Eq => format!("(({ls}) == ({rs}))"),
+                BinaryOp::Ne => format!("(({ls}) != ({rs}))"),
+                BinaryOp::Lt => format!("(BitVec.slt ({ls}) ({rs}))"),
+                BinaryOp::Le => format!("(BitVec.sle ({ls}) ({rs}))"),
+                BinaryOp::Gt => format!("(BitVec.slt ({rs}) ({ls}))"),
+                BinaryOp::Ge => format!("(BitVec.sle ({rs}) ({ls}))"),
+                BinaryOp::Add => format!("(({ls}) + ({rs}))"),
+                BinaryOp::Sub => format!("(({ls}) - ({rs}))"),
+                BinaryOp::Mul => format!("(({ls}) * ({rs}))"),
+                BinaryOp::Div => format!("(BitVec.sdiv ({ls}) ({rs}))"),
+                BinaryOp::Mod => format!("(BitVec.srem ({ls}) ({rs}))"),
+                BinaryOp::BitAnd => format!("(({ls}) &&& ({rs}))"),
+                BinaryOp::BitOr => format!("(({ls}) ||| ({rs}))"),
+                BinaryOp::BitXor => format!("(({ls}) ^^^ ({rs}))"),
+                BinaryOp::Shl => format!("(({ls}) <<< ({rs}))"),
+                BinaryOp::Shr => format!("(BitVec.sshiftRight ({ls}) ({rs}).toNat)"),
+            };
+            Ok(s)
+        }
+        Expr::Call(name, args) => match name.as_str() {
+            "min" if args.len() == 2 => {
+                let a = expr_to_lean_bv132_mapped(&args[0], param_types, var_map)?;
+                let b = expr_to_lean_bv132_mapped(&args[1], param_types, var_map)?;
+                Ok(format!("(if BitVec.sle ({a}) ({b}) then ({a}) else ({b}))"))
+            }
+            "max" if args.len() == 2 => {
+                let a = expr_to_lean_bv132_mapped(&args[0], param_types, var_map)?;
+                let b = expr_to_lean_bv132_mapped(&args[1], param_types, var_map)?;
+                Ok(format!("(if BitVec.sle ({b}) ({a}) then ({a}) else ({b}))"))
+            }
+            "abs" if args.len() == 1 => {
+                let a = expr_to_lean_bv132_mapped(&args[0], param_types, var_map)?;
+                Ok(format!(
+                    "(if BitVec.slt ({a}) (0 : BitVec 132) then (-({a})) else ({a}))"
+                ))
+            }
+            "floor_div" | "floor_mod" if args.len() == 2 => {
+                let a = expr_to_lean_bv132_mapped(&args[0], param_types, var_map)?;
+                let b = expr_to_lean_bv132_mapped(&args[1], param_types, var_map)?;
+                let q = format!("(BitVec.sdiv ({a}) ({b}))");
+                let r = format!("(BitVec.srem ({a}) ({b}))");
+                let adj = format!(
+                    "(({r} != (0 : BitVec 132)) && (BitVec.slt ({a}) (0 : BitVec 132) != BitVec.slt ({b}) (0 : BitVec 132)))"
+                );
+                if name == "floor_div" {
+                    Ok(format!("(if {adj} then ({q} - (1 : BitVec 132)) else {q})"))
+                } else {
+                    Ok(format!("(if {adj} then ({r} + ({b})) else {r})"))
+                }
+            }
+            "wrap64" if args.len() == 1 => {
+                let a = expr_to_lean_bv132_mapped(&args[0], param_types, var_map)?;
+                Ok(format!("((({a}).truncate 64).zeroExtend 132)"))
+            }
+            "wrapping_add" if args.len() == 2 => {
+                let a = expr_to_lean_bv132_mapped(&args[0], param_types, var_map)?;
+                let b = expr_to_lean_bv132_mapped(&args[1], param_types, var_map)?;
+                Ok(format!(
+                    "(((({a}).truncate 64) + (({b}).truncate 64)).zeroExtend 132)"
+                ))
+            }
+            "wrapping_sub" if args.len() == 2 => {
+                let a = expr_to_lean_bv132_mapped(&args[0], param_types, var_map)?;
+                let b = expr_to_lean_bv132_mapped(&args[1], param_types, var_map)?;
+                Ok(format!(
+                    "(((({a}).truncate 64) - (({b}).truncate 64)).zeroExtend 132)"
+                ))
+            }
+            "wrapping_mul" if args.len() == 2 => {
+                let a = expr_to_lean_bv132_mapped(&args[0], param_types, var_map)?;
+                let b = expr_to_lean_bv132_mapped(&args[1], param_types, var_map)?;
+                Ok(format!(
+                    "(((({a}).truncate 64) * (({b}).truncate 64)).zeroExtend 132)"
                 ))
             }
             _ => Err(format!("builtin '{name}' unsupported in V4 auto synthesis")),
@@ -246,6 +467,7 @@ pub fn synthesize_auto_v4_lean_driver(
     // Flatten scalar and 1-2 field immutable struct/tuple parameters into ABI register binders.
     let mut reg_binders: Vec<String> = Vec::new();
     let mut bool_binders: Vec<String> = Vec::new();
+    let mut sub64_guards: Vec<String> = Vec::new();
     let mut all_types: BTreeMap<String, String> = BTreeMap::new();
     let mut var_map: BTreeMap<String, String> = BTreeMap::new();
 
@@ -263,6 +485,8 @@ pub fn synthesize_auto_v4_lean_driver(
                 reg_binders.push(pname.clone());
                 if is_bool_lean_ty(ty_str) {
                     bool_binders.push(pname.clone());
+                } else if let Some(guard) = sub64_abi_input_guard(pname, ty_str, arch) {
+                    sub64_guards.push(guard);
                 }
                 var_map.insert(pname.clone(), pname.clone());
                 all_types.insert(pname.clone(), ty_str.clone());
@@ -290,6 +514,8 @@ pub fn synthesize_auto_v4_lean_driver(
                     reg_binders.push(binder.clone());
                     if is_bool_lean_ty(&fty) {
                         bool_binders.push(binder.clone());
+                    } else if let Some(guard) = sub64_abi_input_guard(&binder, &fty, arch) {
+                        sub64_guards.push(guard);
                     }
                     var_map.insert(key.clone(), binder);
                     all_types.insert(key, fty);
@@ -313,6 +539,8 @@ pub fn synthesize_auto_v4_lean_driver(
                     reg_binders.push(binder.clone());
                     if is_bool_lean_ty(&ety) {
                         bool_binders.push(binder.clone());
+                    } else if let Some(guard) = sub64_abi_input_guard(&binder, &ety, arch) {
+                        sub64_guards.push(guard);
                     }
                     var_map.insert(key.clone(), binder);
                     all_types.insert(key, ety);
@@ -323,9 +551,11 @@ pub fn synthesize_auto_v4_lean_driver(
                     "V4 auto refuses Option/Result parameter '{pname}: {ty_str}' (unspecified #[repr(Rust)] ABI layout); use a #[repr(C)] 2-field struct {{ ... }}"
                 ));
             }
-            Some(CompositeType::FixedArray { .. }) | Some(CompositeType::MutScalar(_)) => {
+            Some(CompositeType::FixedArray { .. })
+            | Some(CompositeType::BoundedSlice { .. })
+            | Some(CompositeType::MutScalar(_)) => {
                 return Err(format!(
-                    "V4 auto does not support memory/array/&mut parameter '{pname}: {ty_str}'"
+                    "V4 auto does not support memory/array/slice/&mut parameter '{pname}: {ty_str}'"
                 ));
             }
         }
@@ -445,13 +675,17 @@ pub fn synthesize_auto_v4_lean_driver(
         }
     };
 
+    let _ = signed_ret;
     let req_ast = parse_predicate(&ctx.contract.requires_expr)?;
     let ens_ast = parse_predicate(&ctx.contract.ensures_expr)?;
-    let mut req_lean = expr_to_lean_bv64_mapped(&req_ast, &all_types, &var_map, signed_ret)?;
+    let mut req_lean = expr_to_lean_bv132_mapped(&req_ast, &all_types, &var_map)?;
     for bb in &bool_binders {
         req_lean = format!("(({req_lean}) && (({bb} == 0#64) || ({bb} == 1#64)))");
     }
-    let ens_lean = expr_to_lean_bv64_mapped(&ens_ast, &all_types, &var_map, signed_ret)?;
+    for guard in &sub64_guards {
+        req_lean = format!("(({req_lean}) && {guard})");
+    }
+    let ens_lean = expr_to_lean_bv132_mapped(&ens_ast, &all_types, &var_map)?;
 
     let sanitized_fn: String = ctx
         .function_name

@@ -6,16 +6,17 @@
 //!     host and CANNOT be overridden by the AI via JSON-RPC arguments.
 //!   - Every user-supplied path argument is strictly confined inside `--project-root`
 //!     (`resolve_confined_path`: refuses absolute paths, `..` traversal, and symlink escapes).
-//!   - Exposes ONLY 8 host-pinned read/verify/diagnose tools (`proof_scan`, `proof_verify`,
+//!   - Exposes ONLY 9 host-pinned read/verify/diagnose/hunt tools (`proof_scan`, `proof_verify`,
 //!     `proof_check_receipt`, `proof_explain_spec`, `proof_check`, `proof_cegis_diagnose`,
-//!     `proof_infer_spec`, `proof_inspect_bin`); NEVER exposes `lock-spec`, `keygen`, `sign-bin`,
-//!     `cegis run`, `build`, or `agent install`.
+//!     `proof_infer_spec`, `proof_inspect_bin`, `proof_hunt`); NEVER exposes `lock-spec`, `keygen`,
+//!     `sign-bin`, `cegis run`, `build`, `fuzz`, or `agent install`.
 //!   - Rejects forbidden override arguments at runtime and caps tool output at 32 KiB.
 
 use std::io::{self, BufRead, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
+use cellproof_engine::bug_hunt::{hunt_source_paths, HuntOptions};
 use cellproof_engine::runner::local::LocalSandboxedRunner;
 use cellproof_engine::runner::RunnerLimits;
 use cellproof_engine::spec_infer::infer_specs_for_source;
@@ -25,17 +26,21 @@ use crate::cmd_binary::{execute_inspect_bin, InspectBinOpts};
 use crate::cmd_cegis::{execute_cegis_diagnose_with_runner_in_root, CegisDiagnoseCliOpts};
 use crate::cmd_check::{execute_check_with_runner, CheckCliOpts};
 use crate::cmd_explain::explain_spec_with_runner;
-use crate::cmd_lock::verify_lock_file;
+use crate::cmd_lock::enforce_workspace_lock_policy;
 use crate::cmd_receipt::check_receipt_target;
 use crate::cmd_scan::scan_files;
 use crate::cmd_verify::{execute_verify_with_runner_in_root, VerifyCliOpts};
 
 const MAX_MCP_OUTPUT_BYTES: usize = 32 * 1024;
+const MAX_MCP_LINE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_MCP_SCAN_FILES: usize = 256;
 const FORBIDDEN_OVERRIDE_KEYS: &[&str] = &[
     "allow_partial",
     "pubkey",
     "lock",
     "lock_path",
+    "threshold",
+    "revoked",
     "strict_spec",
     "project_root",
     "root",
@@ -55,6 +60,8 @@ pub struct McpPinnedConfig {
     pub project_root: PathBuf,
     pub lock: PathBuf,
     pub pubkey: PathBuf,
+    pub revoked: Option<PathBuf>,
+    pub threshold: Option<usize>,
     pub strict_spec: bool,
 }
 
@@ -251,6 +258,21 @@ fn tool_definitions() -> Value {
                     "require_hardening": { "type": "boolean" }
                 }
             }
+        },
+        {
+            "name": "proof_hunt",
+            "description": "Read-only Zero-Spec Symbolic Bug Hunter: proves absence of panics/overflows/OOB/UB or returns exact crashing lines and counterexamples.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["paths"],
+                "properties": {
+                    "paths": { "type": "array", "items": { "type": "string" } },
+                    "lang": { "type": "string" },
+                    "function": { "type": "string" },
+                    "unwind": { "type": "integer", "minimum": 1, "maximum": 64 }
+                }
+            }
         }
     ])
 }
@@ -323,6 +345,11 @@ pub fn handle_mcp_request(cfg: &McpPinnedConfig, req: &Value) -> Option<Value> {
                         .and_then(Value::as_array)
                         .ok_or_else(|| String::from("missing 'files' array"));
                     raw_files.and_then(|arr| {
+                        if arr.len() > MAX_MCP_SCAN_FILES {
+                            return Err(format!(
+                                "SecurityRefused: proof_scan files limit ({MAX_MCP_SCAN_FILES}) exceeded"
+                            ));
+                        }
                         let mut files = Vec::with_capacity(arr.len());
                         for item in arr {
                             let s = item
@@ -353,6 +380,14 @@ pub fn handle_mcp_request(cfg: &McpPinnedConfig, req: &Value) -> Option<Value> {
                     entry.and_then(|e| {
                         spec.and_then(|s| {
                             binary.and_then(|b| {
+                                enforce_workspace_lock_policy(
+                                    &cfg.project_root,
+                                    Some(&cfg.lock),
+                                    Some(&cfg.pubkey),
+                                    cfg.revoked.as_deref(),
+                                    cfg.threshold,
+                                    &[s.as_path()],
+                                )?;
                                 let runner = LocalSandboxedRunner::new();
                                 execute_verify_with_runner_in_root(
                                     &runner,
@@ -397,6 +432,14 @@ pub fn handle_mcp_request(cfg: &McpPinnedConfig, req: &Value) -> Option<Value> {
                     .ok_or_else(|| String::from("missing 'target'"))
                     .and_then(|t| resolve_confined_path(&cfg.project_root, t))
                     .and_then(|target_path| {
+                        enforce_workspace_lock_policy(
+                            &cfg.project_root,
+                            Some(&cfg.lock),
+                            Some(&cfg.pubkey),
+                            cfg.revoked.as_deref(),
+                            cfg.threshold,
+                            &[],
+                        )?;
                         check_receipt_target(
                             &target_path,
                             &cfg.project_root,
@@ -412,6 +455,14 @@ pub fn handle_mcp_request(cfg: &McpPinnedConfig, req: &Value) -> Option<Value> {
                     .ok_or_else(|| String::from("missing 'spec'"))
                     .and_then(|s| resolve_confined_path(&cfg.project_root, s))
                     .and_then(|spec_path| {
+                        enforce_workspace_lock_policy(
+                            &cfg.project_root,
+                            Some(&cfg.lock),
+                            Some(&cfg.pubkey),
+                            cfg.revoked.as_deref(),
+                            cfg.threshold,
+                            &[spec_path.as_path()],
+                        )?;
                         let count = args.get("count").and_then(Value::as_u64).unwrap_or(3) as usize;
                         let runner = LocalSandboxedRunner::new();
                         explain_spec_with_runner(&runner, &spec_path, count)
@@ -424,7 +475,14 @@ pub fn handle_mcp_request(cfg: &McpPinnedConfig, req: &Value) -> Option<Value> {
                     };
                     manifest.and_then(|manifest_path| {
                         // Always enforce host-pinned signed spec.lock regardless of cellproof.toml contents
-                        verify_lock_file(&cfg.lock, Some(&cfg.pubkey), None, &cfg.project_root)?;
+                        enforce_workspace_lock_policy(
+                            &cfg.project_root,
+                            Some(&cfg.lock),
+                            Some(&cfg.pubkey),
+                            cfg.revoked.as_deref(),
+                            cfg.threshold,
+                            &[],
+                        )?;
                         let runner = LocalSandboxedRunner::new();
                         let opts = CheckCliOpts {
                             manifest: manifest_path,
@@ -440,6 +498,9 @@ pub fn handle_mcp_request(cfg: &McpPinnedConfig, req: &Value) -> Option<Value> {
                             passphrase_stdin: false,
                             allow_partial: false,
                             strict_spec: cfg.strict_spec,
+                            changed: false,
+                            base: None,
+                            cache_dir: None,
                             jobs: args.get("jobs").and_then(Value::as_u64).map(|j| j as usize),
                             format: String::from("json"),
                             watch: false,
@@ -469,6 +530,14 @@ pub fn handle_mcp_request(cfg: &McpPinnedConfig, req: &Value) -> Option<Value> {
                     entry.and_then(|e| {
                         spec.and_then(|s| {
                             binary.and_then(|b| {
+                                enforce_workspace_lock_policy(
+                                    &cfg.project_root,
+                                    Some(&cfg.lock),
+                                    Some(&cfg.pubkey),
+                                    cfg.revoked.as_deref(),
+                                    cfg.threshold,
+                                    &[s.as_path()],
+                                )?;
                                 let runner = LocalSandboxedRunner::new();
                                 execute_cegis_diagnose_with_runner_in_root(
                                     &runner,
@@ -536,14 +605,15 @@ pub fn handle_mcp_request(cfg: &McpPinnedConfig, req: &Value) -> Option<Value> {
                     };
                     binary.and_then(|bin_path| {
                         spec.and_then(|spec_path| {
-                            if spec_path.is_some() {
-                                verify_lock_file(
-                                    &cfg.lock,
-                                    Some(&cfg.pubkey),
-                                    None,
-                                    &cfg.project_root,
-                                )?;
-                            }
+                            let req_specs: Vec<&Path> = spec_path.as_deref().into_iter().collect();
+                            enforce_workspace_lock_policy(
+                                &cfg.project_root,
+                                Some(&cfg.lock),
+                                Some(&cfg.pubkey),
+                                cfg.revoked.as_deref(),
+                                cfg.threshold,
+                                &req_specs,
+                            )?;
                             execute_inspect_bin(&InspectBinOpts {
                                 binary: bin_path,
                                 function: args
@@ -564,6 +634,49 @@ pub fn handle_mcp_request(cfg: &McpPinnedConfig, req: &Value) -> Option<Value> {
                                 json: true,
                             })
                         })
+                    })
+                }
+                "proof_hunt" => {
+                    let raw_paths = args
+                        .get("paths")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| String::from("missing 'paths' array"));
+                    raw_paths.and_then(|arr| {
+                        if arr.is_empty() {
+                            return Err(String::from("proof_hunt requires at least one path"));
+                        }
+                        if arr.len() > MAX_MCP_SCAN_FILES {
+                            return Err(format!(
+                                "SecurityRefused: proof_hunt paths limit ({MAX_MCP_SCAN_FILES}) exceeded"
+                            ));
+                        }
+                        let mut paths = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            let s = item
+                                .as_str()
+                                .ok_or_else(|| String::from("non-string entry in 'paths'"))?;
+                            paths.push(resolve_confined_path(&cfg.project_root, s)?);
+                        }
+                        let unwind = args
+                            .get("unwind")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(16)
+                            .clamp(1, 64) as u32;
+                        hunt_source_paths(&HuntOptions {
+                            paths,
+                            lang_override: args
+                                .get("lang")
+                                .and_then(Value::as_str)
+                                .map(String::from),
+                            function_filter: args
+                                .get("function")
+                                .and_then(Value::as_str)
+                                .map(String::from),
+                            unwind,
+                            timeout_ms: 8_000,
+                            jobs: Some(1),
+                        })
+                        .and_then(|rep| serde_json::to_value(rep).map_err(|e| e.to_string()))
                     })
                 }
                 other => Err(format!("unknown or forbidden MCP tool '{other}'")),
@@ -599,11 +712,63 @@ pub fn handle_mcp_request(cfg: &McpPinnedConfig, req: &Value) -> Option<Value> {
     }
 }
 
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> io::Result<Option<Result<String, ()>>> {
+    let mut buf = Vec::new();
+    let mut oversized = false;
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            if buf.is_empty() && !oversized {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(nl) = chunk.iter().position(|&b| b == b'\n') {
+            if !oversized && buf.len().saturating_add(nl) <= max_bytes {
+                buf.extend_from_slice(&chunk[..nl]);
+            } else {
+                oversized = true;
+            }
+            reader.consume(nl + 1);
+            break;
+        }
+        let len = chunk.len();
+        if !oversized && buf.len().saturating_add(len) <= max_bytes {
+            buf.extend_from_slice(chunk);
+        } else {
+            oversized = true;
+        }
+        reader.consume(len);
+    }
+    if oversized {
+        return Ok(Some(Err(())));
+    }
+    String::from_utf8(buf)
+        .map(|s| Some(Ok(s)))
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
 pub fn run_mcp_stdio(cfg: McpPinnedConfig) -> ExitCode {
     let stdin = io::stdin();
+    let mut reader = stdin.lock();
     let mut stdout = io::stdout().lock();
-    for line_res in stdin.lock().lines() {
-        let Ok(line) = line_res else { break };
+    while let Ok(Some(line_res)) = read_bounded_line(&mut reader, MAX_MCP_LINE_BYTES) {
+        let line = match line_res {
+            Ok(s) => s,
+            Err(()) => {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32600, "message": "PayloadTooLarge: JSON-RPC line exceeds 2 MiB ceiling" }
+                });
+                let _ = writeln!(stdout, "{err_resp}");
+                let _ = stdout.flush();
+                continue;
+            }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;

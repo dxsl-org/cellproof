@@ -246,23 +246,31 @@ impl VerifierAdapter for VerusAdapter {
         // 4. Invoke Verus (`--crate-type=lib --output-json`), synthesizing a `verus!`
         // spec wrapper when source uses `verus!` and `.spec.toml` carries a contract.
         let _verus_tmp;
-        let verus_target = if let Some(harness_code) = synthesize_verus_harness(ctx, &src_text) {
-            match tempfile::tempdir() {
-                Ok(tmp) => {
-                    let hp = tmp.path().join("verus_spec_harness.rs");
-                    if std::fs::write(&hp, &harness_code).is_ok() {
-                        let hp_str = hp.to_string_lossy().into_owned();
-                        _verus_tmp = Some(tmp);
-                        hp_str
-                    } else {
-                        _verus_tmp = None;
-                        ctx.entry_file.to_string_lossy().into_owned()
-                    }
+        let verus_target = if has_nontrivial_contract(ctx) {
+            let synth_path = synthesize_verus_harness(ctx, &src_text).and_then(|harness_code| {
+                let tmp = tempfile::tempdir().ok()?;
+                let hp = tmp.path().join("verus_spec_harness.rs");
+                std::fs::write(&hp, &harness_code).ok()?;
+                Some((tmp, hp.to_string_lossy().into_owned()))
+            });
+            if let Some((tmp, hp_str)) = synth_path {
+                _verus_tmp = Some(tmp);
+                hp_str
+            } else {
+                if let Ok(res) = crate::source_qfbv::verify_source_function_qfbv(
+                    &src_text,
+                    "rust",
+                    ctx,
+                    &vac,
+                    weak_warning.clone(),
+                ) {
+                    return res;
                 }
-                Err(_) => {
-                    _verus_tmp = None;
-                    ctx.entry_file.to_string_lossy().into_owned()
-                }
+                return AdapterVerifyResult::blocked(
+                    AdapterStatus::SubsetRefused,
+                    "verus",
+                    "cannot synthesize Verus contract harness for nontrivial .spec.toml contract and source_qfbv fallback refused",
+                );
             }
         } else {
             _verus_tmp = None;
@@ -412,56 +420,98 @@ impl VerifierAdapter for KaniAdapter {
                     .join("\n"),
             );
         }
-        let _kani_tmp;
-        let (kani_args, synthesized) =
-            if let Some(harness_code) = synthesize_kani_harness(ctx, &src_text) {
-                match tempfile::tempdir() {
-                    Ok(tmp) => {
-                        let hp = tmp.path().join("kani_spec_harness.rs");
-                        if std::fs::write(&hp, &harness_code).is_ok() {
-                            let hp_str = hp.to_string_lossy().into_owned();
-                            _kani_tmp = Some(tmp);
-                            (
-                                vec![
-                                    String::from("--output-format=terse"),
-                                    String::from("--harness"),
-                                    String::from("__cellproof_kani_spec_harness"),
-                                    hp_str,
-                                ],
-                                true,
-                            )
-                        } else {
-                            _kani_tmp = None;
-                            (
-                                vec![
-                                    String::from("--output-format=terse"),
-                                    ctx.entry_file.to_string_lossy().into_owned(),
-                                ],
-                                false,
-                            )
-                        }
-                    }
-                    Err(_) => {
-                        _kani_tmp = None;
-                        (
-                            vec![
-                                String::from("--output-format=terse"),
-                                ctx.entry_file.to_string_lossy().into_owned(),
-                            ],
-                            false,
-                        )
-                    }
+        let sub = check_language_subset(&src_text, "rust", &src_label).unwrap();
+        if !sub.in_subset {
+            let mut r = AdapterVerifyResult::blocked(
+                AdapterStatus::SubsetRefused,
+                "cellproof-rust-subset",
+                AdapterVerifyResult::format_subset_findings(&sub.findings).join("\n"),
+            );
+            r.subset_findings = AdapterVerifyResult::format_subset_findings(&sub.findings);
+            return r;
+        }
+
+        let vac = match check_non_vacuous_smt(runner, &ctx.contract, &ctx.limits) {
+            Ok(v) if v.satisfiable => v,
+            Ok(v) => {
+                return AdapterVerifyResult::blocked(
+                    AdapterStatus::VacuousSpec,
+                    &v.engine,
+                    v.reason,
+                );
+            }
+            Err(e) => {
+                return AdapterVerifyResult::blocked(AdapterStatus::VacuousSpec, "vacuity", e);
+            }
+        };
+        let mut weak_warning = vac.weak_spec_warning.clone();
+        if let Ok(wv) = check_weak_spec(
+            runner,
+            &ctx.contract,
+            &ctx.return_type,
+            ctx.strict_spec,
+            &ctx.limits,
+        ) {
+            match wv {
+                WeakSpecVerdict::WeakSpecRefused { detail, .. } => {
+                    return AdapterVerifyResult::blocked(
+                        AdapterStatus::WeakSpecRefused,
+                        "mutation-sanity",
+                        detail,
+                    );
                 }
-            } else {
-                _kani_tmp = None;
+                WeakSpecVerdict::WeakSpecWarning { detail, .. } => {
+                    weak_warning = Some(detail);
+                }
+                WeakSpecVerdict::Strong => {}
+            }
+        }
+
+        let _kani_tmp;
+        let (kani_args, synthesized) = if has_nontrivial_contract(ctx) {
+            let synth = synthesize_kani_harness(ctx, &src_text).and_then(|harness_code| {
+                let tmp = tempfile::tempdir().ok()?;
+                let hp = tmp.path().join("kani_spec_harness.rs");
+                std::fs::write(&hp, &harness_code).ok()?;
+                Some((tmp, hp.to_string_lossy().into_owned()))
+            });
+            if let Some((tmp, hp_str)) = synth {
+                _kani_tmp = Some(tmp);
                 (
                     vec![
                         String::from("--output-format=terse"),
-                        ctx.entry_file.to_string_lossy().into_owned(),
+                        String::from("--harness"),
+                        String::from("__cellproof_kani_spec_harness"),
+                        hp_str,
                     ],
-                    false,
+                    true,
                 )
-            };
+            } else {
+                if let Ok(res) = crate::source_qfbv::verify_source_function_qfbv(
+                    &src_text,
+                    "rust",
+                    ctx,
+                    &vac,
+                    weak_warning.clone(),
+                ) {
+                    return res;
+                }
+                return AdapterVerifyResult::blocked(
+                    AdapterStatus::SubsetRefused,
+                    "kani",
+                    "cannot synthesize Kani contract harness for nontrivial .spec.toml contract and source_qfbv fallback refused",
+                );
+            }
+        } else {
+            _kani_tmp = None;
+            (
+                vec![
+                    String::from("--output-format=terse"),
+                    ctx.entry_file.to_string_lossy().into_owned(),
+                ],
+                false,
+            )
+        };
 
         let outcome = runner.run(&CommandSpec::new("kani", kani_args), &ctx.limits);
         let combined = format!("{}\n{}", outcome.stdout, outcome.stderr)
@@ -469,18 +519,14 @@ impl VerifierAdapter for KaniAdapter {
             .to_string();
         match outcome.status {
             RunStatus::ToolUnavailable => {
-                if let Ok(vac) = check_non_vacuous_smt(runner, &ctx.contract, &ctx.limits) {
-                    if vac.satisfiable {
-                        if let Ok(res) = crate::source_qfbv::verify_source_function_qfbv(
-                            &src_text,
-                            "rust",
-                            ctx,
-                            &vac,
-                            vac.weak_spec_warning.clone(),
-                        ) {
-                            return res;
-                        }
-                    }
+                if let Ok(res) = crate::source_qfbv::verify_source_function_qfbv(
+                    &src_text,
+                    "rust",
+                    ctx,
+                    &vac,
+                    weak_warning.clone(),
+                ) {
+                    return res;
                 }
                 AdapterVerifyResult::blocked(AdapterStatus::ToolUnavailable, "kani", combined)
             }
@@ -493,12 +539,12 @@ impl VerifierAdapter for KaniAdapter {
                     assurance_level: String::from(if synthesized { "V2" } else { "V1" }),
                     obligations: vec![
                         ObligationRecord {
-                            detail: String::from("kani-harness"),
+                            detail: format!("witness={:?}", vac.witness),
                             elapsed_ms: 1,
                             function: ctx.function_name.clone(),
                             kind: String::from("vacuity_sat"),
                             obligation_id: format!("{}::vacuity_sat", ctx.function_name),
-                            solver: String::from("ast-boundary-search"),
+                            solver: vac.engine,
                             status: String::from("Proved"),
                         },
                         ObligationRecord {
@@ -518,7 +564,7 @@ impl VerifierAdapter for KaniAdapter {
                     artifact_path: None,
                     artifact_sha256: None,
                     raw_output: combined,
-                    weak_spec_warning: None,
+                    weak_spec_warning: weak_warning,
                 }
             }
             _ => AdapterVerifyResult {
@@ -547,7 +593,7 @@ impl VerifierAdapter for KaniAdapter {
                 artifact_path: None,
                 artifact_sha256: None,
                 raw_output: combined,
-                weak_spec_warning: None,
+                weak_spec_warning: weak_warning,
             },
         }
     }
@@ -591,6 +637,7 @@ mod tests {
             v4_auto: false,
             x86_lean_pkg_dir: None,
             binary_artifact: None,
+            callee_contracts: BTreeMap::new(),
             limits: RunnerLimits::default(),
         };
 
@@ -600,20 +647,31 @@ mod tests {
         assert!(k_harness.contains("let result: u64 = sub(x, a);"));
         assert!(k_harness.contains("assert!((result == (x - a)));"));
 
+        let unavail = RunOutcome {
+            status: RunStatus::ToolUnavailable,
+            stdout: String::new(),
+            stderr: String::new(),
+            elapsed_ms: 0,
+        };
         let k_mock = MockRunner::new(
             ["kani"],
-            vec![RunOutcome {
-                status: RunStatus::Success,
-                stdout: String::from("VERIFICATION:- SUCCESSFUL\n"),
-                stderr: String::new(),
-                elapsed_ms: 6,
-            }],
+            vec![
+                unavail.clone(),
+                unavail.clone(),
+                RunOutcome {
+                    status: RunStatus::Success,
+                    stdout: String::from("VERIFICATION:- SUCCESSFUL\n"),
+                    stderr: String::new(),
+                    elapsed_ms: 6,
+                },
+            ],
         );
         let k_res = KaniAdapter.verify(&k_mock, &kani_ctx);
         assert_eq!(k_res.status, AdapterStatus::Proved);
         assert_eq!(k_res.assurance_level, "V2");
         let k_calls = k_mock.recorded_specs();
-        assert!(k_calls[0]
+        let k_call = k_calls.iter().find(|c| c.program == "kani").unwrap();
+        assert!(k_call
             .args
             .windows(2)
             .any(|w| w[0] == "--harness" && w[1] == "__cellproof_kani_spec_harness"));
@@ -632,12 +690,6 @@ mod tests {
             .contains("pub fn __cellproof_verus_spec_harness(x: u64, a: u64) -> (result: u64)"));
         assert!(v_harness.contains("sub(x, a)"));
 
-        let unavail = RunOutcome {
-            status: RunStatus::ToolUnavailable,
-            stdout: String::new(),
-            stderr: String::new(),
-            elapsed_ms: 0,
-        };
         let v_mock = MockRunner::new(
             ["verus"],
             vec![

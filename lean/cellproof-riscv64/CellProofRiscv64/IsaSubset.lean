@@ -24,6 +24,9 @@ inductive BCond where
 
 structure RvState where
   regs : Reg → BitVec 64 := fun _ => 0#64
+  stack : List (BitVec 64) := []
+  memBase : BitVec 64 := 0#64
+  memSlice : List (BitVec 8) := []
 
 /-- Per RV64I specification, `*W` 32-bit operations sign-extend bit 31 to 64 bits. -/
 @[simp] def maskW : Width → BitVec 64 → BitVec 64
@@ -53,8 +56,16 @@ structure RvState where
   | .ltu => BitVec.ult a b
   | .geu => !BitVec.ult a b
 
+@[simp] def fetchByte : List (BitVec 8) → Nat → Option (BitVec 8)
+  | [], _ => none
+  | b :: _, 0 => some b
+  | _ :: bs, n + 1 => fetchByte bs n
+
 inductive Instr where
   | nop
+  | pushReg (src : Reg)
+  | popReg (dst : Reg)
+  | loadByteChecked (dst : Reg) (idx : Nat)
   | li (rd : Reg) (imm : BitVec 64)
   | auipc (rd : Reg) (val : BitVec 64)
   | mv (rd : Reg) (rs : Reg)
@@ -133,6 +144,21 @@ inductive Instr where
     | some ins =>
       match ins with
       | .nop => stepProg prog entry fuel (pc + 1) s
+      | .pushReg src =>
+        if s.stack.length < 16 then
+          stepProg prog entry fuel (pc + 1) { s with stack := (s.get src) :: s.stack }
+        else
+          (false, 0#64)
+      | .popReg dst =>
+        match s.stack with
+        | [] => (false, 0#64)
+        | top :: rest =>
+          let s1 := { s with stack := rest }
+          stepProg prog entry fuel (pc + 1) (s1.set .w64 dst top)
+      | .loadByteChecked dst idx =>
+        match fetchByte s.memSlice idx with
+        | none => (false, 0#64)
+        | some b => stepProg prog entry fuel (pc + 1) (s.set .w64 dst (b.zeroExtend 64))
       | .li rd imm => stepProg prog entry fuel (pc + 1) (s.set .w64 rd imm)
       | .auipc rd val => stepProg prog entry fuel (pc + 1) (s.set .w64 rd val)
       | .mv rd rs => stepProg prog entry fuel (pc + 1) (s.set .w64 rd (s.get rs))
@@ -205,7 +231,7 @@ inductive Instr where
         if evalBCond cc (s.get rs1) (s.get rs2) then stepProg prog entry fuel tgt s
         else stepProg prog entry fuel (pc + 1) s
       | .ret =>
-        if calleeSavedPreserved entry s then (true, s.get .x10) else (false, 0#64)
+        if s.stack.isEmpty && calleeSavedPreserved entry s then (true, s.get .x10) else (false, 0#64)
       | .unsupported _ => (false, 0#64)
 
 /-- Execute up to `fuel` steps starting at `pc`, returning `(ok, x10, x11)` (`a0, a1`) for
@@ -219,6 +245,21 @@ inductive Instr where
     | some ins =>
       match ins with
       | .nop => stepProgPair prog entry fuel (pc + 1) s
+      | .pushReg src =>
+        if s.stack.length < 16 then
+          stepProgPair prog entry fuel (pc + 1) { s with stack := (s.get src) :: s.stack }
+        else
+          (false, 0#64, 0#64)
+      | .popReg dst =>
+        match s.stack with
+        | [] => (false, 0#64, 0#64)
+        | top :: rest =>
+          let s1 := { s with stack := rest }
+          stepProgPair prog entry fuel (pc + 1) (s1.set .w64 dst top)
+      | .loadByteChecked dst idx =>
+        match fetchByte s.memSlice idx with
+        | none => (false, 0#64, 0#64)
+        | some b => stepProgPair prog entry fuel (pc + 1) (s.set .w64 dst (b.zeroExtend 64))
       | .li rd imm => stepProgPair prog entry fuel (pc + 1) (s.set .w64 rd imm)
       | .auipc rd val => stepProgPair prog entry fuel (pc + 1) (s.set .w64 rd val)
       | .mv rd rs => stepProgPair prog entry fuel (pc + 1) (s.set .w64 rd (s.get rs))
@@ -291,7 +332,7 @@ inductive Instr where
         if evalBCond cc (s.get rs1) (s.get rs2) then stepProgPair prog entry fuel tgt s
         else stepProgPair prog entry fuel (pc + 1) s
       | .ret =>
-        if calleeSavedPreserved entry s then (true, s.get .x10, s.get .x11) else (false, 0#64, 0#64)
+        if s.stack.isEmpty && calleeSavedPreserved entry s then (true, s.get .x10, s.get .x11) else (false, 0#64, 0#64)
       | .unsupported _ => (false, 0#64, 0#64)
 
 end CellProofRiscv64

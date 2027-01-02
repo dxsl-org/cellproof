@@ -12,9 +12,10 @@ use cellproof_core::subsets::{extract_function_param_order, extract_toml_params_
 use cellproof_core::vacuity_ast::ContractSpec;
 use cellproof_engine::adapters::x86_elf_v4::X86ElfLeanV4Adapter;
 use cellproof_engine::adapters::{
-    AdapterRegistry, AdapterStatus, AdapterVerifyResult, VerifierAdapter, VerifyRequestContext,
+    AdapterRegistry, AdapterStatus, AdapterVerifyResult, CalleeContractSummary, VerifierAdapter,
+    VerifyRequestContext,
 };
-use cellproof_engine::binary_verify::verify_binary_b2_smt;
+use cellproof_engine::binary_verify::verify_binary_b2_smt_with_callees;
 use cellproof_engine::freshness::{compute_closure_digest, discover_source_closure, sha256_file};
 use cellproof_engine::manual_fallback::verify_with_manual_fallback;
 use cellproof_engine::runner::container::ContainerRunner;
@@ -23,7 +24,7 @@ use cellproof_engine::runner::wsl::WslRunner;
 use cellproof_engine::runner::{CommandRunner, RunnerLimits};
 use serde::Deserialize;
 
-use crate::cmd_lock::verify_lock_file;
+use crate::cmd_lock::enforce_workspace_lock_policy;
 use crate::cmd_scan::infer_language;
 
 #[derive(Clone, Debug, Deserialize)]
@@ -322,9 +323,14 @@ pub fn execute_verify_with_runner_in_root(
     opts: &VerifyCliOpts,
     root: &Path,
 ) -> Result<AdapterVerifyResult, String> {
-    if let Some(lock_path) = &opts.lock {
-        verify_lock_file(lock_path, opts.pubkey.as_deref(), None, root)?;
-    }
+    enforce_workspace_lock_policy(
+        root,
+        opts.lock.as_deref(),
+        opts.pubkey.as_deref(),
+        None,
+        None,
+        &[opts.spec.as_path()],
+    )?;
     let spec_doc = load_spec_toml(&opts.spec)?;
     let entry_is_binary = std::fs::read(&opts.entry)
         .map(|b| looks_like_binary(&b))
@@ -372,6 +378,32 @@ pub fn execute_verify_with_runner_in_root(
         .then(|| std::fs::read_to_string(&opts.entry).ok())
         .flatten();
 
+    let all_summaries: BTreeMap<String, CalleeContractSummary> = resolved_fns
+        .iter()
+        .map(|fspec| {
+            let mut po = fspec.param_order.clone();
+            if let Some(src_text) = &src_text_opt {
+                let src_order = extract_function_param_order(src_text, &lang, &fspec.function);
+                if !src_order.is_empty() {
+                    po = src_order;
+                }
+            }
+            (
+                fspec.function.clone(),
+                CalleeContractSummary {
+                    contract: ContractSpec {
+                        function: fspec.function.clone(),
+                        params: fspec.params.clone(),
+                        requires_expr: fspec.requires.clone(),
+                        ensures_expr: fspec.ensures.clone(),
+                    },
+                    param_order: po,
+                    return_type: fspec.return_type.clone(),
+                },
+            )
+        })
+        .collect();
+
     for fspec in &resolved_fns {
         let mut effective_param_order = fspec.param_order.clone();
         if let Some(src_text) = &src_text_opt {
@@ -388,6 +420,8 @@ pub fn execute_verify_with_runner_in_root(
             ensures_expr: fspec.ensures.clone(),
         };
 
+        let mut sibs = all_summaries.clone();
+        sibs.remove(&fspec.function);
         let fn_v4_auto = effective_v4_auto || fspec.v4_auto;
         let ctx = VerifyRequestContext {
             language: lang.clone(),
@@ -406,6 +440,7 @@ pub fn execute_verify_with_runner_in_root(
             v4_auto: fn_v4_auto,
             x86_lean_pkg_dir: None,
             binary_artifact: opts.binary.clone(),
+            callee_contracts: sibs,
             limits: RunnerLimits::default(),
         };
 
@@ -488,7 +523,7 @@ pub fn execute_verify_with_runner_in_root(
                     v4_ctx.v4_auto = true;
                     X86ElfLeanV4Adapter.verify(runner, &v4_ctx)
                 } else {
-                    verify_binary_b2_smt(
+                    verify_binary_b2_smt_with_callees(
                         runner,
                         bin_path,
                         &contract,
@@ -497,6 +532,7 @@ pub fn execute_verify_with_runner_in_root(
                         opts.strict_spec,
                         None,
                         &ctx.limits,
+                        &ctx.callee_contracts,
                     )
                 };
                 if bin_res.status != AdapterStatus::Proved {
@@ -511,11 +547,7 @@ pub fn execute_verify_with_runner_in_root(
                         res.obligations.push(ob);
                     }
                 }
-                if bin_res.assurance_level == "V4" {
-                    res.assurance_level = String::from("V4");
-                } else if bin_res.assurance_level == "V3" && res.assurance_level != "V4" {
-                    res.assurance_level = String::from("V3");
-                }
+                res.assurance_level = bin_res.assurance_level;
                 res.artifact_path = bin_res.artifact_path;
                 res.artifact_sha256 = bin_res.artifact_sha256;
             }

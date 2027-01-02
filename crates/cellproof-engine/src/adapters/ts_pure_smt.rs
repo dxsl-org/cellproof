@@ -52,9 +52,26 @@ fn translate_pure_ts_body_to_smt(
     params: &BTreeMap<String, String>,
 ) -> Result<String, String> {
     let marker = format!("function {fn_name}");
-    let start = ts_code
-        .find(&marker)
-        .ok_or_else(|| format!("function '{fn_name}' not found in TS source"))?;
+    let mut search_from = 0usize;
+    let mut found_start = None;
+    let bytes = ts_code.as_bytes();
+    while let Some(rel) = ts_code[search_from..].find(&marker) {
+        let pos = search_from + rel;
+        let left_ok = pos == 0
+            || !(bytes[pos - 1].is_ascii_alphanumeric()
+                || bytes[pos - 1] == b'_'
+                || bytes[pos - 1] == b'$');
+        let after = pos + marker.len();
+        let right_ok = after < bytes.len()
+            && matches!(bytes[after], b'(' | b'<' | b' ' | b'\t' | b'\n' | b'\r');
+        if left_ok && right_ok {
+            found_start = Some(pos);
+            break;
+        }
+        search_from = pos + 1;
+    }
+    let start =
+        found_start.ok_or_else(|| format!("function '{fn_name}' not found in TS source"))?;
     let brace_open = ts_code[start..]
         .find('{')
         .ok_or("missing function body '{'")?
@@ -289,8 +306,13 @@ impl VerifierAdapter for TsPureSmtAdapter {
         } else {
             "Int"
         };
+        let ret_safe53_cond = if ctx.return_type.trim().eq_ignore_ascii_case("safeint53") {
+            "(and (>= result (- 9007199254740991)) (<= result 9007199254740991))"
+        } else {
+            "true"
+        };
         let script = format!(
-            "(set-option :smt.random_seed {})\n(set-option :timeout 5000)\n{decls}(declare-const result {ret_sort})\n(assert (= result {body_smt}))\n(assert (and {req_smt} (not {ens_smt})))\n(check-sat)\n(get-model)\n",
+            "(set-option :smt.random_seed {})\n(set-option :timeout 5000)\n{decls}(declare-const result {ret_sort})\n(assert (= result {body_smt}))\n(assert (and {req_smt} (not (and {ret_safe53_cond} {ens_smt}))))\n(check-sat)\n(get-model)\n",
             ctx.limits.smt_seed
         );
         let outcome = runner.run(
@@ -427,6 +449,7 @@ mod tests {
             v4_auto: false,
             x86_lean_pkg_dir: None,
             binary_artifact: None,
+            callee_contracts: BTreeMap::new(),
             limits: RunnerLimits::default(),
         };
         let mock = MockRunner::new(

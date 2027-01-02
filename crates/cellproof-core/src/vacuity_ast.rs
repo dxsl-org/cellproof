@@ -571,6 +571,8 @@ impl Parser {
                             | "wrapping_add"
                             | "wrapping_sub"
                             | "wrapping_mul"
+                            | "floor_div"
+                            | "floor_mod"
                     ) {
                         return Err(format!("disallowed call in contract predicate: {name}"));
                     }
@@ -605,7 +607,11 @@ impl Parser {
                     }
                     if matches!(
                         name.as_str(),
-                        "wrapping_add" | "wrapping_sub" | "wrapping_mul"
+                        "wrapping_add"
+                            | "wrapping_sub"
+                            | "wrapping_mul"
+                            | "floor_div"
+                            | "floor_mod"
                     ) && args.len() != 2
                     {
                         return Err(format!("{name}() requires exactly 2 arguments"));
@@ -1031,6 +1037,39 @@ pub fn eval_expr(expr: &Expr, env: &BTreeMap<String, Val>) -> Result<Val, String
                     _ => Err(String::from("wrapping_mul() requires two integers")),
                 }
             }
+            "floor_div" if args.len() == 2 => {
+                match (eval_expr(&args[0], env)?, eval_expr(&args[1], env)?) {
+                    (Val::Int(a), Val::Int(b)) => {
+                        if b == 0 {
+                            Err(String::from("floor_div division by zero"))
+                        } else {
+                            let mut q = a / b;
+                            let r = a % b;
+                            if r != 0 && (a < 0) != (b < 0) {
+                                q = q.saturating_sub(1);
+                            }
+                            Ok(Val::Int(q))
+                        }
+                    }
+                    _ => Err(String::from("floor_div() requires two integers")),
+                }
+            }
+            "floor_mod" if args.len() == 2 => {
+                match (eval_expr(&args[0], env)?, eval_expr(&args[1], env)?) {
+                    (Val::Int(a), Val::Int(b)) => {
+                        if b == 0 {
+                            Err(String::from("floor_mod modulo by zero"))
+                        } else {
+                            let mut r = a % b;
+                            if r != 0 && (a < 0) != (b < 0) {
+                                r = r.saturating_add(b);
+                            }
+                            Ok(Val::Int(r))
+                        }
+                    }
+                    _ => Err(String::from("floor_mod() requires two integers")),
+                }
+            }
             _ => Err(format!("invalid builtin call: {name}")),
         },
     }
@@ -1046,8 +1085,11 @@ fn eval_expr_with_old(expr: &Expr, env: &BTreeMap<String, Val>) -> Result<Val, S
     eval_expr(expr, &old_env)
 }
 
-/// Maximum number of elements expanded for a fixed-size array parameter in `.spec.toml`.
+/// Maximum number of elements expanded for a fixed-size array or bounded slice parameter in `.spec.toml`.
 pub const MAX_SPEC_ARRAY_LEN: usize = 32;
+
+/// Default symbolic length ceiling for unsized bounded slice parameters (`&[T]`, `[]const T`, `list[T]`, `T[]`).
+pub const DEFAULT_SPEC_SLICE_MAX_LEN: usize = 8;
 
 /// Parsed composite or mutating specification parameter/return type.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1056,6 +1098,11 @@ pub enum CompositeType {
     FixedArray {
         elem: String,
         len: usize,
+        mutable: bool,
+    },
+    BoundedSlice {
+        elem: String,
+        max_len: usize,
         mutable: bool,
     },
     Struct {
@@ -1148,15 +1195,87 @@ pub fn parse_composite_type(type_name: &str) -> Option<CompositeType> {
         }
     }
 
-    if inner.starts_with('[') && inner.ends_with(']') {
-        let body = &inner[1..inner.len() - 1];
-        let (elem_part, len_part) = body.rsplit_once(';')?;
-        let elem = elem_part.trim();
-        let len: usize = len_part.trim().parse().ok()?;
-        if (1..=MAX_SPEC_ARRAY_LEN).contains(&len) && !elem.is_empty() {
-            return Some(CompositeType::FixedArray {
+    // Zig slices: `[]const T` (immutable) or `[]T` (mutable)
+    if let Some(rest) = inner.strip_prefix("[]") {
+        let rest_t = rest.trim();
+        let (elem, slice_mut) = if let Some(c) = rest_t.strip_prefix("const ") {
+            (c.trim(), false)
+        } else {
+            (rest_t, true)
+        };
+        if !elem.is_empty() {
+            return Some(CompositeType::BoundedSlice {
                 elem: String::from(elem),
-                len,
+                max_len: DEFAULT_SPEC_SLICE_MAX_LEN,
+                mutable: mutable || slice_mut,
+            });
+        }
+        return None;
+    }
+
+    // Python `list[T]` / `List[T]`
+    if !mutable {
+        let lower = inner.to_ascii_lowercase();
+        if (lower.starts_with("list[") || lower.starts_with("sequence[")) && inner.ends_with(']') {
+            let open = inner.find('[')?;
+            let elem = inner[open + 1..inner.len() - 1].trim();
+            if !elem.is_empty() {
+                return Some(CompositeType::BoundedSlice {
+                    elem: String::from(elem),
+                    max_len: DEFAULT_SPEC_SLICE_MAX_LEN,
+                    mutable: false,
+                });
+            }
+            return None;
+        }
+        // TypeScript `readonly T[]` / `T[]`
+        let ts_body = inner
+            .strip_prefix("readonly ")
+            .map(str::trim)
+            .unwrap_or(inner);
+        if let Some(elem) = ts_body.strip_suffix("[]") {
+            let elem = elem.trim();
+            if !elem.is_empty() && !elem.contains('[') {
+                return Some(CompositeType::BoundedSlice {
+                    elem: String::from(elem),
+                    max_len: DEFAULT_SPEC_SLICE_MAX_LEN,
+                    mutable: !inner.starts_with("readonly "),
+                });
+            }
+        }
+    }
+
+    if inner.starts_with('[') && inner.ends_with(']') {
+        let body = inner[1..inner.len() - 1].trim();
+        if let Some((elem_part, len_part)) = body.rsplit_once(';') {
+            let elem = elem_part.trim();
+            let len_s = len_part.trim();
+            if let Some(cap_s) = len_s.strip_prefix("<=") {
+                let max_len: usize = cap_s.trim().parse().ok()?;
+                if (1..=MAX_SPEC_ARRAY_LEN).contains(&max_len) && !elem.is_empty() {
+                    return Some(CompositeType::BoundedSlice {
+                        elem: String::from(elem),
+                        max_len,
+                        mutable,
+                    });
+                }
+                return None;
+            }
+            let len: usize = len_s.parse().ok()?;
+            if (1..=MAX_SPEC_ARRAY_LEN).contains(&len) && !elem.is_empty() {
+                return Some(CompositeType::FixedArray {
+                    elem: String::from(elem),
+                    len,
+                    mutable,
+                });
+            }
+            return None;
+        }
+        // Rust slice `&[T]` / `&mut [T]` or `[T]`
+        if !body.is_empty() {
+            return Some(CompositeType::BoundedSlice {
+                elem: String::from(body),
+                max_len: DEFAULT_SPEC_SLICE_MAX_LEN,
                 mutable,
             });
         }
@@ -1223,6 +1342,12 @@ pub fn expand_named_type(prefix: &str, type_name: &str, out: &mut BTreeMap<Strin
         }
         Some(CompositeType::FixedArray { elem, len, .. }) => {
             for idx in 0..len {
+                expand_named_type(&format!("{prefix}[{idx}]"), &elem, out);
+            }
+        }
+        Some(CompositeType::BoundedSlice { elem, max_len, .. }) => {
+            out.insert(format!("{prefix}.len"), String::from("usize"));
+            for idx in 0..max_len {
                 expand_named_type(&format!("{prefix}[{idx}]"), &elem, out);
             }
         }
@@ -1439,8 +1564,21 @@ pub fn check_contract_non_vacuous(spec: &ContractSpec) -> Result<VacuityResult, 
     collect_int_consts(&req_ast, &mut req_consts);
 
     let mut domains = Vec::with_capacity(param_names.len());
+    // Track bounded slice length caps so `<slice>.len` witnesses stay within `0..=max_len`.
+    let mut slice_len_caps: BTreeMap<String, i128> = BTreeMap::new();
+    for (pname, pty) in &spec.params {
+        if let Some(CompositeType::BoundedSlice { max_len, .. }) = parse_composite_type(pty) {
+            slice_len_caps.insert(format!("{pname}.len"), max_len as i128);
+        }
+    }
     for name in &param_names {
         let mut dom = candidate_domain(&expanded_params[name], &consts)?;
+        if let Some(&cap) = slice_len_caps.get(name) {
+            dom.retain(|v| matches!(v, Val::Int(i) if *i >= 0 && *i <= cap));
+            if dom.is_empty() {
+                dom.push(Val::Int(0));
+            }
+        }
         if dom.len() > per_dim_cap {
             // Prioritize 0, 1, and constants explicitly mentioned in `requires`
             dom.sort_by_key(|v| match v {
@@ -1617,6 +1755,32 @@ pub fn expr_to_c_or_rust(expr: &Expr, is_rust: bool) -> Result<String, String> {
                 let a = expr_to_c_or_rust(&args[0], is_rust)?;
                 Ok(format!("(__old_{a})"))
             }
+            "floor_div" if args.len() == 2 => {
+                let a = expr_to_c_or_rust(&args[0], is_rust)?;
+                let b = expr_to_c_or_rust(&args[1], is_rust)?;
+                if is_rust {
+                    Ok(format!(
+                        "(({a}) / ({b}) - (if (({a}) % ({b})) != 0 && ((({a}) < 0) != (({b}) < 0)) {{ 1 }} else {{ 0 }}))"
+                    ))
+                } else {
+                    Ok(format!(
+                        "(({a}) / ({b}) - (((({a}) % ({b})) != 0 && ((({a}) < 0) != (({b}) < 0))) ? 1 : 0))"
+                    ))
+                }
+            }
+            "floor_mod" if args.len() == 2 => {
+                let a = expr_to_c_or_rust(&args[0], is_rust)?;
+                let b = expr_to_c_or_rust(&args[1], is_rust)?;
+                if is_rust {
+                    Ok(format!(
+                        "(({a}) % ({b}) + (if (({a}) % ({b})) != 0 && ((({a}) < 0) != (({b}) < 0)) {{ ({b}) }} else {{ 0 }}))"
+                    ))
+                } else {
+                    Ok(format!(
+                        "(({a}) % ({b}) + (((({a}) % ({b})) != 0 && ((({a}) < 0) != (({b}) < 0))) ? ({b}) : 0))"
+                    ))
+                }
+            }
             _ => Err(format!(
                 "unsupported call '{name}' in C/Rust predicate emitter"
             )),
@@ -1683,6 +1847,16 @@ pub fn expr_to_python(expr: &Expr) -> Result<String, String> {
             "old" if args.len() == 1 => {
                 let a = expr_to_python(&args[0])?;
                 Ok(format!("(__old_{a})"))
+            }
+            "floor_div" if args.len() == 2 => {
+                let a = expr_to_python(&args[0])?;
+                let b = expr_to_python(&args[1])?;
+                Ok(format!("(({a}) // ({b}))"))
+            }
+            "floor_mod" if args.len() == 2 => {
+                let a = expr_to_python(&args[0])?;
+                let b = expr_to_python(&args[1])?;
+                Ok(format!("(({a}) % ({b}))"))
             }
             _ => Err(format!(
                 "unsupported call '{name}' in Python predicate emitter"
@@ -1836,5 +2010,102 @@ mod tests {
         res_env.insert(String::from("res.value"), Val::Int(0));
         res_env.insert(String::from("res.err"), Val::Int(7));
         assert_eq!(eval_expr(&res_ast, &res_env).unwrap(), Val::Bool(true));
+    }
+
+    #[test]
+    fn floor_div_and_floor_mod_match_python_negative_semantics() {
+        let mut env = BTreeMap::new();
+        env.insert(String::from("a"), Val::Int(-7));
+        env.insert(String::from("b"), Val::Int(2));
+        env.insert(String::from("c"), Val::Int(-2));
+        assert_eq!(
+            eval_expr(&parse_predicate("floor_div(a, b)").unwrap(), &env).unwrap(),
+            Val::Int(-4)
+        );
+        assert_eq!(
+            eval_expr(&parse_predicate("floor_mod(a, b)").unwrap(), &env).unwrap(),
+            Val::Int(1)
+        );
+        assert_eq!(
+            eval_expr(&parse_predicate("floor_div(7, c)").unwrap(), &env).unwrap(),
+            Val::Int(-4)
+        );
+        assert_eq!(
+            eval_expr(&parse_predicate("floor_mod(7, c)").unwrap(), &env).unwrap(),
+            Val::Int(-1)
+        );
+        // Truncated division `/` and `%` differ from floor_div/floor_mod on negative dividends
+        assert_eq!(
+            eval_expr(&parse_predicate("a / b").unwrap(), &env).unwrap(),
+            Val::Int(-3)
+        );
+        assert_eq!(
+            eval_expr(&parse_predicate("a % b").unwrap(), &env).unwrap(),
+            Val::Int(-1)
+        );
+    }
+
+    #[test]
+    fn bounded_slice_types_parse_expand_and_check_non_vacuous() {
+        assert_eq!(
+            parse_composite_type("&[u8]"),
+            Some(CompositeType::BoundedSlice {
+                elem: String::from("u8"),
+                max_len: DEFAULT_SPEC_SLICE_MAX_LEN,
+                mutable: false,
+            })
+        );
+        assert_eq!(
+            parse_composite_type("&mut [u64; <= 12]"),
+            Some(CompositeType::BoundedSlice {
+                elem: String::from("u64"),
+                max_len: 12,
+                mutable: true,
+            })
+        );
+        assert_eq!(
+            parse_composite_type("[]const u32"),
+            Some(CompositeType::BoundedSlice {
+                elem: String::from("u32"),
+                max_len: DEFAULT_SPEC_SLICE_MAX_LEN,
+                mutable: false,
+            })
+        );
+        assert_eq!(
+            parse_composite_type("list[int]"),
+            Some(CompositeType::BoundedSlice {
+                elem: String::from("int"),
+                max_len: DEFAULT_SPEC_SLICE_MAX_LEN,
+                mutable: false,
+            })
+        );
+        assert_eq!(
+            parse_composite_type("bigint[]"),
+            Some(CompositeType::BoundedSlice {
+                elem: String::from("bigint"),
+                max_len: DEFAULT_SPEC_SLICE_MAX_LEN,
+                mutable: true,
+            })
+        );
+
+        let mut exp = BTreeMap::new();
+        expand_named_type("s", "&[u8; <= 3]", &mut exp);
+        assert_eq!(exp.get("s.len").map(String::as_str), Some("usize"));
+        assert_eq!(exp.get("s[0]").map(String::as_str), Some("u8"));
+        assert_eq!(exp.get("s[2]").map(String::as_str), Some("u8"));
+        assert!(!exp.contains_key("s[3]"));
+
+        let spec = ContractSpec {
+            function: String::from("first_byte"),
+            params: BTreeMap::from([(String::from("s"), String::from("&[u8; <= 4]"))]),
+            requires_expr: String::from("s.len >= 1 && s.len <= 4"),
+            ensures_expr: String::from("result == s[0]"),
+        };
+        let vac = check_contract_non_vacuous(&spec).unwrap();
+        assert!(
+            vac.satisfiable,
+            "bounded slice vacuity failed: {}",
+            vac.reason
+        );
     }
 }

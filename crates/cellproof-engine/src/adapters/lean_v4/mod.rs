@@ -23,6 +23,54 @@ use crate::mutation_sanity::{check_weak_spec, WeakSpecVerdict};
 use crate::runner::{CommandRunner, CommandSpec, RunStatus};
 use crate::vacuity_smt::check_non_vacuous_smt;
 
+fn extract_lean_theorem_header<'a>(stripped: &'a str, theorem_name: &str) -> Option<&'a str> {
+    for kw in ["theorem", "lemma"] {
+        let mut pos = 0usize;
+        while let Some(rel) = stripped[pos..].find(kw) {
+            let start = pos + rel;
+            let bytes = stripped.as_bytes();
+            let left_ok = start == 0
+                || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+            let after_kw = start + kw.len();
+            if left_ok && after_kw < bytes.len() && bytes[after_kw].is_ascii_whitespace() {
+                let rest = stripped[after_kw..].trim_start();
+                if let Some(after_name) = rest.strip_prefix(theorem_name) {
+                    let boundary = after_name.is_empty()
+                        || !after_name
+                            .as_bytes()
+                            .first()
+                            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+                    if boundary {
+                        let end = after_name.find(":=").unwrap_or(after_name.len());
+                        return Some(after_name[..end].trim());
+                    }
+                }
+            }
+            pos = after_kw;
+        }
+    }
+    None
+}
+
+fn collect_lean_spec_idents(stripped_spec: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in stripped_spec.lines() {
+        let t = line.trim();
+        for kw in ["def ", "abbrev ", "theorem ", "structure ", "inductive "] {
+            if let Some(rest) = t.strip_prefix(kw) {
+                let id: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
+                    .collect();
+                if !id.is_empty() && !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+        }
+    }
+    out
+}
+
 pub struct X86ElfLeanV4Adapter;
 
 impl VerifierAdapter for X86ElfLeanV4Adapter {
@@ -303,6 +351,56 @@ impl VerifierAdapter for X86ElfLeanV4Adapter {
                 return AdapterVerifyResult::blocked(AdapterStatus::VacuousSpec, "vacuity", e);
             }
         };
+        let mut weak_warning = vac.weak_spec_warning.clone();
+        if let Ok(wv) = check_weak_spec(
+            runner,
+            &ctx.contract,
+            &ctx.return_type,
+            ctx.strict_spec,
+            &ctx.limits,
+        ) {
+            match wv {
+                WeakSpecVerdict::WeakSpecRefused { detail, .. } => {
+                    return AdapterVerifyResult::blocked(
+                        AdapterStatus::WeakSpecRefused,
+                        "mutation-sanity",
+                        detail,
+                    );
+                }
+                WeakSpecVerdict::WeakSpecWarning { detail, .. } => weak_warning = Some(detail),
+                WeakSpecVerdict::Strong => {}
+            }
+        }
+
+        // Verify theorem statement in untrusted v4_proof_file binds to extractedProg / v4_spec_file
+        let stripped_spec = cellproof_core::lexer::strip_lean_noncode(&spec_text);
+        let stripped_proof = cellproof_core::lexer::strip_lean_noncode(&proof_text);
+        let spec_idents = collect_lean_spec_idents(&stripped_spec);
+        let Some(thm_hdr) = extract_lean_theorem_header(&stripped_proof, theorem_name) else {
+            return AdapterVerifyResult::blocked(
+                AdapterStatus::AntiCheatBlocked,
+                "x86-elf-v4",
+                format!("v4_proof_file does not declare theorem '{theorem_name}'"),
+            );
+        };
+        let compact_hdr: String = thm_hdr.chars().filter(|c| !c.is_whitespace()).collect();
+        let trivial_true = compact_hdr == ":True" || compact_hdr.ends_with(":True");
+        let binds_spec_or_prog = thm_hdr.contains("extractedProg")
+            || spec_idents.iter().any(|id| thm_hdr.contains(id.as_str()));
+        if trivial_true || !binds_spec_or_prog {
+            return AdapterVerifyResult::blocked(
+                AdapterStatus::AntiCheatBlocked,
+                "x86-elf-v4",
+                format!(
+                    "v4_proof_file theorem '{theorem_name}' statement does not reference extractedProg or any specification definition from v4_spec_file"
+                ),
+            );
+        }
+        let expected_type_check = if spec_idents.iter().any(|id| id == "ExpectedTheoremType") {
+            format!("example : ExpectedTheoremType := @{theorem_name}\n")
+        } else {
+            String::new()
+        };
 
         let (sym_raw_name, sym_arch, sym_vaddr, sym_bytes): (String, BinaryArch, u64, &[u8]) =
             match extract_elf64_x86_symbol(&elf_bytes, &ctx.function_name) {
@@ -378,7 +476,7 @@ impl VerifierAdapter for X86ElfLeanV4Adapter {
         );
         let driver = tmp.path().join("v4_driver.lean");
         let driver_src = format!(
-            "import {lean_pkg}\n{prog_def}\n{spec_text}\n{proof_text}\n#print axioms {theorem_name}\n"
+            "import {lean_pkg}\n{prog_def}\n{spec_text}\n{proof_text}\n{expected_type_check}#print axioms {theorem_name}\n"
         );
         if std::fs::write(&driver, driver_src).is_err() {
             return AdapterVerifyResult::blocked(
@@ -491,7 +589,7 @@ impl VerifierAdapter for X86ElfLeanV4Adapter {
             artifact_path: Some(ctx.entry_file.to_string_lossy().replace('\\', "/")),
             artifact_sha256: Some(elf_sha),
             raw_output: combined,
-            weak_spec_warning: vac.weak_spec_warning,
+            weak_spec_warning: weak_warning,
         }
     }
 }
@@ -666,6 +764,7 @@ mod tests {
             v4_auto: true,
             x86_lean_pkg_dir: None,
             binary_artifact: None,
+            callee_contracts: BTreeMap::new(),
             limits: RunnerLimits::default(),
         };
 
@@ -831,6 +930,7 @@ mod tests {
             v4_auto: true,
             x86_lean_pkg_dir: None,
             binary_artifact: None,
+            callee_contracts: BTreeMap::new(),
             limits: RunnerLimits::default(),
         };
 

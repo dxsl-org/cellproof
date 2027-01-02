@@ -11,6 +11,7 @@
 
 pub mod adapters;
 pub mod binary_verify;
+pub mod bug_hunt;
 pub mod bundle_guard;
 pub mod cegis;
 pub mod compiler;
@@ -21,6 +22,7 @@ pub mod manual_fallback;
 pub mod mutation_sanity;
 pub mod qfbv_solver;
 pub mod runner;
+pub mod source_fuzz;
 pub mod source_qfbv;
 pub mod spec_infer;
 pub mod toolchain_pack;

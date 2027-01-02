@@ -14,10 +14,12 @@ use crate::receipt::{
 
 /// 8-byte trailer magic appended after the 64-byte `CPRF` proof note for universal
 /// post-link embedding across ELF64, PE32+, and Mach-O 64 binaries.
+mod dwarf;
 mod elf64;
 mod macho64;
 mod pe64;
 
+pub use dwarf::{resolve_binary_addr_line, resolve_debug_line_addr, DwarfLineLocation};
 use elf64::{parse_elf64, try_embed_elf64_note_section};
 use macho64::{
     extract_macho64_cprf_section, parse_macho64, select_macho_slice,
@@ -782,6 +784,9 @@ pub fn extract_binary_function_for_arch<'a>(
             format!("symbol '{}' has zero byte size", sym.raw_name),
         ));
     }
+    if inspection.format == BinaryFormat::Elf64 {
+        elf64::check_elf64_symbol_relocations(slice, sym.file_offset, sym.size)?;
+    }
     let bytes = slice
         .get(sym.file_offset..sym.file_offset.saturating_add(sym.size))
         .ok_or_else(|| {
@@ -853,6 +858,9 @@ pub fn extract_binary_function_by_addr_for_arch<'a>(
     let delta = target_addr.saturating_sub(sym.addr) as usize;
     let start = sym.file_offset.saturating_add(delta);
     let end = sym.file_offset.saturating_add(sym.size);
+    if inspection.format == BinaryFormat::Elf64 {
+        elf64::check_elf64_symbol_relocations(slice, sym.file_offset, sym.size)?;
+    }
     let bytes = slice.get(start..end).ok_or_else(|| {
         BinaryError::new(
             "SymbolOutOfBounds",

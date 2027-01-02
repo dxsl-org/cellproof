@@ -15,8 +15,8 @@ use serde::Serialize;
 
 use crate::cmd_verify::load_spec_toml;
 
-#[derive(Serialize)]
-pub struct ExplainSpecDto {
+#[derive(Clone, Debug, Serialize)]
+pub struct ExplainFunctionDto {
     pub function: String,
     pub requires: String,
     pub ensures: String,
@@ -24,59 +24,97 @@ pub struct ExplainSpecDto {
     pub witnesses: Vec<BTreeMap<String, String>>,
 }
 
+#[derive(Serialize)]
+pub struct ExplainSpecDto {
+    pub function: String,
+    pub requires: String,
+    pub ensures: String,
+    pub weak_spec_verdict: String,
+    pub witnesses: Vec<BTreeMap<String, String>>,
+    pub functions: Vec<ExplainFunctionDto>,
+}
+
+#[cfg_attr(not(feature = "mcp"), allow(dead_code))]
 pub fn explain_spec_with_runner(
     runner: &dyn CommandRunner,
     spec_path: &Path,
     count: usize,
 ) -> Result<ExplainSpecDto, String> {
+    explain_spec_with_runner_filtered(runner, spec_path, None, count)
+}
+
+pub fn explain_spec_with_runner_filtered(
+    runner: &dyn CommandRunner,
+    spec_path: &Path,
+    function_filter: Option<&str>,
+    count: usize,
+) -> Result<ExplainSpecDto, String> {
     let doc = load_spec_toml(spec_path)?;
-    let fns = doc.resolved_functions(None)?;
-    let first = fns
-        .into_iter()
-        .next()
-        .ok_or_else(|| String::from("spec defines zero functions"))?;
-    let contract = ContractSpec {
-        function: first.function.clone(),
-        params: first.params,
-        requires_expr: first.requires.clone(),
-        ensures_expr: first.ensures.clone(),
-    };
+    let fns = doc.resolved_functions(function_filter)?;
+    if fns.is_empty() {
+        return Err(String::from("spec defines zero functions"));
+    }
     let limits = RunnerLimits::default();
-    let raw_witnesses = explain_spec_witnesses(runner, &contract, count.max(2), &limits)?;
-    let witnesses = raw_witnesses
-        .into_iter()
-        .map(|w| w.into_iter().map(|(k, v)| (k, v.display_value())).collect())
-        .collect();
-    let weak = match check_weak_spec(runner, &contract, &first.return_type, false, &limits)? {
-        WeakSpecVerdict::Strong => String::from("Strong"),
-        WeakSpecVerdict::WeakSpecWarning { detail, .. } => format!("WeakSpecWarning: {detail}"),
-        WeakSpecVerdict::WeakSpecRefused { detail, .. } => format!("WeakSpecRefused: {detail}"),
-    };
+    let mut explained = Vec::with_capacity(fns.len());
+    for f in fns {
+        let contract = ContractSpec {
+            function: f.function.clone(),
+            params: f.params,
+            requires_expr: f.requires.clone(),
+            ensures_expr: f.ensures.clone(),
+        };
+        let raw_witnesses = explain_spec_witnesses(runner, &contract, count.max(2), &limits)?;
+        let witnesses = raw_witnesses
+            .into_iter()
+            .map(|w| w.into_iter().map(|(k, v)| (k, v.display_value())).collect())
+            .collect();
+        let weak = match check_weak_spec(runner, &contract, &f.return_type, false, &limits)? {
+            WeakSpecVerdict::Strong => String::from("Strong"),
+            WeakSpecVerdict::WeakSpecWarning { detail, .. } => format!("WeakSpecWarning: {detail}"),
+            WeakSpecVerdict::WeakSpecRefused { detail, .. } => format!("WeakSpecRefused: {detail}"),
+        };
+        explained.push(ExplainFunctionDto {
+            function: f.function,
+            requires: f.requires,
+            ensures: f.ensures,
+            weak_spec_verdict: weak,
+            witnesses,
+        });
+    }
+    let first = explained[0].clone();
     Ok(ExplainSpecDto {
         function: first.function,
         requires: first.requires,
         ensures: first.ensures,
-        weak_spec_verdict: weak,
-        witnesses,
+        weak_spec_verdict: first.weak_spec_verdict,
+        witnesses: first.witnesses,
+        functions: explained,
     })
 }
 
-pub fn run_explain(spec_path: &Path, count: usize, as_json: bool) -> ExitCode {
+pub fn run_explain(
+    spec_path: &Path,
+    function_filter: Option<&str>,
+    count: usize,
+    as_json: bool,
+) -> ExitCode {
     let runner = LocalSandboxedRunner::new();
-    match explain_spec_with_runner(&runner, spec_path, count) {
+    match explain_spec_with_runner_filtered(&runner, spec_path, function_filter, count) {
         Ok(dto) => {
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&dto).unwrap());
             } else {
-                println!(
-                    "Spec `{}`:\n  requires: {}\n  ensures:  {}\n  strength: {}",
-                    dto.function, dto.requires, dto.ensures, dto.weak_spec_verdict
-                );
-                for (idx, w) in dto.witnesses.iter().enumerate() {
-                    println!("  witness #{}: {:?}", idx + 1, w);
+                for f in &dto.functions {
+                    println!(
+                        "Spec `{}`:\n  requires: {}\n  ensures:  {}\n  strength: {}",
+                        f.function, f.requires, f.ensures, f.weak_spec_verdict
+                    );
+                    for (idx, w) in f.witnesses.iter().enumerate() {
+                        println!("  witness #{}: {:?}", idx + 1, w);
+                    }
                 }
             }
-            if dto.witnesses.is_empty() {
+            if dto.functions.iter().any(|f| f.witnesses.is_empty()) {
                 ExitCode::from(1)
             } else {
                 ExitCode::SUCCESS

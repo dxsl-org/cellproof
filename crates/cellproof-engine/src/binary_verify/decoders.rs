@@ -189,6 +189,7 @@ fn decode_x86_64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
                 break;
             }
         }
+        let has_rex = rex != 0;
         let w64 = (rex & 0x08) != 0;
         let rex_r = ((rex & 0x04) != 0) as u8 * 8;
         let rex_x = ((rex & 0x02) != 0) as u8 * 8;
@@ -379,12 +380,26 @@ fn decode_x86_64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
                 let reg = rex_r | ((modrm >> 3) & 7);
                 let is_byte = matches!(op, 0x88 | 0x8a);
                 let is_store = matches!(op, 0x88 | 0x89);
+                if is_byte && !has_rex && ((modrm >> 3) & 7) >= 4 {
+                    items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
+                    break;
+                }
                 if (modrm >> 6) == 0b11 {
                     i += 1;
                     let rm = rex_b | (modrm & 7);
+                    if is_byte && !has_rex && (modrm & 7) >= 4 {
+                        items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
+                        break;
+                    }
                     let (dst, src) = if is_store { (rm, reg) } else { (reg, rm) };
                     if is_byte {
-                        items.push((start, RawItem::Op(MicroOp::Movzx8 { dst, src, w64 })));
+                        items.push((
+                            start,
+                            RawItem::Op(MicroOp::MovLow8 {
+                                dst,
+                                src: Src::Reg(src),
+                            }),
+                        ));
                     } else {
                         items.push((
                             start,
@@ -428,6 +443,27 @@ fn decode_x86_64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
                                 size,
                             }),
                         ));
+                    } else if is_byte {
+                        items.push((
+                            start,
+                            RawItem::Op(MicroOp::MemLoad {
+                                dst: X86_TMP_REG,
+                                base,
+                                idx,
+                                scale,
+                                disp,
+                                size: 1,
+                                signed: false,
+                                w64: true,
+                            }),
+                        ));
+                        items.push((
+                            start,
+                            RawItem::Op(MicroOp::MovLow8 {
+                                dst: reg,
+                                src: Src::Reg(X86_TMP_REG),
+                            }),
+                        ));
                     } else {
                         items.push((
                             start,
@@ -452,6 +488,10 @@ fn decode_x86_64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
                 let is_byte = op == 0xc6;
                 let modrm = code[i];
                 if (modrm >> 6) == 0b11 {
+                    if is_byte && !has_rex && (modrm & 7) >= 4 {
+                        items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
+                        break;
+                    }
                     let dst = rex_b | (modrm & 7);
                     i += 1;
                     let imm = if is_byte {
@@ -473,14 +513,24 @@ fn decode_x86_64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
                         items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
                         break;
                     };
-                    items.push((
-                        start,
-                        RawItem::Op(MicroOp::Mov {
-                            dst,
-                            src: Src::Imm(imm),
-                            w64,
-                        }),
-                    ));
+                    if is_byte {
+                        items.push((
+                            start,
+                            RawItem::Op(MicroOp::MovLow8 {
+                                dst,
+                                src: Src::Imm(imm),
+                            }),
+                        ));
+                    } else {
+                        items.push((
+                            start,
+                            RawItem::Op(MicroOp::Mov {
+                                dst,
+                                src: Src::Imm(imm),
+                                w64,
+                            }),
+                        ));
+                    }
                 } else if let Some((consumed, base, idx, scale, disp)) =
                     decode_x86_mem(code, i, rex_x, rex_b)
                 {
@@ -785,6 +835,10 @@ fn decode_x86_64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
                 let ext = (modrm >> 3) & 7;
                 let is_byte = op == 0x80;
                 if (modrm >> 6) == 0b11 {
+                    if is_byte && !has_rex && (modrm & 7) >= 4 {
+                        items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
+                        break;
+                    }
                     i += 1;
                     let dst = rex_b | (modrm & 7);
                     let imm = if op == 0x83 || op == 0x80 {
@@ -980,13 +1034,10 @@ fn decode_x86_64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
                     3 => items.push((start, RawItem::Op(MicroOp::Neg { dst, src: dst, w64 }))),
                     4 | 5 => items.push((
                         start,
-                        RawItem::Op(MicroOp::Alu {
-                            kind: AluKind::Mul,
-                            dst: 0,
-                            lhs: 0,
-                            rhs: Src::Reg(dst),
+                        RawItem::Op(MicroOp::MulWide {
+                            src: dst,
+                            signed: ext == 5,
                             w64,
-                            set_flags: false,
                         }),
                     )),
                     6 => items.push((
@@ -1127,6 +1178,10 @@ fn decode_x86_64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
                     }
                     0x90..=0x9f if i < n && (code[i] >> 6) == 0b11 => {
                         let modrm = code[i];
+                        if !has_rex && (modrm & 7) >= 4 {
+                            items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
+                            break;
+                        }
                         i += 1;
                         let dst = rex_b | (modrm & 7);
                         if let Some(cond) = x86_cond(op2) {
@@ -1159,6 +1214,10 @@ fn decode_x86_64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
                         let signed = matches!(op2, 0xbe | 0xbf);
                         let size = if matches!(op2, 0xb6 | 0xbe) { 1 } else { 2 };
                         if (modrm >> 6) == 0b11 {
+                            if size == 1 && !has_rex && (modrm & 7) >= 4 {
+                                items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
+                                break;
+                            }
                             i += 1;
                             let src = rex_b | (modrm & 7);
                             let mop = match op2 {
