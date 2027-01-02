@@ -288,6 +288,12 @@ enum Commands {
         /// Refuse trivial `WeakSpec` postconditions during B2 verification.
         #[arg(long)]
         strict_spec: bool,
+        /// Run Zero-Spec Machine-Code Symbolic Bug Hunting directly over the binary (`v0.25.0`).
+        #[arg(long)]
+        hunt: bool,
+        /// Bounded loop unwind depth when `--hunt` is active (default 16).
+        #[arg(long, default_value_t = 16)]
+        unwind: u32,
         /// Execution backend (`local`, `wsl`, `docker`).
         #[arg(long, default_value = "local")]
         runner: String,
@@ -972,6 +978,8 @@ fn main() -> ExitCode {
             target,
             require_hardening,
             strict_spec,
+            hunt,
+            unwind,
             runner,
             json,
         } => cmd_binary::run_inspect_bin(cmd_binary::InspectBinOpts {
@@ -981,6 +989,8 @@ fn main() -> ExitCode {
             target,
             require_hardening,
             strict_spec,
+            hunt,
+            unwind,
             runner,
             json,
         }),

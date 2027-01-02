@@ -2,7 +2,7 @@
 
 CellProof is a standalone, zero-C-FFI (`#![forbid(unsafe_code)]`) formal verification library, multi-format binary verifier, and hybrid cross-platform compiler orchestrator built for **CellOS**, **Haily Desktop**, **Omy**, and **universal AI coding agents** (Claude Code, OpenCode, Cursor, Codex, Antigravity).
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the canonical `v0.24.0` architecture reference, [docs/SPECIFICATION_V1.md](docs/SPECIFICATION_V1.md) for frozen format/semantics specs, and [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) for security boundaries.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the canonical `v0.25.0` architecture reference, [docs/SPECIFICATION_V1.md](docs/SPECIFICATION_V1.md) for frozen format/semantics specs, and [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) for security boundaries.
 
 ---
 
@@ -28,8 +28,8 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the canonical `v0.24.0` arc
 | **TypeScript (`ts_pure`, optional)** | Integer-only `bigint`/`boolean`/`SafeInt53` + SMT `z3` | Source-only | Source-only | `V2` |
 
 ### Multi-Layer Binary Verification (`B1` + `B2` + `V4`)
-- **Layer B1 (`cellproof inspect-bin`, `< 5 ms`, 0 external deps):** Pure Safe-Rust parser inspecting **ELF64** (Linux/CellOS), **PE32+** (Windows `.exe`/`.dll`), and **Mach-O 64** (macOS `x86_64`/`arm64` + Universal Fat) headers, symbol demangling (C, Rust, C++ Itanium/MSVC, Zig), security hardening (`NX`/`DEP`, `PIE`/`ASLR`, `RELRO`/`CFG`, banned unsafe imports), and embedded 64-byte `CPRF` proof notes.
-- **Layer B2 (Automated Machine-Code `QF_BV` / `QF_ABV` — Zero-Z3 Built-in `V3`):** Pure Safe-Rust `x86_64` (`SysVAmd64` & `Win64`), `aarch64` (`Aapcs64`), and **`riscv64` (`RV64IMAC` + 16-bit `RVC`, `Riscv64Lp64`)** ISA lifters with hash-consed `SymDag`, **bounded loop unrolling (`MAX_LOOP_UNROLL = 16`) with sound unwinding assertions**, **intra-binary `CALL`/`BL`/`JAL` inlining**, and **symbolic stack/array memory (`QF_ABV`)**. Solves via `z3 -in` when installed, or **built-in Pure-Rust `cellproof-qfbv-cdcl`** (`V3` `binary_equiv` with zero external Z3 binary required!).
+- **Layer B1 (`cellproof inspect-bin`, `< 5 ms`, 0 external deps):** Pure Safe-Rust parser inspecting **ELF64** (Linux/CellOS), **PE32+** (Windows `.exe`/`.dll`, including `DataDirectory[1]` IAT import-table auditing on stripped binaries), and **Mach-O 64** (macOS `x86_64`/`arm64` + Universal Fat) headers, symbol demangling (C, Rust legacy + RFC 2603 v0 `_R...`, C++ Itanium/MSVC, Zig), ELF64 GOT / PE32+ IAT target resolution, security hardening (`NX`/`DEP`, `PIE`/`ASLR`, `RELRO`/`CFG`, banned unsafe imports), and embedded 64-byte `CPRF` proof notes.
+- **Layer B2 & Zero-Spec Binary Bug Hunter (`cellproof hunt <binary>`, `cellproof inspect-bin <binary> --hunt` — Zero-Z3 Built-in `V3`):** Pure Safe-Rust `x86_64` (`SysVAmd64` & `Win64` with 32-byte shadow space & stack params), `aarch64` (`Aapcs64` with `UBFM`/`SBFM`/`MADD`/`MSUB`/`TBZ`), and **`riscv64` (`RV64IMAC` + 16-bit `RVC`, `MULH*`, `Riscv64Lp64`)** ISA lifters with hash-consed `SymDag`, **PIC switch jump tables + local `.rodata` windowing**, **per-site `BinaryTrapSite` & panic/GOT/PLT interception**, **bounded loop unrolling (`MAX_LOOP_UNROLL = 16`) with sound unwinding assertions**, **intra-binary `CALL`/`BL`/`JAL` inlining**, and **symbolic stack/array memory (`QF_ABV`)**. Solves via `z3 -in` when installed, or **built-in Pure-Rust `cellproof-qfbv-cdcl+rup`** (`V3` `binary_equiv` and zero-spec machine-code bug hunting with DWARF `.debug_line` attribution and zero external Z3 binary required!).
 - **Layer V4 (Foundational Kernel Replay):** Lean 4 `CellProofX86` (`lean --trust=0` + `#print axioms` + `leanchecker`) extracting x86-64 machine code from ELF64, PE32+, or Mach-O 64 binaries.
 
 ---

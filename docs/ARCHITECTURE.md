@@ -1,6 +1,6 @@
-# CellProof Architecture Reference (`v0.24.0` — Pre-1.0 Source-Layer & LTS Blueprint)
+# CellProof Architecture Reference (`v0.25.0` — Pre-1.0 Source- & Binary-Layer Blueprint)
 
-This document is the canonical architecture reference for **CellProof** (`v0.24.0`), superseding the
+This document is the canonical architecture reference for **CellProof** (`v0.25.0`), superseding the
 original [v0.2 architecture draft](architecture-v0.2.md). It describes the 3-tier Pure Safe-Rust
 (`#![forbid(unsafe_code)]`) crate layout, verification engines, binary attestation formats,
 Spec-Guard enforcement boundaries, developer tooling, and Trusted Computing Base (TCB).
@@ -71,9 +71,12 @@ flowchart TD
   anti-cheat tokens (`sorry`, `admit`, `verifier::external_body`, `unsafe`, etc.) and checking
   language-specific verifiable subsets across Rust, Zig, C, C++, Python (Monty), TypeScript, and
   Lean 4.
-- **Binary (`cellproof inspect-bin`):** `#![no_std]` parsers audit ELF64, PE32+, and thin/Fat
-  Mach-O 64 headers, symbol tables (with C/Rust/C++/Zig demangling), hardening flags (`NX`/`DEP`,
-  `PIE`/`ASLR`, `RELRO`/`CFG`), banned unsafe imports, and embedded `CPRF` v1/v2 attestations.
+- **Binary (`cellproof inspect-bin`):** `#![no_std]` parsers audit ELF64, PE32+ (including
+  `DataDirectory[1]` IAT import descriptors on stripped Windows binaries), and thin/Fat
+  Mach-O 64 headers, symbol tables (with C, Rust legacy + RFC 2603 v0 `_R...`, C++, and Zig
+  demangling), ELF64 `.rela.dyn`/`.rela.plt` GOT & PE32+ IAT targets, hardening flags
+  (`NX`/`DEP`, `PIE`/`ASLR`, `RELRO`/`CFG`), banned unsafe imports, and embedded `CPRF` v1/v2
+  attestations.
 
 - **Dynamic Property Fuzzing + `ASAN`/`UBSAN` (`cellproof fuzz`, `source_fuzz.rs`, `v0.20.0`):**
   Complements static formal proving for heap-allocating (`Vec<T>`, `String`, `malloc`/`free`),
@@ -106,12 +109,21 @@ flowchart TD
   2. Independent step havoc (`inv && cond ==> inv_after && rank_before >= 0 && rank_after < rank_before`),
   3. Independent post-loop exit havoc guarded by `!safety_fail` (`inv && !cond`).
 
-### 3.3 Layer `V3` — Machine-Code `QF_BV`/`QF_ABV` Binary Verification (`binary_verify`)
-- Lifts compiled `x86_64` (`SysVAmd64`, `Win64`), `aarch64` (`Aapcs64`), and `riscv64`
-  (`RV64IMAC` + `RVC`, `Riscv64Lp64`) functions into a hash-consed `SymDag` with exact
-  `FlagOp::{Sub, AddX86, AddArm64, Logic}`, `MulWide`/`MulHi`, `#DE` divide traps, `.rodata`
-  read-only mapping, `SymMemory` read/write bounds, intra-binary call inlining, modular call
-  summaries, and top-level `Ret` stack/return-address checks.
+### 3.3 Layer `V3` — Machine-Code `QF_BV`/`QF_ABV` Binary Verification & Zero-Spec Binary Bug Hunter (`binary_verify`)
+- Lifts compiled `x86_64` (`SysVAmd64`, `Win64` with 32-byte home/shadow space & up to 12 ABI
+  stack params), `aarch64` (`Aapcs64` including `UBFM`/`SBFM`, `MADD`/`MSUB`, `TBZ`/`TBNZ`,
+  `BR`), and `riscv64` (`RV64IMAC` + `RVC`, `MULH`/`MULHSU`/`MULHU`, `Riscv64Lp64`) functions
+  into a hash-consed `SymDag` with exact `FlagOp::{Sub, AddX86, AddArm64, Logic}`,
+  `MulWide`/`MulHi`/`MulHiSu`, `#DE` divide traps, local `.rodata` windowing + PIC switch jump
+  tables (`JmpReg`), `SymMemory` read/write bounds, per-site `BinaryTrapSite` & panic/GOT/PLT
+  interception, intra-binary call inlining, modular call summaries, and top-level `Ret`
+  stack/return-address checks.
+- **Zero-Spec Machine-Code Binary Bug Hunter (`cellproof hunt <binary>`, `inspect-bin --hunt`,
+  `binary_verify/hunt.rs`, `v0.25.0`):** Scans compiled ELF64, PE32+, and Mach-O 64 binaries
+  without `.spec.toml` using 2-stage incremental `QF_BV` + `#![no_std]` RUP verification,
+  pinpointing unreachable vs. triggerable panics, divides-by-zero, stack/table OOBs, and
+  hardware traps with exact DWARF `.debug_line` `(file, line)` counterexamples and SARIF 2.1.0
+  export.
 - Solves via `z3 -in` (136-bit signed contract math) or built-in `cellproof-qfbv-cdcl+rup`
   (dynamic arbitrary-width `lower_contract_expr_dyn` up to 256 bits) and maps counterexample PCs
   back to source `(file, line)` using the `#![no_std]` DWARF v2–v5 `.debug_line` parser

@@ -22,12 +22,13 @@ use crate::qfbv_solver::{
 use crate::runner::RunnerLimits;
 
 use super::sym_dag::{
-    sym_exec, BoolNode, BvNode, FlagOp, ModularCallSite, SymBool, SymBv, SymDag, SymExecEnv,
-    SymFlags, SymMemory, SymState,
+    sym_exec, BinaryTrapSite, BoolNode, BvNode, FlagOp, FrameCtx, ModularCallSite, SymBool, SymBv,
+    SymDag, SymExecEnv, SymFlags, SymMemory, SymState,
 };
 use super::{
     arg_regs_for_abi, num_regs_for_abi, ret_reg_for_abi, secondary_ret_reg_for_abi, sp_reg_for_abi,
-    AluKind, Cond, MicroOp, ARG_MEM_BASE, MAX_SYM_BUDGET, RET_ADDR_SENTINEL, STACK_BASE,
+    AluKind, Cond, MicroOp, ARG_MEM_BASE, MAX_LOOP_UNROLL, MAX_SYM_BUDGET, RET_ADDR_SENTINEL,
+    STACK_BASE,
 };
 
 // ---------------------------------------------------------------------------
@@ -281,6 +282,13 @@ fn emit_dag_smt_defs(dag: &SymDag) -> String {
                     )
                 }
             }
+            BvNode::MulHiSu { lhs, rhs } => {
+                emit_bv(dag, *lhs, emitted_bv, emitted_bool, out);
+                emit_bv(dag, *rhs, emitted_bv, emitted_bool, out);
+                let l = format!("__bv{}", lhs.0);
+                let r = format!("__bv{}", rhs.0);
+                format!("((_ extract 127 64) (bvmul ((_ sign_extend 64) {l}) ((_ zero_extend 64) {r})))")
+            }
             BvNode::Ite { cond, t, f } => {
                 emit_bool(dag, *cond, emitted_bv, emitted_bool, out);
                 emit_bv(dag, *t, emitted_bv, emitted_bool, out);
@@ -533,6 +541,7 @@ pub(super) struct LiftedBinaryProblem {
     pub(super) dag: SymDag,
     pub(super) ret_bv: SymBv,
     pub(super) unwind_fail: SymBool,
+    pub(super) trap_sites: Vec<BinaryTrapSite>,
     pub(super) ordered_params: Vec<String>,
     pub(super) expanded_params: Vec<(String, String)>,
     pub(super) post_bvs: BTreeMap<String, SymBv>,
@@ -552,6 +561,7 @@ fn scalar_byte_size(ty: &str) -> u8 {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn lift_binary_to_dag_with_callees(
     ops: &[MicroOp],
+    op_offsets: &[usize],
     binary_bytes: Option<&[u8]>,
     self_addr: u64,
     arch: BinaryArch,
@@ -584,14 +594,17 @@ pub(super) fn lift_binary_to_dag_with_callees(
     let sp_idx = sp_reg_for_abi(abi) as usize;
     regs[sp_idx] = dag.bv_const(STACK_BASE);
 
-    let mut writable_ranges: Vec<(u64, u64)> = vec![(STACK_BASE - 0x10000, STACK_BASE + 8)];
-    let mut readable_ranges: Vec<(u64, u64)> = vec![(STACK_BASE - 0x10000, STACK_BASE + 8)];
-    let total_ro_bytes: usize = ro_vec.iter().map(|(_, b)| b.len()).sum();
-    if total_ro_bytes <= 512 {
-        for (vaddr, bytes) in &ro_vec {
-            if !bytes.is_empty() {
-                readable_ranges.push((*vaddr, vaddr.wrapping_add(bytes.len() as u64)));
-            }
+    // Win64 reserves 32 bytes of caller-allocated shadow space `[rsp+8..rsp+40]`
+    let stack_top_write = if abi == CallingAbi::Win64 {
+        STACK_BASE + 40
+    } else {
+        STACK_BASE + 8
+    };
+    let mut writable_ranges: Vec<(u64, u64)> = vec![(STACK_BASE - 0x10000, stack_top_write)];
+    let mut readable_ranges: Vec<(u64, u64)> = vec![(STACK_BASE - 0x10000, stack_top_write)];
+    for (vaddr, bytes) in &ro_vec {
+        if !bytes.is_empty() {
+            readable_ranges.push((*vaddr, vaddr.wrapping_add(bytes.len() as u64)));
         }
     }
 
@@ -755,15 +768,28 @@ pub(super) fn lift_binary_to_dag_with_callees(
                 ));
             }
             None => {
-                if reg_cursor >= arg_regs.len() {
-                    return Err(format!(
-                        "function has {} params, exceeding {} register args for {}",
-                        ordered_params.len(),
-                        arg_regs.len(),
-                        abi.as_str()
-                    ));
+                let sym_var = dag.bv_var(p_name);
+                if reg_cursor < arg_regs.len() {
+                    regs[arg_regs[reg_cursor] as usize] = sym_var;
+                } else {
+                    let stack_slot = reg_cursor - arg_regs.len();
+                    if stack_slot >= 8 {
+                        return Err(format!(
+                            "function has {} params, exceeding stack-arg limit for {}",
+                            ordered_params.len(),
+                            abi.as_str()
+                        ));
+                    }
+                    let stack_arg_base = match abi {
+                        CallingAbi::Win64 => STACK_BASE + 40,
+                        CallingAbi::SysVAmd64 => STACK_BASE + 8,
+                        _ => STACK_BASE,
+                    };
+                    let slot_addr = stack_arg_base + (stack_slot as u64) * 8;
+                    let slot_bv = dag.bv_const(slot_addr);
+                    init_mem.store(&mut dag, slot_bv, sym_var, 8);
+                    readable_ranges.push((slot_addr, slot_addr + 8));
                 }
-                regs[arg_regs[reg_cursor] as usize] = dag.bv_var(p_name);
                 reg_cursor += 1;
                 expanded_params.push((p_name.clone(), String::from(p_ty)));
             }
@@ -785,29 +811,34 @@ pub(super) fn lift_binary_to_dag_with_callees(
         backedges: BTreeMap::new(),
     };
     let mut callee_summaries: BTreeMap<u64, CalleeContractSummary> = BTreeMap::new();
-    if !callee_contracts.is_empty() {
-        if let Some(bin) = binary_bytes {
-            if let Ok(info) = inspect_binary_for_arch(bin, Some(arch)) {
-                for sym in &info.symbols {
-                    if !sym.is_executable || sym.addr == 0 || sym.addr == self_addr {
+    let mut addr_to_sym_name: BTreeMap<u64, String> = BTreeMap::new();
+    if let Some(bin) = binary_bytes {
+        if let Ok(info) = inspect_binary_for_arch(bin, Some(arch)) {
+            for sym in &info.symbols {
+                if !sym.is_executable || sym.addr == 0 {
+                    continue;
+                }
+                addr_to_sym_name
+                    .entry(sym.addr)
+                    .or_insert_with(|| sym.normalized_name.clone());
+                if sym.addr == self_addr || callee_contracts.is_empty() {
+                    continue;
+                }
+                for (cname, summary) in callee_contracts {
+                    if cname == &contract.function {
                         continue;
                     }
-                    for (cname, summary) in callee_contracts {
-                        if cname == &contract.function {
-                            continue;
+                    if symbol_matches(sym, cname) {
+                        let all_scalar = summary
+                            .contract
+                            .params
+                            .values()
+                            .all(|t| parse_composite_type(t).is_none())
+                            && parse_composite_type(&summary.return_type).is_none();
+                        if all_scalar {
+                            callee_summaries.insert(sym.addr, summary.clone());
                         }
-                        if symbol_matches(sym, cname) {
-                            let all_scalar = summary
-                                .contract
-                                .params
-                                .values()
-                                .all(|t| parse_composite_type(t).is_none())
-                                && parse_composite_type(&summary.return_type).is_none();
-                            if all_scalar {
-                                callee_summaries.insert(sym.addr, summary.clone());
-                            }
-                            break;
-                        }
+                        break;
                     }
                 }
             }
@@ -819,6 +850,7 @@ pub(super) fn lift_binary_to_dag_with_callees(
         arch,
         decoded_cache: BTreeMap::new(),
         callee_summaries,
+        addr_to_sym_name,
         modular_calls: Vec::new(),
         call_counter: 0,
         active_addrs: if self_addr != 0 {
@@ -826,12 +858,18 @@ pub(super) fn lift_binary_to_dag_with_callees(
         } else {
             Vec::new()
         },
+        trap_sites: Vec::new(),
+        abi_ud2_sites: Vec::new(),
+        rust_mangled_ud2_is_abi_assume: false,
+        refuse_unanchored_arg_ptr: false,
+        max_loop_unroll: MAX_LOOP_UNROLL,
     };
+    let root_frame = FrameCtx::new(ops, op_offsets, self_addr);
     let init_pc = dag.b_true;
     let exit = sym_exec(
         &mut dag,
         &mut exec_env,
-        ops,
+        &root_frame,
         0,
         st,
         init_pc,
@@ -840,8 +878,9 @@ pub(super) fn lift_binary_to_dag_with_callees(
         0,
     )?;
     let modular_calls = exec_env.modular_calls;
+    let trap_sites = exec_env.trap_sites;
 
-    let total_fail = dag.bool_or(exit.unwind_fail, exit.mem.rodata_fault);
+    let total_fail = exit.total_fail(&mut dag);
 
     // Collect post-state memory bindings & 2-register composite struct/tuple return values
     let mut post_bvs: BTreeMap<String, SymBv> = BTreeMap::new();
@@ -1034,6 +1073,7 @@ pub(super) fn lift_binary_to_dag_with_callees(
         dag,
         ret_bv: exit.ret_val,
         unwind_fail: total_fail,
+        trap_sites,
         ordered_params,
         expanded_params,
         post_bvs,
@@ -1042,7 +1082,7 @@ pub(super) fn lift_binary_to_dag_with_callees(
     })
 }
 
-fn bitblast_sym_dag_bv(
+pub(super) fn bitblast_sym_dag_bv(
     dag: &SymDag,
     id: SymBv,
     solver: &mut BvSolver,
@@ -1205,6 +1245,14 @@ fn bitblast_sym_dag_bv(
                 solver.bv_zero_extend(&hi32, 32)
             }
         }
+        BvNode::MulHiSu { lhs, rhs } => {
+            let l = bitblast_sym_dag_bv(dag, *lhs, solver, bv_memo, bool_memo);
+            let r = bitblast_sym_dag_bv(dag, *rhs, solver, bv_memo, bool_memo);
+            let le = solver.bv_sign_extend(&l, 64);
+            let re = solver.bv_zero_extend(&r, 64);
+            let prod = solver.bv_mul(&le, &re);
+            solver.bv_extract(&prod, 127, 64)
+        }
         BvNode::Ite { cond, t, f } => {
             let c = bitblast_sym_dag_bool(dag, *cond, solver, bv_memo, bool_memo);
             let tv = bitblast_sym_dag_bv(dag, *t, solver, bv_memo, bool_memo);
@@ -1216,7 +1264,7 @@ fn bitblast_sym_dag_bv(
     res
 }
 
-fn bitblast_sym_dag_bool(
+pub(super) fn bitblast_sym_dag_bool(
     dag: &SymDag,
     id: SymBool,
     solver: &mut BvSolver,
@@ -1332,6 +1380,8 @@ pub(super) enum BuiltinSolveResult {
     Counterexample {
         inputs: BTreeMap<String, String>,
         elapsed_ms: u64,
+        trap_addr: Option<u64>,
+        trap_detail: Option<String>,
     },
     Unknown,
 }
@@ -1395,6 +1445,20 @@ pub(super) fn solve_lifted_with_builtin_qfbv(
         &mut bv_memo,
         &mut bool_memo,
     );
+    let trap_lits: Vec<(i32, u64, &'static str, &str)> = problem
+        .trap_sites
+        .iter()
+        .map(|s| {
+            let lit = bitblast_sym_dag_bool(
+                &problem.dag,
+                s.cond,
+                &mut solver,
+                &mut bv_memo,
+                &mut bool_memo,
+            );
+            (lit, s.addr, s.bug_class, s.detail.as_str())
+        })
+        .collect();
 
     let mut post_vars = pre_vars.clone();
     for (k, &sym_id) in &problem.post_bvs {
@@ -1576,7 +1640,26 @@ pub(super) fn solve_lifted_with_builtin_qfbv(
                     inputs.insert(p_name.clone(), v.to_string());
                 }
             }
-            BuiltinSolveResult::Counterexample { inputs, elapsed_ms }
+            let triggered = trap_lits.iter().find(|&&(lit, _, _, _)| {
+                if lit == LIT_FALSE {
+                    return false;
+                }
+                let var = lit.unsigned_abs().saturating_sub(1) as usize;
+                let val = model.get(var).copied().unwrap_or(false);
+                if lit > 0 {
+                    val
+                } else {
+                    !val
+                }
+            });
+            let trap_addr = triggered.map(|&(_, addr, _, _)| addr);
+            let trap_detail = triggered.map(|&(_, _, cls, det)| format!("[{cls}] {det}"));
+            BuiltinSolveResult::Counterexample {
+                inputs,
+                elapsed_ms,
+                trap_addr,
+                trap_detail,
+            }
         }
         SatOutcome::Unknown(_) => BuiltinSolveResult::Unknown,
     }

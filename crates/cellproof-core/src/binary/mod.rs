@@ -467,14 +467,536 @@ fn read_fixed_cstr(buf: &[u8]) -> String {
     String::from_utf8_lossy(&buf[..end]).into_owned()
 }
 
-/// Normalize C, Rust (`_ZN...E`), C++ Itanium (`_Z...`), MSVC (`?foo@@...`), Mach-O (`_foo`),
-/// and Zig symbol names into a clean human/queryable identifier in pure `no_std`.
+/// Target resolved from an ELF64 GOT relocation (`.rela.dyn` / `.rela.plt`) or PE32+ IAT slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolvedIndirectTarget {
+    InternalAddr { addr: u64, name: Option<String> },
+    ExternalSymbol { name: String },
+}
+
+/// Classify known Rust panic, C/POSIX assert/abort, stack-protector, and UBSAN trap symbols
+/// into deterministic bug classes for Layer B2 and Zero-Spec Binary Bug Hunting.
+pub fn classify_panic_or_trap_symbol(name: &str) -> Option<&'static str> {
+    let norm = normalize_symbol_name(name);
+    let leaf = norm
+        .rsplit("::")
+        .next()
+        .unwrap_or(norm.as_str())
+        .trim_start_matches('_');
+    let full = norm.as_str();
+    let leaf_raw = norm.rsplit("::").next().unwrap_or(full);
+
+    if matches!(
+        leaf_raw,
+        "panic_const_add_overflow"
+            | "panic_const_sub_overflow"
+            | "panic_const_mul_overflow"
+            | "panic_const_shl_overflow"
+            | "panic_const_shr_overflow"
+            | "panic_const_neg_overflow"
+            | "panic_const_div_overflow"
+            | "panic_const_rem_overflow"
+            | "panic_const_add_overflow_abort"
+            | "panic_const_sub_overflow_abort"
+            | "panic_const_mul_overflow_abort"
+            | "panic_const_shl_overflow_abort"
+            | "panic_const_shr_overflow_abort"
+            | "panic_const_neg_overflow_abort"
+            | "panic_const_div_overflow_abort"
+            | "panic_const_rem_overflow_abort"
+    ) || leaf_raw.starts_with("__ubsan_handle_add_overflow")
+        || leaf_raw.starts_with("__ubsan_handle_sub_overflow")
+        || leaf_raw.starts_with("__ubsan_handle_mul_overflow")
+        || leaf_raw.starts_with("__ubsan_handle_negate_overflow")
+        || leaf_raw.starts_with("__ubsan_handle_shift_out_of_bounds")
+    {
+        return Some("ArithmeticOverflow");
+    }
+
+    if matches!(
+        leaf_raw,
+        "panic_const_div_by_zero"
+            | "panic_const_rem_by_zero"
+            | "panic_const_div_by_zero_abort"
+            | "panic_const_rem_by_zero_abort"
+    ) || leaf_raw.starts_with("__ubsan_handle_divrem_overflow")
+    {
+        return Some("DivisionByZero");
+    }
+
+    if matches!(
+        leaf_raw,
+        "panic_bounds_check"
+            | "slice_start_index_len_fail"
+            | "slice_end_index_len_fail"
+            | "slice_index_order_fail"
+            | "slice_index_fail"
+            | "panic_misaligned_pointer_dereference"
+    ) || leaf_raw.starts_with("__ubsan_handle_out_of_bounds")
+    {
+        return Some("OutOfBoundsAccess");
+    }
+
+    if leaf_raw == "unwrap_failed" {
+        return Some("UnwrapOnNoneOrErr");
+    }
+
+    if leaf_raw == "__stack_chk_fail" || leaf == "stack_chk_fail" {
+        return Some("StackCorruption");
+    }
+
+    if full.starts_with("core::panicking::")
+        || full.starts_with("std::rt::begin_panic")
+        || full.starts_with("std::panicking::")
+        || matches!(
+            leaf_raw,
+            "rust_begin_unwind"
+                | "abort"
+                | "__assert_fail"
+                | "__assert_rtn"
+                | "_assert"
+                | "_wassert"
+        )
+        || leaf_raw.starts_with("__ubsan_handle_builtin_unreachable")
+    {
+        return Some("ExplicitPanicOrAssert");
+    }
+
+    None
+}
+
+/// Resolve an indirect GOT/PLT (ELF64) or IAT (PE32+) slot address to an intra-binary address
+/// or external imported symbol name in pure `no_std`.
+pub fn resolve_binary_got_target(
+    data: &[u8],
+    got_vaddr: u64,
+    preferred_arch: Option<BinaryArch>,
+) -> Option<ResolvedIndirectTarget> {
+    let (base, _) = strip_proof_trailer(data);
+    let slice = if base.len() >= 4 && base[0..4] == [0xca, 0xfe, 0xba, 0xbe] {
+        select_macho_slice(base, preferred_arch).ok()?
+    } else {
+        base
+    };
+    if slice.len() >= 64 && &slice[0..4] == b"\x7fELF" {
+        return elf64::resolve_elf64_got_target(slice, got_vaddr);
+    }
+    if slice.len() >= 0x40 && &slice[0..2] == b"MZ" {
+        return pe64::resolve_pe64_iat_target(slice, got_vaddr);
+    }
+    None
+}
+
+const MAX_V0_DEPTH: usize = 32;
+
+fn parse_v0_base62(body: &[u8], pos: &mut usize) -> Option<usize> {
+    if *body.get(*pos)? == b'_' {
+        *pos = pos.checked_add(1)?;
+        return Some(0);
+    }
+    let mut val = 0usize;
+    let mut digits = 0usize;
+    while let Some(&b) = body.get(*pos) {
+        *pos = pos.checked_add(1)?;
+        if b == b'_' {
+            return if digits > 0 { val.checked_add(1) } else { None };
+        }
+        let d = match b {
+            b'0'..=b'9' => (b - b'0') as usize,
+            b'a'..=b'z' => 10 + (b - b'a') as usize,
+            b'A'..=b'Z' => 36 + (b - b'A') as usize,
+            _ => return None,
+        };
+        val = val.checked_mul(62)?.checked_add(d)?;
+        digits += 1;
+        if digits > 12 {
+            return None;
+        }
+    }
+    None
+}
+
+fn skip_v0_disambiguator(body: &[u8], pos: &mut usize) -> Option<()> {
+    if body.get(*pos) == Some(&b's') {
+        *pos = pos.checked_add(1)?;
+        let _ = parse_v0_base62(body, pos)?;
+    }
+    Some(())
+}
+
+fn parse_v0_ident(body: &[u8], pos: &mut usize) -> Option<String> {
+    if body.get(*pos) == Some(&b'u') {
+        *pos = pos.checked_add(1)?;
+    }
+    let mut len = 0usize;
+    let mut has_digit = false;
+    while let Some(&b) = body.get(*pos) {
+        if b.is_ascii_digit() {
+            len = len.checked_mul(10)?.checked_add((b - b'0') as usize)?;
+            *pos = pos.checked_add(1)?;
+            has_digit = true;
+            if len > 4096 {
+                return None;
+            }
+        } else {
+            break;
+        }
+    }
+    if !has_digit {
+        return None;
+    }
+    if len > 0 && body.get(*pos) == Some(&b'_') {
+        *pos = pos.checked_add(1)?;
+    }
+    let end = pos.checked_add(len)?;
+    let slice = body.get(*pos..end)?;
+    *pos = end;
+    Some(String::from_utf8_lossy(slice).into_owned())
+}
+
+fn skip_v0_const(body: &[u8], pos: &mut usize, depth: usize) -> Option<()> {
+    if depth > MAX_V0_DEPTH {
+        return None;
+    }
+    let tag_pos = *pos;
+    let tag = *body.get(*pos)?;
+    *pos = pos.checked_add(1)?;
+    match tag {
+        b'p' => Some(()),
+        b'B' => {
+            let off = parse_v0_base62(body, pos)?;
+            if off >= tag_pos {
+                return None;
+            }
+            let mut tmp = off;
+            skip_v0_const(body, &mut tmp, depth + 1)
+        }
+        b'a' | b'b' | b'c' | b'h' | b'i' | b'j' | b'l' | b'm' | b'n' | b'o' | b's' | b't'
+        | b'x' | b'y' => {
+            if body.get(*pos) == Some(&b'n') {
+                *pos = pos.checked_add(1)?;
+            }
+            while let Some(&b) = body.get(*pos) {
+                *pos = pos.checked_add(1)?;
+                if b == b'_' {
+                    return Some(());
+                }
+                if !b.is_ascii_hexdigit() {
+                    return None;
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn skip_v0_generic_arg(body: &[u8], pos: &mut usize, depth: usize) -> Option<()> {
+    if depth > MAX_V0_DEPTH {
+        return None;
+    }
+    match *body.get(*pos)? {
+        b'L' => {
+            *pos = pos.checked_add(1)?;
+            let _ = parse_v0_base62(body, pos)?;
+            Some(())
+        }
+        b'K' => {
+            *pos = pos.checked_add(1)?;
+            skip_v0_const(body, pos, depth + 1)
+        }
+        _ => {
+            let _ = parse_v0_type(body, pos, depth + 1)?;
+            Some(())
+        }
+    }
+}
+
+fn parse_v0_type(body: &[u8], pos: &mut usize, depth: usize) -> Option<String> {
+    if depth > MAX_V0_DEPTH {
+        return None;
+    }
+    let tag_pos = *pos;
+    let tag = *body.get(*pos)?;
+    match tag {
+        b'a' => {
+            *pos += 1;
+            Some(String::from("i8"))
+        }
+        b'b' => {
+            *pos += 1;
+            Some(String::from("bool"))
+        }
+        b'c' => {
+            *pos += 1;
+            Some(String::from("char"))
+        }
+        b'd' => {
+            *pos += 1;
+            Some(String::from("f64"))
+        }
+        b'e' => {
+            *pos += 1;
+            Some(String::from("str"))
+        }
+        b'f' => {
+            *pos += 1;
+            Some(String::from("f32"))
+        }
+        b'h' => {
+            *pos += 1;
+            Some(String::from("u8"))
+        }
+        b'i' => {
+            *pos += 1;
+            Some(String::from("isize"))
+        }
+        b'j' => {
+            *pos += 1;
+            Some(String::from("usize"))
+        }
+        b'l' => {
+            *pos += 1;
+            Some(String::from("i32"))
+        }
+        b'm' => {
+            *pos += 1;
+            Some(String::from("u32"))
+        }
+        b'n' => {
+            *pos += 1;
+            Some(String::from("i128"))
+        }
+        b'o' => {
+            *pos += 1;
+            Some(String::from("u128"))
+        }
+        b'p' => {
+            *pos += 1;
+            Some(String::from("_"))
+        }
+        b's' => {
+            *pos += 1;
+            Some(String::from("i16"))
+        }
+        b't' => {
+            *pos += 1;
+            Some(String::from("u16"))
+        }
+        b'u' => {
+            *pos += 1;
+            Some(String::from("()"))
+        }
+        b'v' => {
+            *pos += 1;
+            Some(String::from("..."))
+        }
+        b'x' => {
+            *pos += 1;
+            Some(String::from("i64"))
+        }
+        b'y' => {
+            *pos += 1;
+            Some(String::from("u64"))
+        }
+        b'z' => {
+            *pos += 1;
+            Some(String::from("!"))
+        }
+        b'R' | b'Q' => {
+            *pos += 1;
+            if body.get(*pos) == Some(&b'L') {
+                *pos += 1;
+                let _ = parse_v0_base62(body, pos)?;
+            }
+            parse_v0_type(body, pos, depth + 1)
+        }
+        b'P' | b'O' | b'S' => {
+            *pos += 1;
+            parse_v0_type(body, pos, depth + 1)
+        }
+        b'A' => {
+            *pos += 1;
+            let inner = parse_v0_type(body, pos, depth + 1)?;
+            skip_v0_const(body, pos, depth + 1)?;
+            Some(inner)
+        }
+        b'T' => {
+            *pos += 1;
+            while let Some(&b) = body.get(*pos) {
+                if b == b'E' {
+                    *pos += 1;
+                    return Some(String::from("tuple"));
+                }
+                let _ = parse_v0_type(body, pos, depth + 1)?;
+            }
+            None
+        }
+        b'F' => {
+            *pos += 1;
+            if body.get(*pos) == Some(&b'G') {
+                *pos += 1;
+                let _ = parse_v0_base62(body, pos)?;
+            }
+            if body.get(*pos) == Some(&b'U') {
+                *pos += 1;
+            }
+            if body.get(*pos) == Some(&b'K') {
+                *pos += 1;
+                if body.get(*pos) == Some(&b'C') {
+                    *pos += 1;
+                } else {
+                    let _ = parse_v0_ident(body, pos)?;
+                }
+            }
+            while let Some(&b) = body.get(*pos) {
+                if b == b'E' {
+                    *pos += 1;
+                    break;
+                }
+                let _ = parse_v0_type(body, pos, depth + 1)?;
+            }
+            let _ = parse_v0_type(body, pos, depth + 1)?;
+            Some(String::from("fn"))
+        }
+        b'D' => {
+            *pos += 1;
+            if body.get(*pos) == Some(&b'G') {
+                *pos += 1;
+                let _ = parse_v0_base62(body, pos)?;
+            }
+            while let Some(&b) = body.get(*pos) {
+                if b == b'E' {
+                    *pos += 1;
+                    break;
+                }
+                let _ = parse_v0_path(body, pos, depth + 1)?;
+                while body.get(*pos) == Some(&b'p') {
+                    *pos += 1;
+                    let _ = parse_v0_ident(body, pos)?;
+                    let _ = parse_v0_type(body, pos, depth + 1)?;
+                }
+            }
+            if body.get(*pos) == Some(&b'L') {
+                *pos += 1;
+                let _ = parse_v0_base62(body, pos)?;
+            }
+            Some(String::from("dyn"))
+        }
+        b'B' => {
+            *pos += 1;
+            let off = parse_v0_base62(body, pos)?;
+            if off >= tag_pos {
+                return None;
+            }
+            let mut tmp = off;
+            parse_v0_type(body, &mut tmp, depth + 1)
+        }
+        b'C' | b'N' | b'M' | b'X' | b'Y' | b'I' => parse_v0_path(body, pos, depth + 1),
+        _ => None,
+    }
+}
+
+fn parse_v0_path(body: &[u8], pos: &mut usize, depth: usize) -> Option<String> {
+    if depth > MAX_V0_DEPTH {
+        return None;
+    }
+    let tag_pos = *pos;
+    let tag = *body.get(*pos)?;
+    *pos = pos.checked_add(1)?;
+    match tag {
+        b'C' => {
+            skip_v0_disambiguator(body, pos)?;
+            parse_v0_ident(body, pos)
+        }
+        b'N' => {
+            let ns = *body.get(*pos)?;
+            if !ns.is_ascii_alphabetic() {
+                return None;
+            }
+            *pos = pos.checked_add(1)?;
+            let parent = parse_v0_path(body, pos, depth + 1)?;
+            skip_v0_disambiguator(body, pos)?;
+            let ident = parse_v0_ident(body, pos)?;
+            if !ident.is_empty() {
+                Some(format!("{parent}::{ident}"))
+            } else if ns == b'C' {
+                Some(format!("{parent}::{{closure}}"))
+            } else if ns == b'S' {
+                Some(format!("{parent}::{{shim}}"))
+            } else {
+                Some(parent)
+            }
+        }
+        b'M' => {
+            skip_v0_disambiguator(body, pos)?;
+            let _impl_path = parse_v0_path(body, pos, depth + 1)?;
+            parse_v0_type(body, pos, depth + 1)
+        }
+        b'X' => {
+            skip_v0_disambiguator(body, pos)?;
+            let _impl_path = parse_v0_path(body, pos, depth + 1)?;
+            let ty = parse_v0_type(body, pos, depth + 1)?;
+            let _trait_path = parse_v0_path(body, pos, depth + 1)?;
+            Some(ty)
+        }
+        b'Y' => {
+            let ty = parse_v0_type(body, pos, depth + 1)?;
+            let _trait_path = parse_v0_path(body, pos, depth + 1)?;
+            Some(ty)
+        }
+        b'I' => {
+            let base = parse_v0_path(body, pos, depth + 1)?;
+            while let Some(&b) = body.get(*pos) {
+                if b == b'E' {
+                    *pos += 1;
+                    return Some(base);
+                }
+                skip_v0_generic_arg(body, pos, depth + 1)?;
+            }
+            None
+        }
+        b'B' => {
+            let off = parse_v0_base62(body, pos)?;
+            if off >= tag_pos {
+                return None;
+            }
+            let mut tmp = off;
+            parse_v0_path(body, &mut tmp, depth + 1)
+        }
+        _ => None,
+    }
+}
+
+/// Pure `#![no_std]` RFC 2603 Rust v0 symbol demangler (`_R...` / `__R...`).
+pub fn demangle_rust_v0(raw: &str) -> Option<String> {
+    let rest = raw.strip_prefix("_R").or_else(|| raw.strip_prefix("__R"))?;
+    let body = rest.as_bytes();
+    let mut pos = 0usize;
+    // Skip optional decimal encoding version (RFC 2603 reserves leading digits)
+    while body.get(pos).is_some_and(u8::is_ascii_digit) {
+        pos += 1;
+    }
+    parse_v0_path(body, &mut pos, 0)
+}
+
+/// Normalize C, Rust v0 (`_R...`), Legacy Rust (`_ZN...E`), C++ Itanium (`_Z...`), MSVC (`?foo@@...`),
+/// Mach-O (`_foo`), and Zig symbol names into a clean human/queryable identifier in pure `no_std`.
 pub fn normalize_symbol_name(raw: &str) -> String {
     let s = if raw.starts_with("__Z") || raw.starts_with("__R") {
         &raw[1..]
     } else {
         raw
     };
+
+    // Rust v0 symbol mangling (RFC 2603): `_R...`
+    if s.starts_with("_R") {
+        if let Some(demangled) = demangle_rust_v0(s) {
+            if !demangled.is_empty() {
+                return demangled;
+            }
+        }
+    }
 
     // MSVC C++ mangled symbol: `?ident@Scope@@...` or `?ident@@...`
     if let Some(rest) = s.strip_prefix('?') {
@@ -550,13 +1072,20 @@ pub fn normalize_symbol_name(raw: &str) -> String {
 }
 
 /// Returns `true` if a binary symbol matches `query` either directly, via normalized name,
-/// or via its leaf identifier after `::` or `.`.
+/// via multi-segment `Type::method` suffix, or via its leaf identifier after `::` or `.`.
 pub fn symbol_matches(sym: &BinarySymbol, query: &str) -> bool {
     if sym.raw_name == query || sym.normalized_name == query {
         return true;
     }
     if sym.raw_name.strip_prefix('_') == Some(query) {
         return true;
+    }
+    if query.contains("::") {
+        if let Some(prefix) = sym.normalized_name.strip_suffix(query) {
+            if prefix.ends_with("::") {
+                return true;
+            }
+        }
     }
     if sym.normalized_name.rsplit("::").next() == Some(query) {
         return true;
@@ -1408,6 +1937,232 @@ mod tests {
                 .unwrap_err()
                 .code,
             "TargetArchMissingInFatBinary"
+        );
+    }
+
+    #[test]
+    fn v025_rust_v0_demangler_elf64_got_and_pe64_import_audit() {
+        // 1. Real rustc RFC 2603 v0 mangled symbols + multi-segment matching
+        assert_eq!(
+            normalize_symbol_name(
+                "_RNvMs2_NtCs4XDyy3ZgTvV_14cellproof_core6binaryNtB5_12TargetTriple11calling_abi"
+            ),
+            "cellproof_core::binary::TargetTriple::calling_abi"
+        );
+        assert_eq!(
+            normalize_symbol_name(
+                "_RNvXsh_NtCs4XDyy3ZgTvV_14cellproof_core6binaryNtB5_10BinaryArchNtNtCs94eATGASGt5_4core3cmp9PartialEq2eqCs52jFA52WnhY_9cellproof"
+            ),
+            "cellproof_core::binary::BinaryArch::eq"
+        );
+        assert_eq!(
+            normalize_symbol_name("_RNvCs3G7pDRQHpOl_7___rustc12___rust_alloc"),
+            "__rustc::__rust_alloc"
+        );
+        assert_eq!(
+            normalize_symbol_name("__RNvNtCs52jFA52WnhY_9cellproof7cmd_lsp14percent_decode"),
+            "cellproof::cmd_lsp::percent_decode"
+        );
+        assert_eq!(
+            normalize_symbol_name("_RINvNtCs94eATGASGt5_4core3ptr9drop_glueyE"),
+            "core::ptr::drop_glue"
+        );
+        // Malformed / cyclic back-reference inputs MUST fail closed without panicking
+        assert_eq!(demangle_rust_v0("_RB_"), None);
+        assert_eq!(demangle_rust_v0("_RNvB0_1a"), None);
+        assert_eq!(demangle_rust_v0("_R"), None);
+
+        let sym = BinarySymbol {
+            raw_name: String::from(
+                "_RNvMs2_NtCs4XDyy3ZgTvV_14cellproof_core6binaryNtB5_12TargetTriple11calling_abi",
+            ),
+            normalized_name: String::from("cellproof_core::binary::TargetTriple::calling_abi"),
+            addr: 0x1000,
+            file_offset: 0x100,
+            size: 64,
+            is_executable: true,
+        };
+        assert!(symbol_matches(&sym, "TargetTriple::calling_abi"));
+        assert!(symbol_matches(&sym, "calling_abi"));
+        assert!(!symbol_matches(&sym, "Other::calling_abi"));
+
+        // 2. Panic / trap symbol classifier
+        assert_eq!(
+            classify_panic_or_trap_symbol(
+                "_RNvNtNtCs94eATGASGt5_4core9panicking11panic_const24panic_const_sub_overflow"
+            ),
+            Some("ArithmeticOverflow")
+        );
+        assert_eq!(
+            classify_panic_or_trap_symbol("core::panicking::panic_const::panic_const_div_by_zero"),
+            Some("DivisionByZero")
+        );
+        assert_eq!(
+            classify_panic_or_trap_symbol("core::panicking::panic_bounds_check"),
+            Some("OutOfBoundsAccess")
+        );
+        assert_eq!(
+            classify_panic_or_trap_symbol("core::option::unwrap_failed"),
+            Some("UnwrapOnNoneOrErr")
+        );
+        assert_eq!(
+            classify_panic_or_trap_symbol("__stack_chk_fail"),
+            Some("StackCorruption")
+        );
+        assert_eq!(
+            classify_panic_or_trap_symbol("abort"),
+            Some("ExplicitPanicOrAssert")
+        );
+        assert_eq!(classify_panic_or_trap_symbol("add_u64"), None);
+
+        // 3. ELF64 `.rela.dyn` GOT resolution (`R_X86_64_RELATIVE` + `R_X86_64_JUMP_SLOT`)
+        let mut elf = vec![0u8; 64];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[6] = 1;
+        elf[16..18].copy_from_slice(&3u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&62u16.to_le_bytes());
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        elf[58..60].copy_from_slice(&64u16.to_le_bytes());
+        elf[60..62].copy_from_slice(&6u16.to_le_bytes());
+        elf[62..64].copy_from_slice(&5u16.to_le_bytes());
+
+        let text_off = elf.len();
+        elf.extend_from_slice(&[0xc3u8; 8]);
+        let mut dynstr = vec![0u8];
+        let n_panic = dynstr.len() as u32;
+        dynstr.extend_from_slice(
+            b"_RNvNtNtCs94eATGASGt5_4core9panicking11panic_const24panic_const_add_overflow\0",
+        );
+        let n_abort = dynstr.len() as u32;
+        dynstr.extend_from_slice(b"abort\0");
+        let dynstr_off = elf.len();
+        elf.extend_from_slice(&dynstr);
+
+        let mut dynsym = vec![0u8; 24];
+        let mut s_panic = [0u8; 24];
+        s_panic[0..4].copy_from_slice(&n_panic.to_le_bytes());
+        s_panic[4] = 0x12;
+        s_panic[6..8].copy_from_slice(&1u16.to_le_bytes());
+        s_panic[8..16].copy_from_slice(&0x2000u64.to_le_bytes());
+        dynsym.extend_from_slice(&s_panic);
+        let mut s_abort = [0u8; 24];
+        s_abort[0..4].copy_from_slice(&n_abort.to_le_bytes());
+        s_abort[4] = 0x12;
+        dynsym.extend_from_slice(&s_abort);
+        let dynsym_off = elf.len();
+        elf.extend_from_slice(&dynsym);
+
+        let mut rela = Vec::new();
+        // Entry 0: R_X86_64_RELATIVE at GOT 0x4000 -> internal addr 0x2000
+        rela.extend_from_slice(&0x4000u64.to_le_bytes());
+        rela.extend_from_slice(&8u64.to_le_bytes());
+        rela.extend_from_slice(&0x2000u64.to_le_bytes());
+        // Entry 1: R_X86_64_JUMP_SLOT at GOT 0x4008 -> dynsym[2] (`abort`)
+        rela.extend_from_slice(&0x4008u64.to_le_bytes());
+        rela.extend_from_slice(&((2u64 << 32) | 7u64).to_le_bytes());
+        rela.extend_from_slice(&0u64.to_le_bytes());
+        let rela_off = elf.len();
+        elf.extend_from_slice(&rela);
+
+        let shstr = b"\0.text\0.dynsym\0.dynstr\0.rela.dyn\0.shstrtab\0";
+        let shstr_off = elf.len();
+        elf.extend_from_slice(shstr);
+        let shoff = elf.len();
+        elf[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+        let mk_sh = |name: u32,
+                     ty: u32,
+                     flags: u64,
+                     addr: u64,
+                     off: usize,
+                     sz: usize,
+                     link: u32,
+                     entsz: u64| {
+            let mut h = [0u8; 64];
+            h[0..4].copy_from_slice(&name.to_le_bytes());
+            h[4..8].copy_from_slice(&ty.to_le_bytes());
+            h[8..16].copy_from_slice(&flags.to_le_bytes());
+            h[16..24].copy_from_slice(&addr.to_le_bytes());
+            h[24..32].copy_from_slice(&(off as u64).to_le_bytes());
+            h[32..40].copy_from_slice(&(sz as u64).to_le_bytes());
+            h[40..44].copy_from_slice(&link.to_le_bytes());
+            h[56..64].copy_from_slice(&entsz.to_le_bytes());
+            h
+        };
+        elf.extend_from_slice(&[0u8; 64]);
+        elf.extend_from_slice(&mk_sh(1, 1, 0x6, 0x1000, text_off, 8, 0, 0));
+        elf.extend_from_slice(&mk_sh(7, 11, 0x2, 0, dynsym_off, dynsym.len(), 3, 24));
+        elf.extend_from_slice(&mk_sh(15, 3, 0x2, 0, dynstr_off, dynstr.len(), 0, 0));
+        elf.extend_from_slice(&mk_sh(23, 4, 0x2, 0, rela_off, rela.len(), 2, 24));
+        elf.extend_from_slice(&mk_sh(33, 3, 0, 0, shstr_off, shstr.len(), 0, 0));
+
+        assert_eq!(
+            resolve_binary_got_target(&elf, 0x4000, None),
+            Some(ResolvedIndirectTarget::InternalAddr {
+                addr: 0x2000,
+                name: Some(String::from(
+                    "core::panicking::panic_const::panic_const_add_overflow"
+                )),
+            })
+        );
+        assert_eq!(
+            resolve_binary_got_target(&elf, 0x4008, None),
+            Some(ResolvedIndirectTarget::ExternalSymbol {
+                name: String::from("abort"),
+            })
+        );
+
+        // 4. Stripped PE32+ (0 COFF symbols!) with DataDirectory[1] Import Table importing `gets` + `abort`
+        let mut pe = vec![0u8; 0x400];
+        pe[0..2].copy_from_slice(b"MZ");
+        let pe_off = 0x80usize;
+        pe[0x3c..0x40].copy_from_slice(&(pe_off as u32).to_le_bytes());
+        pe[pe_off..pe_off + 4].copy_from_slice(b"PE\0\0");
+        let coff = pe_off + 4;
+        pe[coff..coff + 2].copy_from_slice(&0x8664u16.to_le_bytes());
+        pe[coff + 2..coff + 4].copy_from_slice(&1u16.to_le_bytes());
+        pe[coff + 16..coff + 18].copy_from_slice(&240u16.to_le_bytes());
+        let opt = coff + 20;
+        pe[opt..opt + 2].copy_from_slice(&0x020bu16.to_le_bytes());
+        pe[opt + 24..opt + 32].copy_from_slice(&0x1_4000_0000u64.to_le_bytes());
+        pe[opt + 70..opt + 72].copy_from_slice(&(0x0040u16 | 0x0100).to_le_bytes());
+        pe[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+        // DataDirectory[1] = Import Directory at RVA 0x2000 (file off 0x200)
+        pe[opt + 120..opt + 124].copy_from_slice(&0x2000u32.to_le_bytes());
+        pe[opt + 124..opt + 128].copy_from_slice(&40u32.to_le_bytes());
+        let sec = opt + 240;
+        pe[sec..sec + 6].copy_from_slice(b".rdata");
+        pe[sec + 8..sec + 12].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[sec + 12..sec + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+        pe[sec + 16..sec + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[sec + 20..sec + 24].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[sec + 36..sec + 40].copy_from_slice(&0x4000_0040u32.to_le_bytes());
+        // IMAGE_IMPORT_DESCRIPTOR at 0x200 (RVA 0x2000): OrigFirstThunk=0x2040, Name=0x2080, FirstThunk=0x2060
+        pe[0x200..0x204].copy_from_slice(&0x2040u32.to_le_bytes());
+        pe[0x20c..0x210].copy_from_slice(&0x2080u32.to_le_bytes());
+        pe[0x210..0x214].copy_from_slice(&0x2060u32.to_le_bytes());
+        // Thunks at 0x240 (RVA 0x2040): [0x2090 ("gets"), 0x20a0 ("abort"), 0]
+        pe[0x240..0x248].copy_from_slice(&0x2090u64.to_le_bytes());
+        pe[0x248..0x250].copy_from_slice(&0x20a0u64.to_le_bytes());
+        pe[0x280..0x28c].copy_from_slice(b"ucrtbase.dll");
+        pe[0x292..0x296].copy_from_slice(b"gets");
+        pe[0x2a2..0x2a7].copy_from_slice(b"abort");
+
+        let pe_info = inspect_binary(&pe).unwrap();
+        assert_eq!(pe_info.hardening.banned_imports, vec![String::from("gets")]);
+        assert_eq!(
+            resolve_binary_got_target(&pe, 0x1_4000_2060, None),
+            Some(ResolvedIndirectTarget::ExternalSymbol {
+                name: String::from("gets"),
+            })
+        );
+        assert_eq!(
+            resolve_binary_got_target(&pe, 0x1_4000_2068, None),
+            Some(ResolvedIndirectTarget::ExternalSymbol {
+                name: String::from("abort"),
+            })
         );
     }
 }

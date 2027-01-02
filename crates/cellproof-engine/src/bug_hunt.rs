@@ -13,8 +13,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
+use cellproof_core::binary::looks_like_binary;
 use serde::{Deserialize, Serialize};
 
+use crate::binary_verify::{hunt_binary_bytes, BinaryHuntOptions};
 use crate::source_qfbv::{hunt_function_safety_qfbv, inspect_source_functions, HuntSafetyOutcome};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,17 +235,33 @@ fn run_single_hunt_item(item: &HuntWorkItem, unwind: u32, timeout_ms: u32) -> Fu
     }
 }
 
-/// Run Zero-Spec symbolic safety bug hunting over all files/directories in `opts.paths`.
+/// Run Zero-Spec symbolic safety bug hunting over all source files, directories, or compiled
+/// ELF64 / PE32+ / Mach-O 64 binaries in `opts.paths`.
 pub fn hunt_source_paths(opts: &HuntOptions) -> Result<HuntSuiteReport, String> {
     if opts.paths.is_empty() {
         return Err(String::from(
-            "at least one source file or directory is required",
+            "at least one source file, binary, or directory is required",
         ));
     }
     let mut files = Vec::new();
+    let mut binary_files = Vec::new();
     for p in &opts.paths {
         if !p.exists() {
             return Err(format!("path does not exist: {}", p.display()));
+        }
+        if p.is_file() {
+            let force_binary = opts
+                .lang_override
+                .as_deref()
+                .is_some_and(|l| matches!(l.to_ascii_lowercase().as_str(), "binary" | "bin"));
+            if force_binary || (opts.lang_override.is_none() && infer_hunt_language(p).is_none()) {
+                if let Ok(head) = std::fs::read(p) {
+                    if looks_like_binary(&head) {
+                        binary_files.push((p.clone(), head));
+                        continue;
+                    }
+                }
+            }
         }
         collect_source_files_recursive(p, opts.lang_override.as_deref(), &mut files);
     }
@@ -252,6 +270,19 @@ pub fn hunt_source_paths(opts: &HuntOptions) -> Result<HuntSuiteReport, String> 
 
     let mut work_items: Vec<HuntWorkItem> = Vec::new();
     let mut pre_skipped: Vec<FunctionHuntReport> = Vec::new();
+    let mut binary_reports: Vec<FunctionHuntReport> = Vec::new();
+
+    for (bin_path, bin_bytes) in &binary_files {
+        let label = bin_path.to_string_lossy().replace('\\', "/");
+        let b_opts = BinaryHuntOptions {
+            function_filter: opts.function_filter.clone(),
+            preferred_arch: None,
+            unwind: opts.unwind,
+            timeout_ms: opts.timeout_ms,
+        };
+        let rep = hunt_binary_bytes(&label, bin_bytes, &b_opts)?;
+        binary_reports.extend(rep.functions);
+    }
 
     for file in &files {
         let Some(lang) = opts
@@ -342,6 +373,7 @@ pub fn hunt_source_paths(opts: &HuntOptions) -> Result<HuntSuiteReport, String> 
             .collect()
     };
 
+    reports.extend(binary_reports);
     reports.extend(pre_skipped);
 
     let mut verified_safe = 0usize;
@@ -366,7 +398,7 @@ pub fn hunt_source_paths(opts: &HuntOptions) -> Result<HuntSuiteReport, String> 
 
     Ok(HuntSuiteReport {
         ok: bugs_found == 0,
-        files_scanned: files.len(),
+        files_scanned: files.len() + binary_files.len(),
         functions_analyzed: reports.len(),
         verified_safe,
         bugs_found,

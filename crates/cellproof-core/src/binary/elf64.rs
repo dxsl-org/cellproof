@@ -9,7 +9,7 @@ use crate::receipt::{extract_elf64_proof_note, unpack_elf_note, NOTE_SIZE};
 use super::{
     check_banned_name, normalize_symbol_name, read_cstr, read_u16_le, read_u32_le, read_u64_le,
     BinaryArch, BinaryError, BinaryFormat, BinaryInspection, BinarySymbol, CallingAbi,
-    ReadOnlySection, SecurityHardeningReport,
+    ReadOnlySection, ResolvedIndirectTarget, SecurityHardeningReport,
 };
 
 pub(super) fn try_embed_elf64_note_section(base: &[u8], note: &[u8; NOTE_SIZE]) -> Option<Vec<u8>> {
@@ -489,4 +489,141 @@ pub(super) fn check_elf64_symbol_relocations(
         }
     }
     Ok(())
+}
+
+/// Resolve an ELF64 GOT / PLT relocation slot at virtual address `got_vaddr` by scanning
+/// `SHT_RELA` (`.rela.dyn` / `.rela.plt`) entries in pure `no_std`.
+pub(super) fn resolve_elf64_got_target(
+    data: &[u8],
+    got_vaddr: u64,
+) -> Option<ResolvedIndirectTarget> {
+    if data.len() < 64 || &data[0..4] != b"\x7fELF" || data[4] != 2 || data[5] != 1 {
+        return None;
+    }
+    let e_shoff = read_u64_le(data, 0x28)? as usize;
+    let e_shentsize = read_u16_le(data, 0x3a)? as usize;
+    let e_shnum = read_u16_le(data, 0x3c)? as usize;
+    if e_shoff == 0 || e_shentsize < 64 || e_shnum == 0 {
+        return None;
+    }
+
+    let lookup_sym_name_at = |target_addr: u64| -> Option<String> {
+        for idx in 0..e_shnum {
+            let h = e_shoff.checked_add(idx.checked_mul(e_shentsize)?)?;
+            if h + 64 > data.len() {
+                break;
+            }
+            let sh_type = read_u32_le(data, h + 4)?;
+            if sh_type != 2 && sh_type != 11 {
+                continue;
+            }
+            let sh_offset = read_u64_le(data, h + 24)? as usize;
+            let sh_size = read_u64_le(data, h + 32)? as usize;
+            let sh_link = read_u32_le(data, h + 40)? as usize;
+            let entsize = (read_u64_le(data, h + 56)? as usize).max(24);
+            let str_h = e_shoff.checked_add(sh_link.checked_mul(e_shentsize)?)?;
+            if str_h + 64 > data.len() {
+                continue;
+            }
+            let str_off = read_u64_le(data, str_h + 24)? as usize;
+            let str_sz = read_u64_le(data, str_h + 32)? as usize;
+            let strtab = data.get(str_off..str_off.checked_add(str_sz)?)?;
+            let count = sh_size / entsize;
+            for i in 0..count {
+                let e = sh_offset.checked_add(i.checked_mul(entsize)?)?;
+                if e + 24 > data.len() {
+                    break;
+                }
+                let st_shndx = read_u16_le(data, e + 6)?;
+                let st_value = read_u64_le(data, e + 8)?;
+                if st_shndx != 0 && st_value == target_addr {
+                    let st_name = read_u32_le(data, e)? as usize;
+                    if let Some(raw) = read_cstr(strtab, st_name) {
+                        if !raw.is_empty() {
+                            return Some(normalize_symbol_name(&raw));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    for idx in 0..e_shnum {
+        let h = e_shoff.checked_add(idx.checked_mul(e_shentsize)?)?;
+        if h + 64 > data.len() {
+            break;
+        }
+        let sh_type = read_u32_le(data, h + 4)?;
+        if sh_type != 4 {
+            continue; // SHT_RELA
+        }
+        let sh_offset = read_u64_le(data, h + 24)? as usize;
+        let sh_size = read_u64_le(data, h + 32)? as usize;
+        let sh_link = read_u32_le(data, h + 40)? as usize;
+        let entsize = (read_u64_le(data, h + 56)? as usize).max(24);
+        let count = sh_size / entsize;
+        for r in 0..count {
+            let off = sh_offset.checked_add(r.checked_mul(entsize)?)?;
+            if off + 24 > data.len() {
+                break;
+            }
+            let r_offset = read_u64_le(data, off)?;
+            if r_offset != got_vaddr {
+                continue;
+            }
+            let r_info = read_u64_le(data, off + 8)?;
+            let r_addend = read_u64_le(data, off + 16)?;
+            let r_type = (r_info & 0xffff_ffff) as u32;
+            let sym_idx = (r_info >> 32) as usize;
+            // R_X86_64_RELATIVE (8), R_AARCH64_RELATIVE (1027), R_RISCV_RELATIVE (3)
+            if matches!(r_type, 8 | 1027 | 3) {
+                if r_addend != 0 {
+                    let name = lookup_sym_name_at(r_addend);
+                    return Some(ResolvedIndirectTarget::InternalAddr {
+                        addr: r_addend,
+                        name,
+                    });
+                }
+                return None;
+            }
+            // Symbol-indexed relocations: GLOB_DAT / JUMP_SLOT / ABS64 across x86_64/arm64/riscv64
+            if matches!(r_type, 1 | 6 | 7 | 257 | 1025 | 1026 | 2 | 5) && sym_idx > 0 {
+                let sym_h = e_shoff.checked_add(sh_link.checked_mul(e_shentsize)?)?;
+                if sym_h + 64 > data.len() {
+                    return None;
+                }
+                let sym_off = read_u64_le(data, sym_h + 24)? as usize;
+                let sym_entsz = (read_u64_le(data, sym_h + 56)? as usize).max(24);
+                let sym_str_link = read_u32_le(data, sym_h + 40)? as usize;
+                let str_h = e_shoff.checked_add(sym_str_link.checked_mul(e_shentsize)?)?;
+                if str_h + 64 > data.len() {
+                    return None;
+                }
+                let str_off = read_u64_le(data, str_h + 24)? as usize;
+                let str_sz = read_u64_le(data, str_h + 32)? as usize;
+                let strtab = data.get(str_off..str_off.checked_add(str_sz)?)?;
+                let e = sym_off.checked_add(sym_idx.checked_mul(sym_entsz)?)?;
+                if e + 24 > data.len() {
+                    return None;
+                }
+                let st_name = read_u32_le(data, e)? as usize;
+                let st_shndx = read_u16_le(data, e + 6)?;
+                let st_value = read_u64_le(data, e + 8)?;
+                let norm = read_cstr(strtab, st_name)
+                    .filter(|s| !s.is_empty())
+                    .map(|raw| normalize_symbol_name(&raw));
+                if st_shndx != 0 && st_value != 0 {
+                    return Some(ResolvedIndirectTarget::InternalAddr {
+                        addr: st_value.wrapping_add(r_addend),
+                        name: norm,
+                    });
+                }
+                if let Some(name) = norm {
+                    return Some(ResolvedIndirectTarget::ExternalSymbol { name });
+                }
+            }
+        }
+    }
+    None
 }

@@ -1190,3 +1190,369 @@ fn b2_v015_v016_x86_flags_div_trap_dwarf_and_modular_call_summary() {
         }
     }
 }
+
+#[test]
+fn v025_pic_jump_table_win64_shadow_arm64_msub_and_real_binary_hunt() {
+    use crate::bug_hunt::FunctionHuntVerdict;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let offline = MockRunner::new(Vec::<String>::new(), vec![]);
+
+    // 1. x86_64 PIC `.rodata` relative switch jump table inside a > 1 KiB `.rodata` section
+    //    (with embedded `ud2` guard after `jmp *%rax` — matching real rustc/LLVM codegen!):
+    //      0x00: cmp rdi, 2        (48 83 ff 02)
+    //      0x04: ja  +0x20 -> 0x26 (77 20)
+    //      0x06: lea 0x10f3(%rip), rax -> table at 0x2100 (48 8d 05 f3 10 00 00)
+    //      0x0d: movslq (%rax,%rdi,4), rcx (48 63 0c b8)
+    //      0x11: add rcx, rax      (48 01 c8)
+    //      0x14: jmp *%rax         (ff e0)
+    //      0x16: ud2               (0f 0b)
+    //      0x18: mov eax, 10; ret  (b8 0a 00 00 00 c3)
+    //      0x1e: mov eax, 20; ret  (b8 14 00 00 00 c3)
+    //      0x24: mov eax, 30; ret  (b8 1e 00 00 00 c3)
+    //      0x2a: mov eax, 99; ret  (b8 63 00 00 00 c3)  <-- wait: ja target = 0x06 + 0x24 = 0x2a!
+    let sw_code: Vec<u8> = vec![
+        0x48, 0x83, 0xff, 0x02, // 0x00: cmp rdi, 2
+        0x77, 0x24, // 0x04: ja 0x2a
+        0x48, 0x8d, 0x05, 0xf3, 0x10, 0x00,
+        0x00, // 0x06: lea 0x10f3(%rip), rax (0x100d+0x10f3=0x2100)
+        0x48, 0x63, 0x0c, 0xb8, // 0x0d: movslq (%rax,%rdi,4), rcx
+        0x48, 0x01, 0xc8, // 0x11: add rcx, rax
+        0xff, 0xe0, // 0x14: jmp *%rax
+        0x0f, 0x0b, // 0x16: ud2
+        0xb8, 0x0a, 0x00, 0x00, 0x00, 0xc3, // 0x18: mov eax, 10; ret
+        0xb8, 0x14, 0x00, 0x00, 0x00, 0xc3, // 0x1e: mov eax, 20; ret
+        0xb8, 0x1e, 0x00, 0x00, 0x00, 0xc3, // 0x24: mov eax, 30; ret
+        0xb8, 0x63, 0x00, 0x00, 0x00, 0xc3, // 0x2a: mov eax, 99; ret
+    ];
+    // `.rodata` at vaddr 0x2000, size 0x600 (> 1 KiB!): table at 0x2100 (off 0x100)
+    // Entries are `target_vaddr - table_vaddr` (`0x1018 - 0x2100`, `0x101e - 0x2100`, `0x1024 - 0x2100`)
+    let mut rodata = vec![0u8; 0x600];
+    let e0 = (0x1018i64 - 0x2100i64) as i32;
+    let e1 = (0x101ei64 - 0x2100i64) as i32;
+    let e2 = (0x1024i64 - 0x2100i64) as i32;
+    rodata[0x100..0x104].copy_from_slice(&e0.to_le_bytes());
+    rodata[0x104..0x108].copy_from_slice(&e1.to_le_bytes());
+    rodata[0x108..0x10c].copy_from_slice(&e2.to_le_bytes());
+
+    let build_elf_with_ro = |code: &[u8], ro: &[u8]| -> Vec<u8> {
+        let mut buf = vec![0u8; 64];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2;
+        buf[5] = 1;
+        buf[6] = 1;
+        buf[16..18].copy_from_slice(&3u16.to_le_bytes());
+        buf[18..20].copy_from_slice(&62u16.to_le_bytes());
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        buf[58..60].copy_from_slice(&64u16.to_le_bytes());
+        buf[60..62].copy_from_slice(&6u16.to_le_bytes());
+        buf[62..64].copy_from_slice(&5u16.to_le_bytes());
+        let text_off = buf.len();
+        buf.extend_from_slice(code);
+        let ro_off = buf.len();
+        buf.extend_from_slice(ro);
+        let strtab = b"\0switch_fn\0";
+        let str_off = buf.len();
+        buf.extend_from_slice(strtab);
+        let mut symtab = vec![0u8; 24];
+        let mut s = [0u8; 24];
+        s[0..4].copy_from_slice(&1u32.to_le_bytes());
+        s[4] = 0x12;
+        s[6..8].copy_from_slice(&1u16.to_le_bytes());
+        s[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+        s[16..24].copy_from_slice(&(code.len() as u64).to_le_bytes());
+        symtab.extend_from_slice(&s);
+        let sym_off = buf.len();
+        buf.extend_from_slice(&symtab);
+        let shstr = b"\0.text\0.rodata\0.symtab\0.strtab\0.shstrtab\0";
+        let shstr_off = buf.len();
+        buf.extend_from_slice(shstr);
+        let shoff = buf.len();
+        buf[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+        let mk_sh =
+            |nm: u32, ty: u32, fl: u64, va: u64, off: usize, sz: usize, lnk: u32, esz: u64| {
+                let mut h = [0u8; 64];
+                h[0..4].copy_from_slice(&nm.to_le_bytes());
+                h[4..8].copy_from_slice(&ty.to_le_bytes());
+                h[8..16].copy_from_slice(&fl.to_le_bytes());
+                h[16..24].copy_from_slice(&va.to_le_bytes());
+                h[24..32].copy_from_slice(&(off as u64).to_le_bytes());
+                h[32..40].copy_from_slice(&(sz as u64).to_le_bytes());
+                h[40..44].copy_from_slice(&lnk.to_le_bytes());
+                h[56..64].copy_from_slice(&esz.to_le_bytes());
+                h
+            };
+        buf.extend_from_slice(&[0u8; 64]);
+        buf.extend_from_slice(&mk_sh(1, 1, 0x6, 0x1000, text_off, code.len(), 0, 0));
+        buf.extend_from_slice(&mk_sh(7, 1, 0x2, 0x2000, ro_off, ro.len(), 0, 0));
+        buf.extend_from_slice(&mk_sh(15, 2, 0, 0, sym_off, symtab.len(), 4, 24));
+        buf.extend_from_slice(&mk_sh(23, 3, 0, 0, str_off, strtab.len(), 0, 0));
+        buf.extend_from_slice(&mk_sh(31, 3, 0, 0, shstr_off, shstr.len(), 0, 0));
+        buf
+    };
+
+    let sw_elf_path = tmp.path().join("switch_ok.elf");
+    std::fs::write(&sw_elf_path, build_elf_with_ro(&sw_code, &rodata)).unwrap();
+    let sw_contract = ContractSpec {
+        function: String::from("switch_fn"),
+        params: BTreeMap::from([(String::from("k"), String::from("u64"))]),
+        requires_expr: String::from("k <= 10"),
+        ensures_expr: String::from(
+            "(k == 0 ==> result == 10) && (k == 1 ==> result == 20) && (k == 2 ==> result == 30) && (k > 2 ==> result == 99)",
+        ),
+    };
+    let sw_res = verify_binary_b2_smt(
+        &offline,
+        &sw_elf_path,
+        &sw_contract,
+        &[String::from("k")],
+        "u64",
+        true,
+        None,
+        &RunnerLimits::default(),
+    );
+    assert_eq!(
+        sw_res.status,
+        AdapterStatus::Proved,
+        "PIC switch table failed: {}",
+        sw_res.raw_output
+    );
+    assert_eq!(sw_res.assurance_level, "V3");
+
+    // Remove the bounds check (`cmp rdi, 3` instead of `2`): `k == 3` reads entry 3 (`0` -> 0x2100 in .rodata!) -> MUST be caught!
+    let mut bad_sw_code = sw_code.clone();
+    bad_sw_code[3] = 0x03;
+    let bad_sw_path = tmp.path().join("switch_oob.elf");
+    std::fs::write(&bad_sw_path, build_elf_with_ro(&bad_sw_code, &rodata)).unwrap();
+    let bad_hunt = hunt_binary_file(&bad_sw_path, &BinaryHuntOptions::default()).unwrap();
+    assert_eq!(
+        bad_hunt.bugs_found, 1,
+        "expected OOB jump table bug: {bad_hunt:?}"
+    );
+    assert_eq!(bad_hunt.findings[0].bug_class, "InvalidIndirectBranch");
+
+    // 2. Win64 PE32+: 32-byte shadow-space spill (`mov [rsp+8], rcx`) + 6-param stack args (`[rsp+40]`, `[rsp+48]`)
+    //    sum6(a, b, c, d, e, f) = a + b + c + d + e + f
+    let win6_code: Vec<u8> = vec![
+        0x48, 0x89, 0x4c, 0x24, 0x08, // mov [rsp+8], rcx  (Win64 shadow space!)
+        0x48, 0x8b, 0x44, 0x24, 0x08, // mov rax, [rsp+8]
+        0x48, 0x01, 0xd0, // add rax, rdx
+        0x4c, 0x01, 0xc0, // add rax, r8
+        0x4c, 0x01, 0xc8, // add rax, r9
+        0x48, 0x03, 0x44, 0x24, 0x28, // add rax, [rsp+0x28] (5th arg)
+        0x48, 0x03, 0x44, 0x24, 0x30, // add rax, [rsp+0x30] (6th arg)
+        0xc3, // ret
+    ];
+    let win6_path = tmp.path().join("win6.exe");
+    std::fs::write(&win6_path, make_test_pe64_x64("sum6", &win6_code)).unwrap();
+    let win6_contract = ContractSpec {
+        function: String::from("sum6"),
+        params: BTreeMap::from([
+            (String::from("a"), String::from("u64")),
+            (String::from("b"), String::from("u64")),
+            (String::from("c"), String::from("u64")),
+            (String::from("d"), String::from("u64")),
+            (String::from("e"), String::from("u64")),
+            (String::from("f"), String::from("u64")),
+        ]),
+        requires_expr: String::from(
+            "a <= 100 && b <= 100 && c <= 100 && d <= 100 && e <= 100 && f <= 100",
+        ),
+        ensures_expr: String::from("result == a + b + c + d + e + f"),
+    };
+    let win6_res = verify_binary_b2_smt(
+        &offline,
+        &win6_path,
+        &win6_contract,
+        &[
+            String::from("a"),
+            String::from("b"),
+            String::from("c"),
+            String::from("d"),
+            String::from("e"),
+            String::from("f"),
+        ],
+        "u64",
+        true,
+        Some(TargetTriple::parse("windows-x64").unwrap()),
+        &RunnerLimits::default(),
+    );
+    assert_eq!(
+        win6_res.status,
+        AdapterStatus::Proved,
+        "Win64 shadow+stack args failed: {}",
+        win6_res.raw_output
+    );
+
+    // 3. ARM64 Mach-O: `UDIV + MSUB` remainder (`a % b`) + `UXTB` + `TBZ`
+    //    `uxtb w0, w0` (0x5300_1c00), `udiv x2, x0, x1` (0x9ac1_0802),
+    //    `msub x0, x2, x1, x0` (0x9b01_8040), `ret` (0xd65f_03c0)
+    let arm_rem_insns: [u32; 4] = [0x5300_1c00, 0x9ac1_0802, 0x9b01_8040, 0xd65f_03c0];
+    let mut arm_rem_bytes = Vec::new();
+    for insn in arm_rem_insns {
+        arm_rem_bytes.extend_from_slice(&insn.to_le_bytes());
+    }
+    let arm_rem_path = tmp.path().join("arm_rem_macho");
+    std::fs::write(
+        &arm_rem_path,
+        make_test_macho64_arm64("_rem_u8", &arm_rem_bytes),
+    )
+    .unwrap();
+    let arm_rem_contract = ContractSpec {
+        function: String::from("rem_u8"),
+        params: BTreeMap::from([
+            (String::from("a"), String::from("u8")),
+            (String::from("b"), String::from("u8")),
+        ]),
+        requires_expr: String::from("b >= 1 && b <= 15"),
+        ensures_expr: String::from("result == a % b && result < b"),
+    };
+    let arm_rem_res = verify_binary_b2_smt(
+        &offline,
+        &arm_rem_path,
+        &arm_rem_contract,
+        &[String::from("a"), String::from("b")],
+        "u64",
+        true,
+        Some(TargetTriple::parse("macos-arm64").unwrap()),
+        &RunnerLimits::default(),
+    );
+    assert_eq!(
+        arm_rem_res.status,
+        AdapterStatus::Proved,
+        "ARM64 UDIV+MSUB+UXTB failed: {}",
+        arm_rem_res.raw_output
+    );
+
+    // 4. Real `rustc -g` compiled ELF64 Zero-Spec Binary Bug Hunt:
+    //    proves safe functions VerifiedSafe (RUP-checked), catches real overflow & div-by-zero
+    //    via GOT `core::panicking::*` + DWARF line resolution, and skips slice-ref functions with 0 FPs!
+    let local = crate::runner::local::LocalSandboxedRunner::new();
+    if cfg!(target_os = "linux") && local.tool_available("rustc") {
+        let rs_src = tmp.path().join("bin_hunt_target.rs");
+        let bin_out = tmp.path().join("bin_hunt_target");
+        std::fs::write(
+            &rs_src,
+            r#"#[inline(never)]
+pub fn safe_clamp_u32(x: u32) -> u32 {
+    if x > 1000 { 1000 } else { x }
+}
+
+#[inline(never)]
+pub fn buggy_overflow_u32(x: u32) -> u32 {
+    x + 1
+}
+
+#[inline(never)]
+pub fn buggy_div_zero(a: u64, b: u64) -> u64 {
+    a / b
+}
+
+#[inline(never)]
+pub fn read_slice_first(s: &[u8]) -> u8 {
+    if s.is_empty() { 0 } else { s[0] }
+}
+
+fn main() {
+    let v = std::hint::black_box(10u32);
+    std::hint::black_box(safe_clamp_u32(v));
+    std::hint::black_box(buggy_overflow_u32(v));
+    std::hint::black_box(buggy_div_zero(10, 2));
+    std::hint::black_box(read_slice_first(&[1, 2]));
+}
+"#,
+        )
+        .unwrap();
+        let rc = local.run(
+            &CommandSpec::new(
+                "rustc",
+                [
+                    "--edition=2021",
+                    "-g",
+                    "-C",
+                    "overflow-checks=on",
+                    rs_src.to_str().unwrap(),
+                    "-o",
+                    bin_out.to_str().unwrap(),
+                ],
+            ),
+            &RunnerLimits::default(),
+        );
+        if rc.status == RunStatus::Success {
+            let safe_rep = hunt_binary_file(
+                &bin_out,
+                &BinaryHuntOptions {
+                    function_filter: Some(String::from("safe_clamp_u32")),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                safe_rep.verified_safe, 1,
+                "expected safe_clamp_u32 VerifiedSafe: {safe_rep:?}"
+            );
+            assert_eq!(safe_rep.bugs_found, 0);
+
+            let ovf_rep = hunt_binary_file(
+                &bin_out,
+                &BinaryHuntOptions {
+                    function_filter: Some(String::from("buggy_overflow_u32")),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                ovf_rep.bugs_found, 1,
+                "expected buggy_overflow_u32 BugFound: {ovf_rep:?}"
+            );
+            assert_eq!(ovf_rep.findings[0].bug_class, "ArithmeticOverflow");
+            assert!(
+                ovf_rep.findings[0].file.ends_with("bin_hunt_target.rs"),
+                "expected DWARF file bin_hunt_target.rs, got {:?}",
+                ovf_rep.findings[0]
+            );
+            assert!(
+                (7..=9).contains(&ovf_rep.findings[0].line),
+                "expected DWARF line 7..=9, got {:?}",
+                ovf_rep.findings[0]
+            );
+
+            let div_rep = hunt_binary_file(
+                &bin_out,
+                &BinaryHuntOptions {
+                    function_filter: Some(String::from("buggy_div_zero")),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                div_rep.bugs_found, 1,
+                "expected buggy_div_zero BugFound: {div_rep:?}"
+            );
+            assert_eq!(div_rep.findings[0].bug_class, "DivisionByZero");
+            assert!(
+                (12..=14).contains(&div_rep.findings[0].line),
+                "expected DWARF line 12..=14, got {:?}",
+                div_rep.findings[0]
+            );
+
+            let ptr_rep = hunt_binary_file(
+                &bin_out,
+                &BinaryHuntOptions {
+                    function_filter: Some(String::from("read_slice_first")),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                ptr_rep.bugs_found, 0,
+                "must NOT false-positive on slice param: {ptr_rep:?}"
+            );
+            assert_eq!(
+                ptr_rep.functions[0].verdict,
+                FunctionHuntVerdict::SkippedUnsupported
+            );
+        }
+    }
+}

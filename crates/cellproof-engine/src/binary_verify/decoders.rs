@@ -104,7 +104,7 @@ fn decode_x86_mem_rip(
     Some((consumed, base, idx, scale, disp, None))
 }
 
-fn decode_x86_64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
+fn decode_x86_64_ops(code: &[u8], fn_addr: u64) -> (Vec<MicroOp>, Vec<usize>) {
     enum RawItem {
         Op(MicroOp),
         Jmp(i64),
@@ -180,6 +180,16 @@ fn decode_x86_64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
             }
         }
 
+        let mut w16 = false;
+        if code[i] == 0x66 {
+            w16 = true;
+            i += 1;
+            if i >= n {
+                items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
+                break;
+            }
+        }
+
         let mut rex = 0u8;
         if (0x40..=0x4f).contains(&code[i]) {
             rex = code[i];
@@ -191,6 +201,9 @@ fn decode_x86_64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
         }
         let has_rex = rex != 0;
         let w64 = (rex & 0x08) != 0;
+        if w64 {
+            w16 = false;
+        }
         let rex_r = ((rex & 0x04) != 0) as u8 * 8;
         let rex_x = ((rex & 0x02) != 0) as u8 * 8;
         let rex_b = ((rex & 0x01) != 0) as u8 * 8;
@@ -198,9 +211,45 @@ fn decode_x86_64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
         let op = code[i];
         i += 1;
 
+        if w16 && !matches!(op, 0x89 | 0x8b | 0xc7 | 0x98) {
+            items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
+            break;
+        }
+
         match op {
             0x50..=0x57 => items.push((start, RawItem::Op(MicroOp::Push(rex_b | (op - 0x50))))),
             0x58..=0x5f => items.push((start, RawItem::Op(MicroOp::Pop(rex_b | (op - 0x58))))),
+            0x98 => {
+                // CBW / CWDE / CDQE (CLTQ)
+                if w64 {
+                    items.push((start, RawItem::Op(MicroOp::Movsxd { dst: 0, src: 0 })));
+                } else if w16 {
+                    items.push((
+                        start,
+                        RawItem::Op(MicroOp::Movsx8 {
+                            dst: X86_TMP_REG,
+                            src: 0,
+                            w64: true,
+                        }),
+                    ));
+                    items.push((
+                        start,
+                        RawItem::Op(MicroOp::MovLow16 {
+                            dst: 0,
+                            src: Src::Reg(X86_TMP_REG),
+                        }),
+                    ));
+                } else {
+                    items.push((
+                        start,
+                        RawItem::Op(MicroOp::Movsx16 {
+                            dst: 0,
+                            src: 0,
+                            w64: false,
+                        }),
+                    ));
+                }
+            }
             0x99 => {
                 // CDQ / CQO: sign-extend eax/rax into edx/rdx
                 items.push((
@@ -400,6 +449,14 @@ fn decode_x86_64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
                                 src: Src::Reg(src),
                             }),
                         ));
+                    } else if w16 {
+                        items.push((
+                            start,
+                            RawItem::Op(MicroOp::MovLow16 {
+                                dst,
+                                src: Src::Reg(src),
+                            }),
+                        ));
                     } else {
                         items.push((
                             start,
@@ -426,6 +483,8 @@ fn decode_x86_64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
                     }
                     let size = if is_byte {
                         1
+                    } else if w16 {
+                        2
                     } else if w64 {
                         8
                     } else {
@@ -464,6 +523,27 @@ fn decode_x86_64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
                                 src: Src::Reg(X86_TMP_REG),
                             }),
                         ));
+                    } else if w16 {
+                        items.push((
+                            start,
+                            RawItem::Op(MicroOp::MemLoad {
+                                dst: X86_TMP_REG,
+                                base,
+                                idx,
+                                scale,
+                                disp,
+                                size: 2,
+                                signed: false,
+                                w64: true,
+                            }),
+                        ));
+                        items.push((
+                            start,
+                            RawItem::Op(MicroOp::MovLow16 {
+                                dst: reg,
+                                src: Src::Reg(X86_TMP_REG),
+                            }),
+                        ));
                     } else {
                         items.push((
                             start,
@@ -486,6 +566,13 @@ fn decode_x86_64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
             }
             0xc6 | 0xc7 if i < n && ((code[i] >> 3) & 7) == 0 => {
                 let is_byte = op == 0xc6;
+                let imm_len = if is_byte {
+                    1
+                } else if w16 {
+                    2
+                } else {
+                    4
+                };
                 let modrm = code[i];
                 if (modrm >> 6) == 0b11 {
                     if is_byte && !has_rex && (modrm & 7) >= 4 {
@@ -502,6 +589,14 @@ fn decode_x86_64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
                         let v = u64::from(code[i]);
                         i += 1;
                         v
+                    } else if w16 {
+                        if let Some(v) = read_u16(code, i) {
+                            i += 2;
+                            u64::from(v)
+                        } else {
+                            items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
+                            break;
+                        }
                     } else if let Some(v) = read_u32(code, i) {
                         i += 4;
                         if w64 {
@@ -521,6 +616,14 @@ fn decode_x86_64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
                                 src: Src::Imm(imm),
                             }),
                         ));
+                    } else if w16 {
+                        items.push((
+                            start,
+                            RawItem::Op(MicroOp::MovLow16 {
+                                dst,
+                                src: Src::Imm(imm),
+                            }),
+                        ));
                     } else {
                         items.push((
                             start,
@@ -531,8 +634,8 @@ fn decode_x86_64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
                             }),
                         ));
                     }
-                } else if let Some((consumed, base, idx, scale, disp)) =
-                    decode_x86_mem(code, i, rex_x, rex_b)
+                } else if let Some((consumed, base, idx, scale, disp, rip_addr)) =
+                    decode_x86_mem_rip(code, i, rex_x, rex_b, fn_addr, imm_len)
                 {
                     i += consumed;
                     let imm = if is_byte {
@@ -543,6 +646,14 @@ fn decode_x86_64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
                         let v = u64::from(code[i]);
                         i += 1;
                         v
+                    } else if w16 {
+                        if let Some(v) = read_u16(code, i) {
+                            i += 2;
+                            u64::from(v)
+                        } else {
+                            items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
+                            break;
+                        }
                     } else if let Some(v) = read_u32(code, i) {
                         i += 4;
                         if w64 {
@@ -554,8 +665,20 @@ fn decode_x86_64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
                         items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
                         break;
                     };
+                    if let Some(target) = rip_addr {
+                        items.push((
+                            start,
+                            RawItem::Op(MicroOp::Mov {
+                                dst: X86_RIP_REG,
+                                src: Src::Imm(target),
+                                w64: true,
+                            }),
+                        ));
+                    }
                     let size = if is_byte {
                         1
+                    } else if w16 {
+                        2
                     } else if w64 {
                         8
                     } else {
@@ -610,37 +733,203 @@ fn decode_x86_64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
                     break;
                 }
             }
-            0x69 | 0x6b if i < n && (code[i] >> 6) == 0b11 => {
+            0x38 | 0x3a | 0x84 if i < n => {
+                // 8-bit CMP r/m8, r8 (`0x38`), CMP r8, r/m8 (`0x3a`), TEST r/m8, r8 (`0x84`)
                 let modrm = code[i];
-                i += 1;
-                let dst = rex_r | ((modrm >> 3) & 7);
-                let src = rex_b | (modrm & 7);
-                let imm = if op == 0x6b {
-                    if i >= n {
+                let reg = rex_r | ((modrm >> 3) & 7);
+                if !has_rex && ((modrm >> 3) & 7) >= 4 {
+                    items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
+                    break;
+                }
+                if (modrm >> 6) == 0b11 {
+                    if !has_rex && (modrm & 7) >= 4 {
                         items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
                         break;
                     }
-                    let v = sext_i8(code[i] as i8);
                     i += 1;
-                    v
-                } else if let Some(v) = read_u32(code, i) {
-                    i += 4;
-                    sext_i32(v as i32)
+                    let rm = rex_b | (modrm & 7);
+                    items.push((
+                        start,
+                        RawItem::Op(MicroOp::Movzx8 {
+                            dst: X86_TMP_REG,
+                            src: rm,
+                            w64: false,
+                        }),
+                    ));
+                    items.push((
+                        start,
+                        RawItem::Op(MicroOp::Movzx8 {
+                            dst: X86_RIP_REG,
+                            src: reg,
+                            w64: false,
+                        }),
+                    ));
+                    let mop = match op {
+                        0x38 => MicroOp::Cmp {
+                            lhs: X86_TMP_REG,
+                            rhs: Src::Reg(X86_RIP_REG),
+                            w64: false,
+                        },
+                        0x3a => MicroOp::Cmp {
+                            lhs: X86_RIP_REG,
+                            rhs: Src::Reg(X86_TMP_REG),
+                            w64: false,
+                        },
+                        _ => MicroOp::Test {
+                            lhs: X86_TMP_REG,
+                            rhs: Src::Reg(X86_RIP_REG),
+                            w64: false,
+                        },
+                    };
+                    items.push((start, RawItem::Op(mop)));
+                } else if let Some((consumed, base, idx, scale, disp, rip_addr)) =
+                    decode_x86_mem_rip(code, i, rex_x, rex_b, fn_addr, 0)
+                {
+                    i += consumed;
+                    if let Some(target) = rip_addr {
+                        items.push((
+                            start,
+                            RawItem::Op(MicroOp::Mov {
+                                dst: X86_RIP_REG,
+                                src: Src::Imm(target),
+                                w64: true,
+                            }),
+                        ));
+                    }
+                    items.push((
+                        start,
+                        RawItem::Op(MicroOp::MemLoad {
+                            dst: X86_TMP_REG,
+                            base,
+                            idx,
+                            scale,
+                            disp,
+                            size: 1,
+                            signed: false,
+                            w64: false,
+                        }),
+                    ));
+                    items.push((
+                        start,
+                        RawItem::Op(MicroOp::Movzx8 {
+                            dst: X86_RIP_REG,
+                            src: reg,
+                            w64: false,
+                        }),
+                    ));
+                    let mop = match op {
+                        0x38 => MicroOp::Cmp {
+                            lhs: X86_TMP_REG,
+                            rhs: Src::Reg(X86_RIP_REG),
+                            w64: false,
+                        },
+                        0x3a => MicroOp::Cmp {
+                            lhs: X86_RIP_REG,
+                            rhs: Src::Reg(X86_TMP_REG),
+                            w64: false,
+                        },
+                        _ => MicroOp::Test {
+                            lhs: X86_TMP_REG,
+                            rhs: Src::Reg(X86_RIP_REG),
+                            w64: false,
+                        },
+                    };
+                    items.push((start, RawItem::Op(mop)));
                 } else {
                     items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
                     break;
-                };
-                items.push((
-                    start,
-                    RawItem::Op(MicroOp::Alu {
-                        kind: AluKind::Mul,
-                        dst,
-                        lhs: src,
-                        rhs: Src::Imm(imm),
-                        w64,
-                        set_flags: false,
-                    }),
-                ));
+                }
+            }
+            0x69 | 0x6b if i < n => {
+                let modrm = code[i];
+                let dst = rex_r | ((modrm >> 3) & 7);
+                let imm_len = if op == 0x6b { 1 } else { 4 };
+                if (modrm >> 6) == 0b11 {
+                    i += 1;
+                    let src = rex_b | (modrm & 7);
+                    let imm = if op == 0x6b {
+                        if i >= n {
+                            items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
+                            break;
+                        }
+                        let v = sext_i8(code[i] as i8);
+                        i += 1;
+                        v
+                    } else if let Some(v) = read_u32(code, i) {
+                        i += 4;
+                        sext_i32(v as i32)
+                    } else {
+                        items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
+                        break;
+                    };
+                    items.push((
+                        start,
+                        RawItem::Op(MicroOp::Alu {
+                            kind: AluKind::Mul,
+                            dst,
+                            lhs: src,
+                            rhs: Src::Imm(imm),
+                            w64,
+                            set_flags: false,
+                        }),
+                    ));
+                } else if let Some((consumed, base, idx, scale, disp, rip_addr)) =
+                    decode_x86_mem_rip(code, i, rex_x, rex_b, fn_addr, imm_len)
+                {
+                    i += consumed;
+                    let imm = if op == 0x6b {
+                        if i >= n {
+                            items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
+                            break;
+                        }
+                        let v = sext_i8(code[i] as i8);
+                        i += 1;
+                        v
+                    } else if let Some(v) = read_u32(code, i) {
+                        i += 4;
+                        sext_i32(v as i32)
+                    } else {
+                        items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
+                        break;
+                    };
+                    if let Some(target) = rip_addr {
+                        items.push((
+                            start,
+                            RawItem::Op(MicroOp::Mov {
+                                dst: X86_RIP_REG,
+                                src: Src::Imm(target),
+                                w64: true,
+                            }),
+                        ));
+                    }
+                    items.push((
+                        start,
+                        RawItem::Op(MicroOp::MemLoad {
+                            dst: X86_TMP_REG,
+                            base,
+                            idx,
+                            scale,
+                            disp,
+                            size: if w64 { 8 } else { 4 },
+                            signed: false,
+                            w64,
+                        }),
+                    ));
+                    items.push((
+                        start,
+                        RawItem::Op(MicroOp::Alu {
+                            kind: AluKind::Mul,
+                            dst,
+                            lhs: X86_TMP_REG,
+                            rhs: Src::Imm(imm),
+                            w64,
+                            set_flags: false,
+                        }),
+                    ));
+                } else {
+                    items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
+                    break;
+                }
             }
             0x01 | 0x03 | 0x09 | 0x0b | 0x21 | 0x23 | 0x29 | 0x2b | 0x31 | 0x33 | 0x39 | 0x3b
             | 0x85
@@ -707,10 +996,20 @@ fn decode_x86_64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
                         _ => unreachable!(),
                     };
                     items.push((start, RawItem::Op(mop)));
-                } else if let Some((consumed, base, idx, scale, disp)) =
-                    decode_x86_mem(code, i, rex_x, rex_b)
+                } else if let Some((consumed, base, idx, scale, disp, rip_addr)) =
+                    decode_x86_mem_rip(code, i, rex_x, rex_b, fn_addr, 0)
                 {
                     i += consumed;
+                    if let Some(target) = rip_addr {
+                        items.push((
+                            start,
+                            RawItem::Op(MicroOp::Mov {
+                                dst: X86_RIP_REG,
+                                src: Src::Imm(target),
+                                w64: true,
+                            }),
+                        ));
+                    }
                     let size = if w64 { 8 } else { 4 };
                     items.push((
                         start,
@@ -914,8 +1213,15 @@ fn decode_x86_64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
                         items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
                         break;
                     }
-                } else if let Some((consumed, base, idx, scale, disp)) =
-                    decode_x86_mem(code, i, rex_x, rex_b)
+                } else if let Some((consumed, base, idx, scale, disp, rip_addr)) =
+                    decode_x86_mem_rip(
+                        code,
+                        i,
+                        rex_x,
+                        rex_b,
+                        fn_addr,
+                        if op == 0x83 || op == 0x80 { 1 } else { 4 },
+                    )
                 {
                     i += consumed;
                     let imm = if op == 0x83 || op == 0x80 {
@@ -937,6 +1243,16 @@ fn decode_x86_64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
                         items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
                         break;
                     };
+                    if let Some(target) = rip_addr {
+                        items.push((
+                            start,
+                            RawItem::Op(MicroOp::Mov {
+                                dst: X86_RIP_REG,
+                                src: Src::Imm(target),
+                                w64: true,
+                            }),
+                        ));
+                    }
                     let size = if is_byte {
                         1
                     } else if w64 {
@@ -1002,6 +1318,142 @@ fn decode_x86_64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
                             items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
                             break;
                         }
+                    }
+                } else {
+                    items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
+                    break;
+                }
+            }
+            0xf6 if i < n => {
+                let modrm = code[i];
+                let ext = (modrm >> 3) & 7;
+                if (modrm >> 6) == 0b11 {
+                    if !has_rex && (modrm & 7) >= 4 {
+                        items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
+                        break;
+                    }
+                    i += 1;
+                    let dst = rex_b | (modrm & 7);
+                    if ext == 0 {
+                        if i >= n {
+                            items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
+                            break;
+                        }
+                        let imm = u64::from(code[i]);
+                        i += 1;
+                        items.push((
+                            start,
+                            RawItem::Op(MicroOp::Movzx8 {
+                                dst: X86_TMP_REG,
+                                src: dst,
+                                w64: false,
+                            }),
+                        ));
+                        items.push((
+                            start,
+                            RawItem::Op(MicroOp::Test {
+                                lhs: X86_TMP_REG,
+                                rhs: Src::Imm(imm),
+                                w64: false,
+                            }),
+                        ));
+                    } else {
+                        items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
+                        break;
+                    }
+                } else if ext == 0 {
+                    if let Some((consumed, base, idx, scale, disp, rip_addr)) =
+                        decode_x86_mem_rip(code, i, rex_x, rex_b, fn_addr, 1)
+                    {
+                        i += consumed;
+                        if i >= n {
+                            items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
+                            break;
+                        }
+                        let imm = u64::from(code[i]);
+                        i += 1;
+                        if let Some(target) = rip_addr {
+                            items.push((
+                                start,
+                                RawItem::Op(MicroOp::Mov {
+                                    dst: X86_RIP_REG,
+                                    src: Src::Imm(target),
+                                    w64: true,
+                                }),
+                            ));
+                        }
+                        items.push((
+                            start,
+                            RawItem::Op(MicroOp::MemLoad {
+                                dst: X86_TMP_REG,
+                                base,
+                                idx,
+                                scale,
+                                disp,
+                                size: 1,
+                                signed: false,
+                                w64: false,
+                            }),
+                        ));
+                        items.push((
+                            start,
+                            RawItem::Op(MicroOp::Test {
+                                lhs: X86_TMP_REG,
+                                rhs: Src::Imm(imm),
+                                w64: false,
+                            }),
+                        ));
+                    } else {
+                        items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
+                        break;
+                    }
+                } else {
+                    items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
+                    break;
+                }
+            }
+            0xf7 if i < n && (code[i] >> 6) != 0b11 && ((code[i] >> 3) & 7) == 0 => {
+                // `test m32/m64, imm32` (emitted by rustc for enum/Option tag checks on stack)
+                if let Some((consumed, base, idx, scale, disp, rip_addr)) =
+                    decode_x86_mem_rip(code, i, rex_x, rex_b, fn_addr, 4)
+                {
+                    i += consumed;
+                    if let Some(v) = read_u32(code, i) {
+                        i += 4;
+                        if let Some(target) = rip_addr {
+                            items.push((
+                                start,
+                                RawItem::Op(MicroOp::Mov {
+                                    dst: X86_RIP_REG,
+                                    src: Src::Imm(target),
+                                    w64: true,
+                                }),
+                            ));
+                        }
+                        items.push((
+                            start,
+                            RawItem::Op(MicroOp::MemLoad {
+                                dst: X86_TMP_REG,
+                                base,
+                                idx,
+                                scale,
+                                disp,
+                                size: if w64 { 8 } else { 4 },
+                                signed: false,
+                                w64,
+                            }),
+                        ));
+                        items.push((
+                            start,
+                            RawItem::Op(MicroOp::Test {
+                                lhs: X86_TMP_REG,
+                                rhs: Src::Imm(sext_i32(v as i32)),
+                                w64,
+                            }),
+                        ));
+                    } else {
+                        items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
+                        break;
                     }
                 } else {
                     items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
@@ -1126,10 +1578,128 @@ fn decode_x86_64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
                     break;
                 }
             }
+            0xff if i < n => {
+                let modrm = code[i];
+                let ext = (modrm >> 3) & 7;
+                if ext == 2 && modrm == 0x15 {
+                    // `call *disp32(%rip)` (ELF64 PIE GOT / PE32+ IAT call)
+                    if let Some(rel) = read_u32(code, i + 1) {
+                        i += 5;
+                        let got = fn_addr
+                            .wrapping_add(i as u64)
+                            .wrapping_add(sext_i32(rel as i32));
+                        items.push((start, RawItem::Op(MicroOp::CallIndirectGot(got))));
+                    } else {
+                        items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
+                        break;
+                    }
+                } else if ext == 4 && modrm == 0x25 {
+                    // `jmp *disp32(%rip)` (ELF64 PLT stub / GOT tail call / PE32+ IAT jump)
+                    if let Some(rel) = read_u32(code, i + 1) {
+                        i += 5;
+                        let got = fn_addr
+                            .wrapping_add(i as u64)
+                            .wrapping_add(sext_i32(rel as i32));
+                        items.push((start, RawItem::Op(MicroOp::TailCallIndirectGot(got))));
+                    } else {
+                        items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
+                        break;
+                    }
+                } else if ext == 4 && (modrm >> 6) == 0b11 {
+                    // `jmp *%reg` (PIC relative jump-table dispatch)
+                    i += 1;
+                    let reg = rex_b | (modrm & 7);
+                    items.push((start, RawItem::Op(MicroOp::JmpReg(reg))));
+                } else if ext == 0 || ext == 1 {
+                    // `inc` / `dec` r/m32 or r/m64
+                    let kind = if ext == 0 { AluKind::Add } else { AluKind::Sub };
+                    if (modrm >> 6) == 0b11 {
+                        i += 1;
+                        let dst = rex_b | (modrm & 7);
+                        items.push((
+                            start,
+                            RawItem::Op(MicroOp::Alu {
+                                kind,
+                                dst,
+                                lhs: dst,
+                                rhs: Src::Imm(1),
+                                w64,
+                                set_flags: true,
+                            }),
+                        ));
+                    } else if let Some((consumed, base, idx, scale, disp, rip_addr)) =
+                        decode_x86_mem_rip(code, i, rex_x, rex_b, fn_addr, 0)
+                    {
+                        i += consumed;
+                        if let Some(target) = rip_addr {
+                            items.push((
+                                start,
+                                RawItem::Op(MicroOp::Mov {
+                                    dst: X86_RIP_REG,
+                                    src: Src::Imm(target),
+                                    w64: true,
+                                }),
+                            ));
+                        }
+                        let size = if w64 { 8 } else { 4 };
+                        items.push((
+                            start,
+                            RawItem::Op(MicroOp::MemLoad {
+                                dst: X86_TMP_REG,
+                                base,
+                                idx,
+                                scale,
+                                disp,
+                                size,
+                                signed: false,
+                                w64,
+                            }),
+                        ));
+                        items.push((
+                            start,
+                            RawItem::Op(MicroOp::Alu {
+                                kind,
+                                dst: X86_TMP_REG,
+                                lhs: X86_TMP_REG,
+                                rhs: Src::Imm(1),
+                                w64,
+                                set_flags: true,
+                            }),
+                        ));
+                        items.push((
+                            start,
+                            RawItem::Op(MicroOp::MemStore {
+                                base,
+                                idx,
+                                scale,
+                                disp,
+                                src: Src::Reg(X86_TMP_REG),
+                                size,
+                            }),
+                        ));
+                    } else {
+                        items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
+                        break;
+                    }
+                } else {
+                    items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
+                    break;
+                }
+            }
             0x0f if i < n => {
                 let op2 = code[i];
                 i += 1;
                 match op2 {
+                    0x0b => {
+                        // `ud2` explicit hardware trap — keep decoding subsequent blocks!
+                        items.push((
+                            start,
+                            RawItem::Op(MicroOp::Trap {
+                                offset: start,
+                                kind: "ud2",
+                            }),
+                        ));
+                    }
                     0x1f => {
                         if let Some(skip) = skip_x86_modrm_mem(code, i) {
                             i += skip;
@@ -1139,29 +1709,76 @@ fn decode_x86_64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
                             break;
                         }
                     }
-                    0xaf if i < n && (code[i] >> 6) == 0b11 => {
+                    0xaf if i < n => {
                         let modrm = code[i];
-                        i += 1;
                         let dst = rex_r | ((modrm >> 3) & 7);
-                        let src = rex_b | (modrm & 7);
-                        items.push((
-                            start,
-                            RawItem::Op(MicroOp::Alu {
-                                kind: AluKind::Mul,
-                                dst,
-                                lhs: dst,
-                                rhs: Src::Reg(src),
-                                w64,
-                                set_flags: false,
-                            }),
-                        ));
+                        if (modrm >> 6) == 0b11 {
+                            i += 1;
+                            let src = rex_b | (modrm & 7);
+                            items.push((
+                                start,
+                                RawItem::Op(MicroOp::Alu {
+                                    kind: AluKind::Mul,
+                                    dst,
+                                    lhs: dst,
+                                    rhs: Src::Reg(src),
+                                    w64,
+                                    set_flags: false,
+                                }),
+                            ));
+                        } else if let Some((consumed, base, idx, scale, disp, rip_addr)) =
+                            decode_x86_mem_rip(code, i, rex_x, rex_b, fn_addr, 0)
+                        {
+                            i += consumed;
+                            if let Some(target) = rip_addr {
+                                items.push((
+                                    start,
+                                    RawItem::Op(MicroOp::Mov {
+                                        dst: X86_RIP_REG,
+                                        src: Src::Imm(target),
+                                        w64: true,
+                                    }),
+                                ));
+                            }
+                            items.push((
+                                start,
+                                RawItem::Op(MicroOp::MemLoad {
+                                    dst: X86_TMP_REG,
+                                    base,
+                                    idx,
+                                    scale,
+                                    disp,
+                                    size: if w64 { 8 } else { 4 },
+                                    signed: false,
+                                    w64,
+                                }),
+                            ));
+                            items.push((
+                                start,
+                                RawItem::Op(MicroOp::Alu {
+                                    kind: AluKind::Mul,
+                                    dst,
+                                    lhs: dst,
+                                    rhs: Src::Reg(X86_TMP_REG),
+                                    w64,
+                                    set_flags: false,
+                                }),
+                            ));
+                        } else {
+                            items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
+                            break;
+                        }
                     }
-                    0x40..=0x4f if i < n && (code[i] >> 6) == 0b11 => {
+                    0x40..=0x4f if i < n => {
                         let modrm = code[i];
-                        i += 1;
                         let dst = rex_r | ((modrm >> 3) & 7);
-                        let src = rex_b | (modrm & 7);
-                        if let Some(cond) = x86_cond(op2) {
+                        let Some(cond) = x86_cond(op2) else {
+                            items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
+                            break;
+                        };
+                        if (modrm >> 6) == 0b11 {
+                            i += 1;
+                            let src = rex_b | (modrm & 7);
                             items.push((
                                 start,
                                 RawItem::Op(MicroOp::Cmov {
@@ -1171,25 +1788,200 @@ fn decode_x86_64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
                                     w64,
                                 }),
                             ));
+                        } else if let Some((consumed, base, idx, scale, disp, rip_addr)) =
+                            decode_x86_mem_rip(code, i, rex_x, rex_b, fn_addr, 0)
+                        {
+                            i += consumed;
+                            if let Some(target) = rip_addr {
+                                items.push((
+                                    start,
+                                    RawItem::Op(MicroOp::Mov {
+                                        dst: X86_RIP_REG,
+                                        src: Src::Imm(target),
+                                        w64: true,
+                                    }),
+                                ));
+                            }
+                            items.push((
+                                start,
+                                RawItem::Op(MicroOp::MemLoad {
+                                    dst: X86_TMP_REG,
+                                    base,
+                                    idx,
+                                    scale,
+                                    disp,
+                                    size: if w64 { 8 } else { 4 },
+                                    signed: false,
+                                    w64,
+                                }),
+                            ));
+                            items.push((
+                                start,
+                                RawItem::Op(MicroOp::Cmov {
+                                    cond,
+                                    dst,
+                                    src: X86_TMP_REG,
+                                    w64,
+                                }),
+                            ));
                         } else {
                             items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
                             break;
                         }
                     }
-                    0x90..=0x9f if i < n && (code[i] >> 6) == 0b11 => {
+                    0x90..=0x9f if i < n => {
                         let modrm = code[i];
-                        if !has_rex && (modrm & 7) >= 4 {
+                        let Some(cond) = x86_cond(op2) else {
                             items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
                             break;
-                        }
-                        i += 1;
-                        let dst = rex_b | (modrm & 7);
-                        if let Some(cond) = x86_cond(op2) {
+                        };
+                        if (modrm >> 6) == 0b11 {
+                            if !has_rex && (modrm & 7) >= 4 {
+                                items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
+                                break;
+                            }
+                            i += 1;
+                            let dst = rex_b | (modrm & 7);
                             items.push((start, RawItem::Op(MicroOp::Setcc { cond, dst })));
+                        } else if let Some((consumed, base, idx, scale, disp, rip_addr)) =
+                            decode_x86_mem_rip(code, i, rex_x, rex_b, fn_addr, 0)
+                        {
+                            i += consumed;
+                            if let Some(target) = rip_addr {
+                                items.push((
+                                    start,
+                                    RawItem::Op(MicroOp::Mov {
+                                        dst: X86_RIP_REG,
+                                        src: Src::Imm(target),
+                                        w64: true,
+                                    }),
+                                ));
+                            }
+                            items.push((
+                                start,
+                                RawItem::Op(MicroOp::Mov {
+                                    dst: X86_TMP_REG,
+                                    src: Src::Imm(0),
+                                    w64: true,
+                                }),
+                            ));
+                            items.push((
+                                start,
+                                RawItem::Op(MicroOp::Setcc {
+                                    cond,
+                                    dst: X86_TMP_REG,
+                                }),
+                            ));
+                            items.push((
+                                start,
+                                RawItem::Op(MicroOp::MemStore {
+                                    base,
+                                    idx,
+                                    scale,
+                                    disp,
+                                    src: Src::Reg(X86_TMP_REG),
+                                    size: 1,
+                                }),
+                            ));
                         } else {
                             items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
                             break;
                         }
+                    }
+                    0xa3 if i < n && (code[i] >> 6) == 0b11 => {
+                        // `bt r, r` -> CF = (rm >> (reg & mask)) & 1
+                        let modrm = code[i];
+                        i += 1;
+                        let bit_reg = rex_r | ((modrm >> 3) & 7);
+                        let src_reg = rex_b | (modrm & 7);
+                        items.push((
+                            start,
+                            RawItem::Op(MicroOp::Alu {
+                                kind: AluKind::Lshr,
+                                dst: X86_TMP_REG,
+                                lhs: src_reg,
+                                rhs: Src::Reg(bit_reg),
+                                w64,
+                                set_flags: false,
+                            }),
+                        ));
+                        items.push((
+                            start,
+                            RawItem::Op(MicroOp::Alu {
+                                kind: AluKind::And,
+                                dst: X86_TMP_REG,
+                                lhs: X86_TMP_REG,
+                                rhs: Src::Imm(1),
+                                w64: true,
+                                set_flags: false,
+                            }),
+                        ));
+                        items.push((
+                            start,
+                            RawItem::Op(MicroOp::Mov {
+                                dst: X86_RIP_REG,
+                                src: Src::Imm(0),
+                                w64: true,
+                            }),
+                        ));
+                        items.push((
+                            start,
+                            RawItem::Op(MicroOp::Cmp {
+                                lhs: X86_RIP_REG,
+                                rhs: Src::Reg(X86_TMP_REG),
+                                w64: true,
+                            }),
+                        ));
+                    }
+                    0xba if i + 1 < n && (code[i] >> 6) == 0b11 && ((code[i] >> 3) & 7) == 4 => {
+                        // `bt r, imm8` -> CF = (rm >> (imm8 & mask)) & 1
+                        let modrm = code[i];
+                        let bit_imm = u64::from(code[i + 1]);
+                        i += 2;
+                        let src_reg = rex_b | (modrm & 7);
+                        items.push((
+                            start,
+                            RawItem::Op(MicroOp::Alu {
+                                kind: AluKind::Lshr,
+                                dst: X86_TMP_REG,
+                                lhs: src_reg,
+                                rhs: Src::Imm(bit_imm),
+                                w64,
+                                set_flags: false,
+                            }),
+                        ));
+                        items.push((
+                            start,
+                            RawItem::Op(MicroOp::Alu {
+                                kind: AluKind::And,
+                                dst: X86_TMP_REG,
+                                lhs: X86_TMP_REG,
+                                rhs: Src::Imm(1),
+                                w64: true,
+                                set_flags: false,
+                            }),
+                        ));
+                        items.push((
+                            start,
+                            RawItem::Op(MicroOp::Mov {
+                                dst: X86_RIP_REG,
+                                src: Src::Imm(0),
+                                w64: true,
+                            }),
+                        ));
+                        items.push((
+                            start,
+                            RawItem::Op(MicroOp::Cmp {
+                                lhs: X86_RIP_REG,
+                                rhs: Src::Reg(X86_TMP_REG),
+                                w64: true,
+                            }),
+                        ));
+                    }
+                    0xc8..=0xcf => {
+                        // `bswap r32/r64`
+                        let dst = rex_b | (op2 - 0xc8);
+                        items.push((start, RawItem::Op(MicroOp::Bswap { dst, w64 })));
                     }
                     0x80..=0x8f => {
                         if let Some(rel) = read_u32(code, i) {
@@ -1277,9 +2069,10 @@ fn decode_x86_64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
     for (pc, (off, _)) in items.iter().enumerate() {
         off_to_pc.entry(*off).or_insert(pc);
     }
-    items
-        .into_iter()
-        .map(|(off, item)| match item {
+    let mut ops = Vec::with_capacity(items.len());
+    let mut offsets = Vec::with_capacity(items.len());
+    for (off, item) in items {
+        let op = match item {
             RawItem::Op(op) => op,
             RawItem::Jmp(tgt) => {
                 if let Some(pc) = usize::try_from(tgt)
@@ -1295,8 +2088,11 @@ fn decode_x86_64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
                 .ok()
                 .and_then(|t| off_to_pc.get(&t).copied())
                 .map_or(MicroOp::Unsupported(off), |pc| MicroOp::Jcc(cc, pc)),
-        })
-        .collect()
+        };
+        ops.push(op);
+        offsets.push(off);
+    }
+    (ops, offsets)
 }
 
 #[inline]
@@ -1308,9 +2104,9 @@ fn arm64_sp_or_reg(r: u8) -> u8 {
     }
 }
 
-fn decode_aarch64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
+fn decode_aarch64_ops(code: &[u8], fn_addr: u64) -> (Vec<MicroOp>, Vec<usize>) {
     if code.len() % 4 != 0 || code.is_empty() {
-        return vec![MicroOp::Unsupported(0)];
+        return (vec![MicroOp::Unsupported(0)], vec![0]);
     }
     enum RawItem {
         Op(MicroOp),
@@ -1341,6 +2137,32 @@ fn decode_aarch64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
         }
         if insn == 0xd65f_03c0 {
             items.push((off, RawItem::Op(MicroOp::Ret)));
+            continue;
+        }
+        // BR Xn (indirect register branch for switch jump tables)
+        if (insn & 0xffff_fc1f) == 0xd61f_0000 {
+            items.push((off, RawItem::Op(MicroOp::JmpReg(rn))));
+            continue;
+        }
+        // BRK #imm16 or UDF #imm16 hardware trap (continue decoding subsequent blocks)
+        if (insn & 0xffe0_001f) == 0xd420_0000 {
+            items.push((
+                off,
+                RawItem::Op(MicroOp::Trap {
+                    offset: off,
+                    kind: "brk",
+                }),
+            ));
+            continue;
+        }
+        if (insn & 0xffff_0000) == 0x0000_0000 {
+            items.push((
+                off,
+                RawItem::Op(MicroOp::Trap {
+                    offset: off,
+                    kind: "udf",
+                }),
+            ));
             continue;
         }
         // BL imm26 (intra-binary call)
@@ -1775,7 +2597,7 @@ fn decode_aarch64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
                 _ => {}
             }
         }
-        // MADD / MSUB (MUL when ra == 31)
+        // MADD / MSUB (`rd = ra +/- (rn * rm)`; MUL when ra == 31 && o0 == 0)
         if (insn & 0x7fe0_0000) == 0x1b00_0000 {
             let ra = ((insn >> 10) & 0x1f) as u8;
             let o0 = (insn >> 15) & 1;
@@ -1793,6 +2615,29 @@ fn decode_aarch64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
                 ));
                 continue;
             }
+            items.push((
+                off,
+                RawItem::Op(MicroOp::Alu {
+                    kind: AluKind::Mul,
+                    dst: ARM64_TMP_REG,
+                    lhs: rn,
+                    rhs: Src::Reg(rm),
+                    w64: sf,
+                    set_flags: false,
+                }),
+            ));
+            items.push((
+                off,
+                RawItem::Op(MicroOp::Alu {
+                    kind: if o0 == 0 { AluKind::Add } else { AluKind::Sub },
+                    dst: rd,
+                    lhs: ra,
+                    rhs: Src::Reg(ARM64_TMP_REG),
+                    w64: sf,
+                    set_flags: false,
+                }),
+            ));
+            continue;
         }
         // UDIV / SDIV
         if (insn & 0x7fe0_f800) == 0x1ac0_0800 {
@@ -1870,6 +2715,113 @@ fn decode_aarch64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
                     }),
                 ));
                 continue;
+            } else if imms >= immr && imms <= max_bit {
+                // General bitfield extract: UBFX/UXTB/UXTH and SBFX/SXTB/SXTH/SXTW
+                let width = imms - immr + 1;
+                if !is_signed {
+                    if immr == 0 && width == 8 {
+                        items.push((
+                            off,
+                            RawItem::Op(MicroOp::Movzx8 {
+                                dst: rd,
+                                src: rn,
+                                w64: sf,
+                            }),
+                        ));
+                    } else if immr == 0 && width == 16 {
+                        items.push((
+                            off,
+                            RawItem::Op(MicroOp::Movzx16 {
+                                dst: rd,
+                                src: rn,
+                                w64: sf,
+                            }),
+                        ));
+                    } else {
+                        let shifted_reg = if immr > 0 {
+                            items.push((
+                                off,
+                                RawItem::Op(MicroOp::Alu {
+                                    kind: AluKind::Lshr,
+                                    dst: ARM64_TMP_REG,
+                                    lhs: rn,
+                                    rhs: Src::Imm(immr),
+                                    w64: sf,
+                                    set_flags: false,
+                                }),
+                            ));
+                            ARM64_TMP_REG
+                        } else {
+                            rn
+                        };
+                        let mask = if width >= 64 {
+                            u64::MAX
+                        } else {
+                            (1u64 << width) - 1
+                        };
+                        items.push((
+                            off,
+                            RawItem::Op(MicroOp::Alu {
+                                kind: AluKind::And,
+                                dst: rd,
+                                lhs: shifted_reg,
+                                rhs: Src::Imm(mask),
+                                w64: sf,
+                                set_flags: false,
+                            }),
+                        ));
+                    }
+                    continue;
+                } else {
+                    if immr == 0 && width == 8 {
+                        items.push((
+                            off,
+                            RawItem::Op(MicroOp::Movsx8 {
+                                dst: rd,
+                                src: rn,
+                                w64: sf,
+                            }),
+                        ));
+                    } else if immr == 0 && width == 16 {
+                        items.push((
+                            off,
+                            RawItem::Op(MicroOp::Movsx16 {
+                                dst: rd,
+                                src: rn,
+                                w64: sf,
+                            }),
+                        ));
+                    } else if immr == 0 && width == 32 && sf {
+                        items.push((off, RawItem::Op(MicroOp::Movsxd { dst: rd, src: rn })));
+                    } else {
+                        let total_w = if sf { 64 } else { 32 };
+                        let shl_amt = total_w - (imms + 1);
+                        let asr_amt = total_w - width;
+                        items.push((
+                            off,
+                            RawItem::Op(MicroOp::Alu {
+                                kind: AluKind::Shl,
+                                dst: ARM64_TMP_REG,
+                                lhs: rn,
+                                rhs: Src::Imm(shl_amt),
+                                w64: sf,
+                                set_flags: false,
+                            }),
+                        ));
+                        items.push((
+                            off,
+                            RawItem::Op(MicroOp::Alu {
+                                kind: AluKind::Ashr,
+                                dst: rd,
+                                lhs: ARM64_TMP_REG,
+                                rhs: Src::Imm(asr_amt),
+                                w64: sf,
+                                set_flags: false,
+                            }),
+                        ));
+                    }
+                    continue;
+                }
             }
         }
         // CSEL / CSINC / CSINV / CSNEG
@@ -1927,6 +2879,36 @@ fn decode_aarch64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
             ));
             continue;
         }
+        // TBZ / TBNZ imm14 (test single bit b5:b40 and branch)
+        if (insn & 0x7e00_0000) == 0x3600_0000 {
+            let non_zero = (insn & 0x0100_0000) != 0;
+            let b5 = (insn >> 31) & 1;
+            let b40 = (insn >> 19) & 0x1f;
+            let bit = (b5 << 5) | b40;
+            let imm14 = (((insn >> 5) & 0x3fff) as i32) << 18 >> 18;
+            let tgt_off = off as i64 + i64::from(imm14) * 4;
+            items.push((
+                off,
+                RawItem::Op(MicroOp::Alu {
+                    kind: AluKind::And,
+                    dst: ARM64_TMP_REG,
+                    lhs: rd,
+                    rhs: Src::Imm(1u64 << bit),
+                    w64: true,
+                    set_flags: false,
+                }),
+            ));
+            items.push((
+                off,
+                RawItem::Cbz {
+                    reg: ARM64_TMP_REG,
+                    tgt: tgt_off,
+                    non_zero,
+                    w64: true,
+                },
+            ));
+            continue;
+        }
 
         items.push((off, RawItem::Op(MicroOp::Unsupported(off))));
         break;
@@ -1936,9 +2918,10 @@ fn decode_aarch64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
     for (pc, (off, _)) in items.iter().enumerate() {
         off_to_pc.entry(*off).or_insert(pc);
     }
-    items
-        .into_iter()
-        .map(|(off, item)| match item {
+    let mut ops = Vec::with_capacity(items.len());
+    let mut offsets = Vec::with_capacity(items.len());
+    for (off, item) in items {
+        let op = match item {
             RawItem::Op(op) => op,
             RawItem::Jmp(tgt) => {
                 if let Some(pc) = usize::try_from(tgt)
@@ -1968,14 +2951,17 @@ fn decode_aarch64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
                     non_zero,
                     w64,
                 }),
-        })
-        .collect()
+        };
+        ops.push(op);
+        offsets.push(off);
+    }
+    (ops, offsets)
 }
 
 /// RISC-V 64 (`RV64IMAC`, including 16-bit compressed `RVC`) instruction decoder for CellOS.
-fn decode_riscv64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
+fn decode_riscv64_ops(code: &[u8], fn_addr: u64) -> (Vec<MicroOp>, Vec<usize>) {
     if code.len() < 2 {
-        return vec![MicroOp::Unsupported(0)];
+        return (vec![MicroOp::Unsupported(0)], vec![0]);
     }
     enum RawItem {
         Op(MicroOp),
@@ -2003,26 +2989,36 @@ fn decode_riscv64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
 
             match (op, funct3) {
                 (0b00, 0b000) => {
-                    // C.ADDI4SPN rd', x2, nzuimm
-                    let imm = (((hw >> 11) & 0x3) << 4)
-                        | (((hw >> 7) & 0xf) << 6)
-                        | (((hw >> 6) & 0x1) << 2)
-                        | (((hw >> 5) & 0x1) << 3);
-                    if imm == 0 {
-                        items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
-                        break;
+                    // C.UNIMP (`0x0000`) or C.ADDI4SPN rd', x2, nzuimm
+                    if hw == 0 {
+                        items.push((
+                            start,
+                            RawItem::Op(MicroOp::Trap {
+                                offset: start,
+                                kind: "c.unimp",
+                            }),
+                        ));
+                    } else {
+                        let imm = (((hw >> 11) & 0x3) << 4)
+                            | (((hw >> 7) & 0xf) << 6)
+                            | (((hw >> 6) & 0x1) << 2)
+                            | (((hw >> 5) & 0x1) << 3);
+                        if imm == 0 {
+                            items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
+                            break;
+                        }
+                        items.push((
+                            start,
+                            RawItem::Op(MicroOp::Alu {
+                                kind: AluKind::Add,
+                                dst: r_prime_lo,
+                                lhs: 2,
+                                rhs: Src::Imm(u64::from(imm)),
+                                w64: true,
+                                set_flags: false,
+                            }),
+                        ));
                     }
-                    items.push((
-                        start,
-                        RawItem::Op(MicroOp::Alu {
-                            kind: AluKind::Add,
-                            dst: r_prime_lo,
-                            lhs: 2,
-                            rhs: Src::Imm(u64::from(imm)),
-                            w64: true,
-                            set_flags: false,
-                        }),
-                    ));
                 }
                 (0b00, 0b010) | (0b00, 0b011) => {
                     // C.LW / C.LD
@@ -2368,9 +3364,21 @@ fn decode_riscv64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
                 }
                 (0b10, 0b100) => {
                     let bit12 = (hw >> 12) & 1;
-                    if bit12 == 0 && rs2_full == 0 && rd_full == 1 {
+                    if bit12 == 1 && rd_full == 0 && rs2_full == 0 {
+                        // C.EBREAK (`0x9002`)
+                        items.push((
+                            start,
+                            RawItem::Op(MicroOp::Trap {
+                                offset: start,
+                                kind: "c.ebreak",
+                            }),
+                        ));
+                    } else if bit12 == 0 && rs2_full == 0 && rd_full == 1 {
                         // C.RET (`c.jr ra`, 0x8082)
                         items.push((start, RawItem::Op(MicroOp::Ret)));
+                    } else if bit12 == 0 && rs2_full == 0 && rd_full != 0 {
+                        // C.JR rs1 (indirect register jump)
+                        items.push((start, RawItem::Op(MicroOp::JmpReg(rd_full))));
                     } else if bit12 == 0 && rs2_full != 0 {
                         // C.MV
                         items.push((
@@ -2485,10 +3493,35 @@ fn decode_riscv64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
                 }
             }
             0x67 => {
-                // JALR: `ret` is `jalr x0, x1, 0`
+                // JALR: `ret` is `jalr x0, x1, 0`; `jr rs1` is `jalr x0, rs1, 0`
                 let imm = i64::from((insn as i32) >> 20);
                 if rd == 0 && rs1 == 1 && imm == 0 {
                     items.push((start, RawItem::Op(MicroOp::Ret)));
+                } else if rd == 0 && rs1 != 0 && imm == 0 {
+                    items.push((start, RawItem::Op(MicroOp::JmpReg(rs1))));
+                } else {
+                    items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
+                    break;
+                }
+            }
+            0x73 => {
+                // SYSTEM: EBREAK (`0x0010_0073`) / UNIMP (`0xc000_1073`)
+                if insn == 0x0010_0073 {
+                    items.push((
+                        start,
+                        RawItem::Op(MicroOp::Trap {
+                            offset: start,
+                            kind: "ebreak",
+                        }),
+                    ));
+                } else if insn == 0xc000_1073 {
+                    items.push((
+                        start,
+                        RawItem::Op(MicroOp::Trap {
+                            offset: start,
+                            kind: "unimp",
+                        }),
+                    ));
                 } else {
                     items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
                     break;
@@ -2722,29 +3755,63 @@ fn decode_riscv64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
             0x33 => {
                 // OP (RV64IM 64-bit register-register)
                 if funct7 == 0x01 {
-                    let kind = match funct3 {
-                        0 => Some(AluKind::Mul),
-                        4 => Some(AluKind::Sdiv),
-                        5 => Some(AluKind::Udiv),
-                        6 => Some(AluKind::Srem),
-                        7 => Some(AluKind::Urem),
-                        _ => None,
-                    };
-                    if let Some(k) = kind {
-                        items.push((
+                    match funct3 {
+                        1 => items.push((
                             start,
-                            RawItem::Op(MicroOp::Alu {
-                                kind: k,
+                            RawItem::Op(MicroOp::MulHiReg {
                                 dst: rd,
                                 lhs: rs1,
-                                rhs: Src::Reg(rs2),
-                                w64: true,
-                                set_flags: false,
+                                rhs: rs2,
+                                signed: true,
+                                lhs_signed_rhs_unsigned: false,
                             }),
-                        ));
-                    } else {
-                        items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
-                        break;
+                        )),
+                        2 => items.push((
+                            start,
+                            RawItem::Op(MicroOp::MulHiReg {
+                                dst: rd,
+                                lhs: rs1,
+                                rhs: rs2,
+                                signed: true,
+                                lhs_signed_rhs_unsigned: true,
+                            }),
+                        )),
+                        3 => items.push((
+                            start,
+                            RawItem::Op(MicroOp::MulHiReg {
+                                dst: rd,
+                                lhs: rs1,
+                                rhs: rs2,
+                                signed: false,
+                                lhs_signed_rhs_unsigned: false,
+                            }),
+                        )),
+                        _ => {
+                            let kind = match funct3 {
+                                0 => Some(AluKind::Mul),
+                                4 => Some(AluKind::Sdiv),
+                                5 => Some(AluKind::Udiv),
+                                6 => Some(AluKind::Srem),
+                                7 => Some(AluKind::Urem),
+                                _ => None,
+                            };
+                            if let Some(k) = kind {
+                                items.push((
+                                    start,
+                                    RawItem::Op(MicroOp::Alu {
+                                        kind: k,
+                                        dst: rd,
+                                        lhs: rs1,
+                                        rhs: Src::Reg(rs2),
+                                        w64: true,
+                                        set_flags: false,
+                                    }),
+                                ));
+                            } else {
+                                items.push((start, RawItem::Op(MicroOp::Unsupported(start))));
+                                break;
+                            }
+                        }
                     }
                 } else {
                     match (funct3, funct7) {
@@ -2905,9 +3972,10 @@ fn decode_riscv64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
     for (pc, (off, _)) in items.iter().enumerate() {
         off_to_pc.entry(*off).or_insert(pc);
     }
-    items
-        .into_iter()
-        .map(|(off, item)| match item {
+    let mut ops = Vec::with_capacity(items.len());
+    let mut offsets = Vec::with_capacity(items.len());
+    for (off, item) in items {
+        let op = match item {
             RawItem::Op(op) => op,
             RawItem::Jmp(tgt) => {
                 if let Some(pc) = usize::try_from(tgt)
@@ -2932,15 +4000,18 @@ fn decode_riscv64_ops(code: &[u8], fn_addr: u64) -> Vec<MicroOp> {
                     non_zero,
                     w64: true,
                 }),
-        })
-        .collect()
+        };
+        ops.push(op);
+        offsets.push(off);
+    }
+    (ops, offsets)
 }
 
-pub(super) fn decode_arch_ops(
+pub(super) fn decode_arch_ops_with_offsets(
     arch: BinaryArch,
     code: &[u8],
     fn_addr: u64,
-) -> Result<Vec<MicroOp>, String> {
+) -> Result<(Vec<MicroOp>, Vec<usize>), String> {
     match arch {
         BinaryArch::X86_64 => Ok(decode_x86_64_ops(code, fn_addr)),
         BinaryArch::Aarch64 => Ok(decode_aarch64_ops(code, fn_addr)),
@@ -2950,6 +4021,14 @@ pub(super) fn decode_arch_ops(
             other.as_str()
         )),
     }
+}
+
+pub(super) fn decode_arch_ops(
+    arch: BinaryArch,
+    code: &[u8],
+    fn_addr: u64,
+) -> Result<Vec<MicroOp>, String> {
+    decode_arch_ops_with_offsets(arch, code, fn_addr).map(|(ops, _)| ops)
 }
 
 pub(super) fn arg_regs_for_abi(abi: CallingAbi) -> &'static [u8] {
@@ -3006,8 +4085,8 @@ pub(super) fn callee_saved_regs_for_abi(abi: CallingAbi) -> &'static [u8] {
 pub(super) fn num_regs_for_abi(abi: CallingAbi) -> usize {
     match abi {
         CallingAbi::SysVAmd64 | CallingAbi::Win64 => 18, // 0..15 + X86_TMP_REG(16) + X86_RIP_REG(17)
-        CallingAbi::Aapcs64 => 33,                       // x0..x30 + xzr(31) + sp(32)
-        CallingAbi::Riscv64Lp64 => 32,                   // x0..x31
+        CallingAbi::Aapcs64 => 34, // x0..x30 + xzr(31) + sp(32) + ARM64_TMP_REG(33)
+        CallingAbi::Riscv64Lp64 => 32, // x0..x31
         _ => 18,
     }
 }

@@ -10,7 +10,7 @@ use crate::receipt::{unpack_elf_note, NOTE_MAGIC, NOTE_SIZE};
 use super::{
     check_banned_name, normalize_symbol_name, read_cstr, read_fixed_cstr, read_u16_le, read_u32_le,
     read_u64_le, BinaryArch, BinaryError, BinaryFormat, BinaryInspection, BinarySymbol, CallingAbi,
-    ReadOnlySection, SecurityHardeningReport,
+    ReadOnlySection, ResolvedIndirectTarget, SecurityHardeningReport,
 };
 
 pub(super) fn try_overwrite_pe64_cprf_section(
@@ -218,6 +218,56 @@ pub(super) fn parse_pe64(
         }
     }
 
+    // 1b. Parse PE Import Directory (DataDirectory[1], IMAGE_IMPORT_DESCRIPTOR) for banned imports
+    if num_rva >= 2 && opt_size >= 128 {
+        let import_rva = read_u32_le(data, opt + 120).unwrap_or(0);
+        if import_rva > 0 {
+            if let Some((_, mut desc_off)) = pe_rva_to_offset(&secs, import_rva) {
+                for _ in 0..256 {
+                    if desc_off + 20 > data.len() {
+                        break;
+                    }
+                    let orig_first_thunk = read_u32_le(data, desc_off).unwrap_or(0);
+                    let name_rva = read_u32_le(data, desc_off + 12).unwrap_or(0);
+                    let first_thunk = read_u32_le(data, desc_off + 16).unwrap_or(0);
+                    if orig_first_thunk == 0 && name_rva == 0 && first_thunk == 0 {
+                        break;
+                    }
+                    let lookup_rva = if orig_first_thunk != 0 {
+                        orig_first_thunk
+                    } else {
+                        first_thunk
+                    };
+                    if let Some((_, thunk_off)) = pe_rva_to_offset(&secs, lookup_rva) {
+                        for slot in 0..4096usize {
+                            let Some(entry_off) = thunk_off.checked_add(slot.saturating_mul(8))
+                            else {
+                                break;
+                            };
+                            let Some(thunk) = read_u64_le(data, entry_off) else {
+                                break;
+                            };
+                            if thunk == 0 {
+                                break;
+                            }
+                            if (thunk & (1u64 << 63)) == 0 {
+                                let hint_name_rva = (thunk as u32).saturating_add(2);
+                                if let Some((_, nm_off)) = pe_rva_to_offset(&secs, hint_name_rva) {
+                                    if let Some(imp_name) = read_cstr(data, nm_off) {
+                                        if !imp_name.is_empty() {
+                                            check_banned_name(&imp_name, &mut banned_imports);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    desc_off = desc_off.saturating_add(20);
+                }
+            }
+        }
+    }
+
     // 2. Parse COFF Symbol Table (emitted by `zig cc` / MinGW)
     let symtab_off = read_u32_le(data, coff + 8).unwrap_or(0) as usize;
     let num_syms = read_u32_le(data, coff + 12).unwrap_or(0) as usize;
@@ -395,5 +445,72 @@ pub(super) fn extract_pe64_readonly_sections<'a>(
         return Some(out);
     }
 
+    None
+}
+
+/// Resolve a PE32+ Import Address Table (`FirstThunk`) slot at virtual address `iat_vaddr`
+/// to its imported function symbol name in pure `no_std`.
+pub(super) fn resolve_pe64_iat_target(
+    data: &[u8],
+    iat_vaddr: u64,
+) -> Option<ResolvedIndirectTarget> {
+    let (_, opt, opt_size, secs) = parse_pe_headers(data)?;
+    if opt_size < 128 {
+        return None;
+    }
+    let image_base = read_u64_le(data, opt + 24)?;
+    let num_rva = read_u32_le(data, opt + 108)? as usize;
+    if num_rva < 2 {
+        return None;
+    }
+    let import_rva = read_u32_le(data, opt + 120)?;
+    if import_rva == 0 {
+        return None;
+    }
+    let (_, mut desc_off) = pe_rva_to_offset(&secs, import_rva)?;
+    for _ in 0..256 {
+        if desc_off + 20 > data.len() {
+            break;
+        }
+        let orig_first_thunk = read_u32_le(data, desc_off)?;
+        let name_rva = read_u32_le(data, desc_off + 12)?;
+        let first_thunk = read_u32_le(data, desc_off + 16)?;
+        if orig_first_thunk == 0 && name_rva == 0 && first_thunk == 0 {
+            break;
+        }
+        if first_thunk != 0 {
+            let lookup_rva = if orig_first_thunk != 0 {
+                orig_first_thunk
+            } else {
+                first_thunk
+            };
+            if let Some((_, thunk_off)) = pe_rva_to_offset(&secs, lookup_rva) {
+                for slot in 0..4096usize {
+                    let slot_vaddr = image_base
+                        .checked_add(u64::from(first_thunk))?
+                        .checked_add((slot as u64).checked_mul(8)?)?;
+                    let entry_off = thunk_off.checked_add(slot.checked_mul(8)?)?;
+                    let thunk = read_u64_le(data, entry_off)?;
+                    if thunk == 0 {
+                        break;
+                    }
+                    if slot_vaddr == iat_vaddr {
+                        if (thunk & (1u64 << 63)) == 0 {
+                            let hint_name_rva = (thunk as u32).checked_add(2)?;
+                            let (_, nm_off) = pe_rva_to_offset(&secs, hint_name_rva)?;
+                            let imp_name = read_cstr(data, nm_off)?;
+                            if !imp_name.is_empty() {
+                                return Some(ResolvedIndirectTarget::ExternalSymbol {
+                                    name: normalize_symbol_name(&imp_name),
+                                });
+                            }
+                        }
+                        return None;
+                    }
+                }
+            }
+        }
+        desc_off = desc_off.checked_add(20)?;
+    }
     None
 }

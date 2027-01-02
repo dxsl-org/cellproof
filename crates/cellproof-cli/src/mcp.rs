@@ -245,7 +245,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "proof_inspect_bin",
-            "description": "Inspect an ELF64 / PE32+ / Mach-O 64 binary (B1 hardening/symbols/CPRF, plus optional B2 QF_BV verification against a locked spec).",
+            "description": "Inspect an ELF64 / PE32+ / Mach-O 64 binary (B1 hardening/symbols/CPRF, optional zero-spec machine-code hunt, or B2 QF_BV verification against a locked spec).",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -255,7 +255,9 @@ fn tool_definitions() -> Value {
                     "spec": { "type": "string" },
                     "function": { "type": "string" },
                     "target": { "type": "string" },
-                    "require_hardening": { "type": "boolean" }
+                    "require_hardening": { "type": "boolean" },
+                    "hunt": { "type": "boolean" },
+                    "unwind": { "type": "integer", "minimum": 1, "maximum": 64 }
                 }
             }
         },
@@ -630,6 +632,12 @@ pub fn handle_mcp_request(cfg: &McpPinnedConfig, req: &Value) -> Option<Value> {
                                     .and_then(Value::as_bool)
                                     .unwrap_or(false),
                                 strict_spec: cfg.strict_spec,
+                                hunt: args.get("hunt").and_then(Value::as_bool).unwrap_or(false),
+                                unwind: args
+                                    .get("unwind")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(16)
+                                    .clamp(1, 64) as u32,
                                 runner: String::from("local"),
                                 json: true,
                             })

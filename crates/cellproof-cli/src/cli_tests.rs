@@ -2784,3 +2784,120 @@ fn cli_hunt_and_fuzz_end_to_end_sarif_and_v1_cap() {
         assert_eq!(fuzz_bad.verdict, FuzzVerdict::Counterexample);
     }
 }
+
+#[test]
+fn v025_cli_binary_hunt_and_inspect_bin_hunt_end_to_end() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Synthetic ELF64 x86_64 with two functions:
+    //  - `safe_inc`: `mov rax, rdi; add rax, 1; ret` -> VerifiedSafe
+    //  - `bad_div`:  `mov rax, rdi; xor edx, edx; div rsi; ret` -> BugFound (DivisionByZero)
+    let safe_code: &[u8] = &[0x48, 0x89, 0xf8, 0x48, 0x83, 0xc0, 0x01, 0xc3];
+    let bad_code: &[u8] = &[0x48, 0x89, 0xf8, 0x31, 0xd2, 0x48, 0xf7, 0xf6, 0xc3];
+    let mut text = Vec::new();
+    text.extend_from_slice(safe_code);
+    text.extend_from_slice(bad_code);
+
+    let mut elf = vec![0u8; 64];
+    elf[0..4].copy_from_slice(b"\x7fELF");
+    elf[4] = 2;
+    elf[5] = 1;
+    elf[6] = 1;
+    elf[16..18].copy_from_slice(&3u16.to_le_bytes());
+    elf[18..20].copy_from_slice(&62u16.to_le_bytes());
+    elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+    elf[58..60].copy_from_slice(&64u16.to_le_bytes());
+    elf[60..62].copy_from_slice(&5u16.to_le_bytes());
+    elf[62..64].copy_from_slice(&4u16.to_le_bytes());
+    let text_off = elf.len();
+    elf.extend_from_slice(&text);
+    let strtab = b"\0safe_inc\0bad_div\0";
+    let str_off = elf.len();
+    elf.extend_from_slice(strtab);
+    let mut symtab = vec![0u8; 24];
+    let mut s1 = [0u8; 24];
+    s1[0..4].copy_from_slice(&1u32.to_le_bytes());
+    s1[4] = 0x12;
+    s1[6..8].copy_from_slice(&1u16.to_le_bytes());
+    s1[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+    s1[16..24].copy_from_slice(&(safe_code.len() as u64).to_le_bytes());
+    symtab.extend_from_slice(&s1);
+    let mut s2 = [0u8; 24];
+    s2[0..4].copy_from_slice(&10u32.to_le_bytes());
+    s2[4] = 0x12;
+    s2[6..8].copy_from_slice(&1u16.to_le_bytes());
+    s2[8..16].copy_from_slice(&((0x1000 + safe_code.len()) as u64).to_le_bytes());
+    s2[16..24].copy_from_slice(&(bad_code.len() as u64).to_le_bytes());
+    symtab.extend_from_slice(&s2);
+    let sym_off = elf.len();
+    elf.extend_from_slice(&symtab);
+    let shstr = b"\0.text\0.symtab\0.strtab\0.shstrtab\0";
+    let shstr_off = elf.len();
+    elf.extend_from_slice(shstr);
+    let shoff = elf.len();
+    elf[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+    let mk_sh = |nm: u32, ty: u32, fl: u64, va: u64, off: usize, sz: usize, lnk: u32, esz: u64| {
+        let mut h = [0u8; 64];
+        h[0..4].copy_from_slice(&nm.to_le_bytes());
+        h[4..8].copy_from_slice(&ty.to_le_bytes());
+        h[8..16].copy_from_slice(&fl.to_le_bytes());
+        h[16..24].copy_from_slice(&va.to_le_bytes());
+        h[24..32].copy_from_slice(&(off as u64).to_le_bytes());
+        h[32..40].copy_from_slice(&(sz as u64).to_le_bytes());
+        h[40..44].copy_from_slice(&lnk.to_le_bytes());
+        h[56..64].copy_from_slice(&esz.to_le_bytes());
+        h
+    };
+    elf.extend_from_slice(&[0u8; 64]);
+    elf.extend_from_slice(&mk_sh(1, 1, 0x6, 0x1000, text_off, text.len(), 0, 0));
+    elf.extend_from_slice(&mk_sh(7, 2, 0, 0, sym_off, symtab.len(), 3, 24));
+    elf.extend_from_slice(&mk_sh(15, 3, 0, 0, str_off, strtab.len(), 0, 0));
+    elf.extend_from_slice(&mk_sh(23, 3, 0, 0, shstr_off, shstr.len(), 0, 0));
+
+    let bin_path = tmp.path().join("sample.elf");
+    std::fs::write(&bin_path, &elf).unwrap();
+
+    // 1. `cellproof hunt <binary>` auto-detects ELF64 and reports VerifiedSafe + DivisionByZero
+    let hunt_rep = cmd_hunt::execute_hunt(&cmd_hunt::HuntCliOpts {
+        paths: vec![bin_path.clone()],
+        lang: None,
+        function: None,
+        unwind: 16,
+        timeout_ms: 8_000,
+        jobs: Some(1),
+        format: String::from("json"),
+        json: true,
+    })
+    .unwrap();
+    assert!(!hunt_rep.ok);
+    assert_eq!(hunt_rep.files_scanned, 1);
+    assert_eq!(hunt_rep.verified_safe, 1);
+    assert_eq!(hunt_rep.bugs_found, 1);
+    assert_eq!(hunt_rep.findings[0].function, "bad_div");
+    assert_eq!(hunt_rep.findings[0].bug_class, "DivisionByZero");
+    assert_eq!(
+        hunt_rep.findings[0]
+            .counterexample_inputs
+            .get("arg1")
+            .map(String::as_str),
+        Some("0")
+    );
+
+    // 2. `cellproof inspect-bin <binary> --hunt --json` returns combined B1 + Hunt JSON
+    let insp = cmd_binary::execute_inspect_bin(&cmd_binary::InspectBinOpts {
+        binary: bin_path,
+        function: Some(String::from("safe_inc")),
+        spec: None,
+        target: Some(String::from("linux-x64")),
+        require_hardening: true,
+        strict_spec: false,
+        hunt: true,
+        unwind: 16,
+        runner: String::from("local"),
+        json: true,
+    })
+    .unwrap();
+    assert_eq!(insp["ok"].as_bool(), Some(true));
+    assert_eq!(insp["hunt"]["verified_safe"].as_u64(), Some(1));
+    assert_eq!(insp["hunt"]["bugs_found"].as_u64(), Some(0));
+}

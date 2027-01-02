@@ -47,6 +47,8 @@ const X86_TMP_REG: u8 = 16;
 const X86_RIP_REG: u8 = 17;
 /// Dedicated stack pointer register index on `aarch64` (`31` stays `xzr = 0`).
 const ARM64_SP_REG: u8 = 32;
+/// Internal scratch register index on `aarch64` for `MADD`/`MSUB` and `TBZ`/`TBNZ`.
+const ARM64_TMP_REG: u8 = 33;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProofNoteDto {
@@ -290,6 +292,21 @@ enum MicroOp {
         dst: u8,
         src: Src,
     },
+    MovLow16 {
+        dst: u8,
+        src: Src,
+    },
+    Bswap {
+        dst: u8,
+        w64: bool,
+    },
+    MulHiReg {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+        signed: bool,
+        lhs_signed_rhs_unsigned: bool,
+    },
     Movk {
         dst: u8,
         imm16: u16,
@@ -422,6 +439,13 @@ enum MicroOp {
     },
     Call(u64),
     TailCall(u64),
+    CallIndirectGot(u64),
+    TailCallIndirectGot(u64),
+    JmpReg(u8),
+    Trap {
+        offset: usize,
+        kind: &'static str,
+    },
     Unsupported(usize),
 }
 
@@ -487,11 +511,14 @@ fn arm64_cond(code: u8) -> Option<Cond> {
 }
 
 mod decoders;
+mod hunt;
 mod sim;
 mod smt;
 mod sym_dag;
 #[cfg(test)]
 mod tests;
+
+pub use hunt::{hunt_binary_bytes, hunt_binary_file, BinaryHuntOptions};
 
 use decoders::*;
 use sim::*;
@@ -609,16 +636,17 @@ pub fn verify_binary_b2_smt_with_callees(
         }
     };
 
-    let ops = match decode_arch_ops(extracted.arch, extracted.bytes, extracted.addr) {
-        Ok(o) => o,
-        Err(e) => {
-            return AdapterVerifyResult::blocked(
-                AdapterStatus::SubsetRefused,
-                "cellproof-binary-b2",
-                e,
-            );
-        }
-    };
+    let (ops, op_offsets) =
+        match decode_arch_ops_with_offsets(extracted.arch, extracted.bytes, extracted.addr) {
+            Ok(o) => o,
+            Err(e) => {
+                return AdapterVerifyResult::blocked(
+                    AdapterStatus::SubsetRefused,
+                    "cellproof-binary-b2",
+                    e,
+                );
+            }
+        };
     if ops.is_empty() {
         return AdapterVerifyResult::blocked(
             AdapterStatus::Failed,
@@ -629,6 +657,7 @@ pub fn verify_binary_b2_smt_with_callees(
 
     let problem = match lift_binary_to_dag_with_callees(
         &ops,
+        &op_offsets,
         Some(&bytes),
         extracted.addr,
         extracted.arch,
@@ -800,7 +829,30 @@ pub fn verify_binary_b2_smt_with_callees(
                 weak_spec_warning: weak_warning,
             };
         }
-        BuiltinSolveResult::Counterexample { inputs, elapsed_ms } => {
+        BuiltinSolveResult::Counterexample {
+            inputs,
+            elapsed_ms,
+            trap_addr,
+            trap_detail,
+        } => {
+            let (hit_file, hit_line) = trap_addr
+                .and_then(|a| resolve_binary_addr_line(&bytes, a))
+                .map(|loc| (loc.file, loc.line.max(1) as usize))
+                .unwrap_or_else(|| (cex_file.clone(), cex_line));
+            let violated_msg = if let Some(ref td) = trap_detail {
+                format!(
+                    "Compiled binary {} ({}) triggered {td}",
+                    extracted.raw_name,
+                    extracted.abi.as_str()
+                )
+            } else {
+                format!(
+                    "Compiled binary {} ({}) violates ensures `{}` (or loop unwinding bound)",
+                    extracted.raw_name,
+                    extracted.abi.as_str(),
+                    contract.ensures_expr
+                )
+            };
             return AdapterVerifyResult {
                 status: AdapterStatus::Counterexample,
                 assurance_level: String::from("V0"),
@@ -821,14 +873,9 @@ pub fn verify_binary_b2_smt_with_callees(
                 ],
                 counterexamples: vec![CounterexampleRecord {
                     function: contract.function.clone(),
-                    file: cex_file.clone(),
-                    line: cex_line,
-                    property_violated: format!(
-                        "Compiled binary {} ({}) violates ensures `{}` (or loop unwinding bound)",
-                        extracted.raw_name,
-                        extracted.abi.as_str(),
-                        contract.ensures_expr
-                    ),
+                    file: hit_file,
+                    line: hit_line,
+                    property_violated: violated_msg,
                     inputs: inputs.clone(),
                     trace_summary: format!("cellproof-qfbv-cdcl counterexample: {inputs:?}"),
                 }],

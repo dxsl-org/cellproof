@@ -3,6 +3,31 @@
 All notable changes to **CellProof** (`cellproof-core`, `cellproof-engine`, `cellproof`) are
 documented in this file.
 
+## [0.25.0] — Real-Compiler Binary Verification Upgrade & Zero-Spec Machine-Code Bug Hunter
+
+### Tier-1 `#![no_std]` Binary Parsers, Rust v0 Demangler & GOT/IAT Resolution (`cellproof-core::binary`)
+- **Pure `#![no_std]` RFC 2603 Rust v0 Symbol Demangler (`demangle_rust_v0`):** Panic-free, checked-arithmetic, recursion-bounded (`MAX_V0_DEPTH = 32`) decoder for `_R...`/`__R...` symbols (including base-62 back-references `B<base62>` and `<type>`/`<const>`/`<generic-arg>` skippers), wired directly into `normalize_symbol_name` and multi-segment `Type::method` `symbol_matches`.
+- **ELF64 `.rela.dyn`/`.rela.plt` GOT & PE32+ `IMAGE_IMPORT_DESCRIPTOR` IAT Auditing:**
+  - Added `parse_pe64` `DataDirectory[1]` import-table parsing so stripped Windows `.exe`/`.dll` binaries with zero COFF symbols are still audited for `BANNED_UNSAFE_IMPORTS`.
+  - Added `resolve_binary_got_target` (`resolve_elf64_got_target` + `resolve_pe64_iat_target`) and `classify_panic_or_trap_symbol` (`core::panicking::*`, `unwrap_failed`, `__stack_chk_fail`, `abort`, `__assert_fail`, `__ubsan_handle_*`).
+
+### Tier-2 Real-Compiler Decoders, PIC Jump Tables, `Win64` Shadow Space & Per-Site Trap Attribution (`cellproof-engine::binary_verify`)
+- **Expanded `x86_64`, `aarch64`, and `riscv64` Machine-Code Decoders (`decoders.rs`):**
+  - `x86_64`: `0x66` 16-bit prefix (`movw`/`movzw`/`cwde`/`cbw`), `cdqe`/`cltq`, `ud2` (`MicroOp::Trap`, continuing decode past trap stubs), `0xff` (`INC`/`DEC`, `ff 15` `CallIndirectGot`, `ff 25` `TailCallIndirectGot`, `ff e0..e7` `JmpReg`), `0x84`/`0x38`/`0x3a`/`0xf6`, memory + RIP-relative `test`/`cmp`/`alu` (`0xf7 /0`, `0x80`/`0x81`/`0x83`, `0x01..0x85`), `CMOVcc` (`0x0f 0x40..0x4f`), `IMUL` (`0x0f 0xaf`/`0x69`/`0x6b`), `SETcc m8`, `BT` (`0x0f 0xa3`/`0x0f 0xba /4`), and `BSWAP` (`0x0f 0xc8..0xcf`).
+  - `aarch64`: general `UBFM`/`SBFM` bitfield extract (`UXTB`/`UXTH`/`SXTB`/`SXTH`/`SXTW`/`UBFX`/`SBFX`), general `MADD`/`MSUB` (`ra != 31`, unlocking ARM64 integer remainder `%`), `TBZ`/`TBNZ`, `BR Xn` (`JmpReg`), and `BRK`/`UDF` (`Trap`).
+  - `riscv64`: `MULH`/`MULHSU`/`MULHU` (plus `BvNode::MulHiSu`), `JALR`/`C.JR` (`JmpReg`), and `EBREAK`/`C.EBREAK`/`UNIMP`/`C.UNIMP` (`Trap`).
+- **Large-Binary `.rodata` Windowing, PIC Switch Jump Tables & `Win64` Stack ABI (`sim.rs`, `sym_dag.rs`, `smt.rs`):**
+  - Always maps `.rodata` sections into `readable_ranges` and anchors local `[anchor..anchor+256]` stride-aware constant `Ite` windows inside `SymMemory::load`/`load_byte` so PIC relative switch jump tables solve in milliseconds even on 15+ MB compiled binaries.
+  - Added `Win64` 32-byte home/shadow space (`[STACK_BASE + 8 .. STACK_BASE + 40]`) and ABI stack parameter slots (up to 12 scalar params across `SysVAmd64`, `Win64`, `Aapcs64`, and `Riscv64Lp64`).
+  - Separated per-site `BinaryTrapSite` tracking from `unwind_fail`, intercepting direct, `.plt`, and GOT/IAT calls to panic/UBSAN/assert/abort symbols as noreturn traps with exact DWARF `.debug_line` counterexample PC resolution.
+
+### Zero-Spec Machine-Code Binary Bug Hunter (`cellproof hunt <binary>`, `inspect-bin --hunt`, MCP)
+- Created `crates/cellproof-engine/src/binary_verify/hunt.rs` (`BinaryHuntOptions`, `hunt_binary_bytes`, `hunt_binary_file`) with 2-stage incremental `QF_BV` + `#![no_std]` RUP verification, DWARF `.debug_line` attribution, hybrid fail-closed handling for unanchored caller pointers and Rust closed-enum jump tables, and unified `HuntSuiteReport` + SARIF 2.1.0 output.
+- Auto-detected ELF64 / PE32+ / Mach-O 64 binaries in `cellproof hunt <binary>` (or `--lang binary`), added `cellproof inspect-bin <binary> --hunt [--unwind N]`, and exposed optional `hunt`/`unwind` parameters on MCP `proof_inspect_bin` (preserving all 9 pinned tool names).
+- **Live Self-Dogfood Verification:**
+  - Source 3-crate dogfood: **`126 VerifiedSafe`**, **`0` `bugs_found`** across 84 files / 963 functions.
+  - Real 15+ MB `./target/debug/cellproof` ELF64 binary dogfood: proved **`9` real compiled x86_64 functions `VerifiedSafe` (`rup_checked=true`)** directly from machine code with **`0` false positives**, plus end-to-end `rustc -g` binary hunt proving safe functions and catching real `ArithmeticOverflow` & `DivisionByZero` bugs with exact DWARF `.rs` line numbers.
+
 ## [0.24.0] — Tuple Structs, Tagged Payload Enums, Structural Equality, Match Guards & Pure `&str` Processing (`124 VerifiedSafe`)
 
 ### Deeper Real-World Rust Idiom Coverage (`source_qfbv`, `bug_hunt`)

@@ -259,9 +259,15 @@ pub(super) fn simulate_micro_ops(
         arch,
         decoded_cache: BTreeMap::new(),
         callee_summaries: BTreeMap::new(),
+        addr_to_sym_name: BTreeMap::new(),
         modular_calls: Vec::new(),
         call_counter: 0,
         active_addrs: Vec::new(),
+        trap_sites: Vec::new(),
+        abi_ud2_sites: Vec::new(),
+        rust_mangled_ud2_is_abi_assume: false,
+        refuse_unanchored_arg_ptr: false,
+        max_loop_unroll: MAX_LOOP_UNROLL,
     };
     sim_exec_inner(ops, &mut env, abi, &mut regs, &mut mem, 0)?;
     Ok(regs[ret_reg_for_abi(abi) as usize])
@@ -352,6 +358,44 @@ fn sim_exec_inner(
                 };
                 let prev = read(regs, *dst);
                 write(regs, *dst, (prev & !0xff) | (v & 0xff), true);
+                pc += 1;
+            }
+            MicroOp::MovLow16 { dst, src } => {
+                let v = match *src {
+                    Src::Reg(r) => read(regs, r),
+                    Src::Imm(imm) => imm,
+                };
+                let prev = read(regs, *dst);
+                write(regs, *dst, (prev & !0xffff) | (v & 0xffff), true);
+                pc += 1;
+            }
+            MicroOp::Bswap { dst, w64 } => {
+                let v = read(regs, *dst);
+                let out = if *w64 {
+                    v.swap_bytes()
+                } else {
+                    u64::from((v as u32).swap_bytes())
+                };
+                write(regs, *dst, out, *w64);
+                pc += 1;
+            }
+            MicroOp::MulHiReg {
+                dst,
+                lhs,
+                rhs,
+                signed,
+                lhs_signed_rhs_unsigned,
+            } => {
+                let l = read(regs, *lhs);
+                let r = read(regs, *rhs);
+                let hi = if *lhs_signed_rhs_unsigned {
+                    ((i128::from(l as i64).wrapping_mul(i128::from(r))) >> 64) as u64
+                } else if *signed {
+                    ((i128::from(l as i64).wrapping_mul(i128::from(r as i64))) >> 64) as u64
+                } else {
+                    ((u128::from(l).wrapping_mul(u128::from(r))) >> 64) as u64
+                };
+                write(regs, *dst, hi, true);
                 pc += 1;
             }
             MicroOp::Movk {
@@ -703,7 +747,7 @@ fn sim_exec_inner(
                 if call_depth >= MAX_CALL_DEPTH {
                     return Err(format!("call depth > {MAX_CALL_DEPTH} at {target_addr:#x}"));
                 }
-                let callee_ops = env.resolve_callee(*target_addr)?;
+                let (callee_ops, _) = env.resolve_callee(*target_addr)?;
                 let saved = regs.clone();
                 if matches!(abi, CallingAbi::SysVAmd64 | CallingAbi::Win64) {
                     let sp = sp_reg_for_abi(abi);
@@ -725,8 +769,107 @@ fn sim_exec_inner(
                 if call_depth >= MAX_CALL_DEPTH {
                     return Err(format!("call depth > {MAX_CALL_DEPTH} at {target_addr:#x}"));
                 }
-                let callee_ops = env.resolve_callee(*target_addr)?;
+                let (callee_ops, _) = env.resolve_callee(*target_addr)?;
                 return sim_exec_inner(&callee_ops, env, abi, regs, mem, call_depth + 1);
+            }
+            MicroOp::CallIndirectGot(got_addr) => {
+                let Some(bin) = env.binary_bytes else {
+                    return Err(format!(
+                        "cannot resolve indirect GOT call {got_addr:#x}: binary image unavailable"
+                    ));
+                };
+                match cellproof_core::binary::resolve_binary_got_target(
+                    bin,
+                    *got_addr,
+                    Some(env.arch),
+                ) {
+                    Some(cellproof_core::binary::ResolvedIndirectTarget::InternalAddr {
+                        addr,
+                        name,
+                    }) => {
+                        if let Some(ref nm) = name {
+                            if let Some(cls) =
+                                cellproof_core::binary::classify_panic_or_trap_symbol(nm)
+                            {
+                                return Err(format!("trap call [{cls}] to {nm}"));
+                            }
+                        }
+                        if call_depth >= MAX_CALL_DEPTH {
+                            return Err(format!("call depth > {MAX_CALL_DEPTH} at {addr:#x}"));
+                        }
+                        let (callee_ops, _) = env.resolve_callee(addr)?;
+                        let saved = regs.clone();
+                        if matches!(abi, CallingAbi::SysVAmd64 | CallingAbi::Win64) {
+                            let sp = sp_reg_for_abi(abi);
+                            let next_sp = read(regs, sp).wrapping_sub(8);
+                            write(regs, sp, next_sp, true);
+                            store(mem, next_sp, RET_ADDR_SENTINEL, 8);
+                        }
+                        sim_exec_inner(&callee_ops, env, abi, regs, mem, call_depth + 1)?;
+                        for &r in callee_saved_regs_for_abi(abi) {
+                            if let Some(&orig) = saved.get(r as usize) {
+                                if let Some(slot) = regs.get_mut(r as usize) {
+                                    *slot = orig;
+                                }
+                            }
+                        }
+                        pc += 1;
+                    }
+                    Some(cellproof_core::binary::ResolvedIndirectTarget::ExternalSymbol {
+                        name,
+                    }) => {
+                        return Err(format!("external GOT call to {name}"));
+                    }
+                    None => {
+                        return Err(format!("unresolved GOT call at {got_addr:#x}"));
+                    }
+                }
+            }
+            MicroOp::TailCallIndirectGot(got_addr) => {
+                let Some(bin) = env.binary_bytes else {
+                    return Err(format!(
+                        "cannot resolve indirect GOT tail-call {got_addr:#x}: binary image unavailable"
+                    ));
+                };
+                match cellproof_core::binary::resolve_binary_got_target(
+                    bin,
+                    *got_addr,
+                    Some(env.arch),
+                ) {
+                    Some(cellproof_core::binary::ResolvedIndirectTarget::InternalAddr {
+                        addr,
+                        name,
+                    }) => {
+                        if let Some(ref nm) = name {
+                            if let Some(cls) =
+                                cellproof_core::binary::classify_panic_or_trap_symbol(nm)
+                            {
+                                return Err(format!("trap tail-call [{cls}] to {nm}"));
+                            }
+                        }
+                        if call_depth >= MAX_CALL_DEPTH {
+                            return Err(format!("call depth > {MAX_CALL_DEPTH} at {addr:#x}"));
+                        }
+                        let (callee_ops, _) = env.resolve_callee(addr)?;
+                        return sim_exec_inner(&callee_ops, env, abi, regs, mem, call_depth + 1);
+                    }
+                    Some(cellproof_core::binary::ResolvedIndirectTarget::ExternalSymbol {
+                        name,
+                    }) => {
+                        return Err(format!("external GOT tail-call to {name}"));
+                    }
+                    None => {
+                        return Err(format!("unresolved GOT tail-call at {got_addr:#x}"));
+                    }
+                }
+            }
+            MicroOp::JmpReg(r) => {
+                return Err(format!(
+                    "indirect register jump via reg {r} unsupported in concrete simulator"
+                ));
+            }
+            MicroOp::Trap { offset, kind } => {
+                return Err(format!("hardware trap '{kind}' at byte offset {offset}"));
             }
         }
     }

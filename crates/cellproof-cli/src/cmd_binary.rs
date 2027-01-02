@@ -16,7 +16,9 @@ use cellproof_core::pce::{
 use cellproof_core::receipt::{hex_encode, unpack_elf_note};
 use cellproof_core::vacuity_ast::ContractSpec;
 use cellproof_engine::adapters::AdapterStatus;
-use cellproof_engine::binary_verify::{verify_binary_b1, verify_binary_b2_smt, BinaryCheckOptions};
+use cellproof_engine::binary_verify::{
+    hunt_binary_file, verify_binary_b1, verify_binary_b2_smt, BinaryCheckOptions, BinaryHuntOptions,
+};
 use cellproof_engine::freshness::load_receipt;
 use cellproof_engine::runner::container::ContainerRunner;
 use cellproof_engine::runner::local::LocalSandboxedRunner;
@@ -33,6 +35,8 @@ pub struct InspectBinOpts {
     pub target: Option<String>,
     pub require_hardening: bool,
     pub strict_spec: bool,
+    pub hunt: bool,
+    pub unwind: u32,
     pub runner: String,
     pub json: bool,
 }
@@ -300,6 +304,22 @@ pub fn execute_inspect_bin(opts: &InspectBinOpts) -> Result<serde_json::Value, S
         require_hardening: opts.require_hardening,
     };
     let (dto, _ob) = verify_binary_b1(&opts.binary, &b1_opts)?;
+    if opts.hunt {
+        let hunt_rep = hunt_binary_file(
+            &opts.binary,
+            &BinaryHuntOptions {
+                function_filter: opts.function.clone(),
+                preferred_arch: expected_target.map(|t| t.arch),
+                unwind: opts.unwind.clamp(1, 64),
+                timeout_ms: 8_000,
+            },
+        )?;
+        return Ok(serde_json::json!({
+            "ok": hunt_rep.ok,
+            "inspection": dto,
+            "hunt": hunt_rep,
+        }));
+    }
     serde_json::to_value(&dto).map_err(|e| e.to_string())
 }
 
@@ -397,11 +417,78 @@ pub fn run_inspect_bin(opts: InspectBinOpts) -> ExitCode {
 
     let b1_opts = BinaryCheckOptions {
         expected_target,
-        function_name: opts.function,
+        function_name: opts.function.clone(),
         require_hardening: opts.require_hardening,
     };
     match verify_binary_b1(&opts.binary, &b1_opts) {
         Ok((dto, _ob)) => {
+            if opts.hunt {
+                match hunt_binary_file(
+                    &opts.binary,
+                    &BinaryHuntOptions {
+                        function_filter: opts.function,
+                        preferred_arch: expected_target.map(|t| t.arch),
+                        unwind: opts.unwind.clamp(1, 64),
+                        timeout_ms: 8_000,
+                    },
+                ) {
+                    Ok(hunt_rep) => {
+                        if opts.json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "ok": hunt_rep.ok,
+                                    "inspection": dto,
+                                    "hunt": hunt_rep,
+                                }))
+                                .unwrap()
+                            );
+                        } else {
+                            println!(
+                                "cellproof inspect-bin (B1+Hunt): format={} arch={} abi={} functions={} verified_safe={} bugs_found={} inconclusive={} skipped={}",
+                                dto.format,
+                                dto.arch,
+                                dto.abi,
+                                hunt_rep.functions_analyzed,
+                                hunt_rep.verified_safe,
+                                hunt_rep.bugs_found,
+                                hunt_rep.unwind_inconclusive,
+                                hunt_rep.skipped_unsupported
+                            );
+                            for f in &hunt_rep.findings {
+                                eprintln!(
+                                    "[BUG] {}:{} `{}` ({}): {} inputs={:?}",
+                                    f.file,
+                                    f.line,
+                                    f.function,
+                                    f.bug_class,
+                                    f.message,
+                                    f.counterexample_inputs
+                                );
+                            }
+                        }
+                        return if hunt_rep.ok {
+                            ExitCode::SUCCESS
+                        } else {
+                            ExitCode::from(1)
+                        };
+                    }
+                    Err(err) => {
+                        if opts.json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(
+                                    &serde_json::json!({ "ok": false, "error": err })
+                                )
+                                .unwrap()
+                            );
+                        } else {
+                            eprintln!("cellproof inspect-bin --hunt: {err}");
+                        }
+                        return ExitCode::from(1);
+                    }
+                }
+            }
             if opts.json {
                 println!("{}", serde_json::to_string_pretty(&dto).unwrap());
             } else {
