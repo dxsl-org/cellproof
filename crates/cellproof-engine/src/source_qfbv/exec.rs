@@ -46,7 +46,11 @@ fn expr_may_return(expr: &SExpr) -> bool {
                 || arms.iter().any(|(_, e)| expr_may_return(e))
                 || default_arm.as_deref().is_some_and(expr_may_return)
         }
-        SExpr::Int(_, _) | SExpr::Bool(_) | SExpr::NullLit | SExpr::Var(_) => false,
+        SExpr::Int(_, _)
+        | SExpr::Bool(_)
+        | SExpr::ByteSliceLit(_)
+        | SExpr::NullLit
+        | SExpr::Var(_) => false,
     }
 }
 
@@ -200,7 +204,11 @@ fn collect_assigned_vars_expr(expr: &SExpr, out: &mut BTreeSet<String>) {
                 collect_assigned_vars_expr(de, out);
             }
         }
-        SExpr::Int(_, _) | SExpr::Bool(_) | SExpr::NullLit | SExpr::Var(_) => {}
+        SExpr::Int(_, _)
+        | SExpr::Bool(_)
+        | SExpr::ByteSliceLit(_)
+        | SExpr::NullLit
+        | SExpr::Var(_) => {}
     }
 }
 
@@ -764,6 +772,101 @@ impl<'a> SymExec<'a> {
         })
     }
 
+    fn eval_slice_eq(&mut self, lv: &SymVal, rv: &SymVal) -> Result<i32, String> {
+        fn extract_slice<'a>(
+            v: &'a SymVal,
+            solver: &BvSolver,
+        ) -> Option<(&'a [SymVal], Bv, Option<usize>)> {
+            match v {
+                SymVal::Array(elems) => Some((
+                    elems.as_slice(),
+                    solver.bv_const(elems.len() as u128, 64),
+                    Some(elems.len()),
+                )),
+                SymVal::Slice { elems, len_bv } => {
+                    let mut const_len = Some(0usize);
+                    for (bit_i, &b) in len_bv.bits.iter().enumerate() {
+                        if b == LIT_TRUE {
+                            if bit_i < 64 {
+                                const_len = const_len.map(|acc| acc | (1usize << bit_i));
+                            } else {
+                                const_len = None;
+                            }
+                        } else if b != LIT_FALSE {
+                            const_len = None;
+                            break;
+                        }
+                    }
+                    Some((elems.as_slice(), len_bv.clone(), const_len))
+                }
+                _ => None,
+            }
+        }
+        let (l_elems, l_len, l_const_len) =
+            extract_slice(lv, self.solver).ok_or_else(|| String::from("expected slice/array"))?;
+        let (r_elems, r_len, r_const_len) =
+            extract_slice(rv, self.solver).ok_or_else(|| String::from("expected slice/array"))?;
+        // Fail closed if comparing a symbolic slice against a literal longer than its max_len bound!
+        if l_const_len.is_none() {
+            if let Some(rc) = r_const_len {
+                if rc > l_elems.len() {
+                    return Err(format!(
+                        "slice/string literal length ({rc}) exceeds symbolic slice max_len ({})",
+                        l_elems.len()
+                    ));
+                }
+            }
+        }
+        if r_const_len.is_none() {
+            if let Some(lc) = l_const_len {
+                if lc > r_elems.len() {
+                    return Err(format!(
+                        "slice/string literal length ({lc}) exceeds symbolic slice max_len ({})",
+                        r_elems.len()
+                    ));
+                }
+            }
+        }
+        let w = l_len.width().max(r_len.width());
+        let ll = if l_len.width() < w {
+            self.solver.bv_zero_extend(&l_len, w - l_len.width())
+        } else {
+            l_len
+        };
+        let rl = if r_len.width() < w {
+            self.solver.bv_zero_extend(&r_len, w - r_len.width())
+        } else {
+            r_len
+        };
+        let mut eq = self.solver.bv_eq(&ll, &rl);
+        let max_cmp = l_elems.len().min(r_elems.len());
+        for k in 0..max_cmp {
+            let k_bv = self.solver.bv_const(k as u128, w);
+            let in_bounds = self.solver.bv_ult(&k_bv, &ll);
+            let elem_eq = match (&l_elems[k], &r_elems[k]) {
+                (SymVal::Int { bv: a, .. }, SymVal::Int { bv: b, .. }) => {
+                    let ew = a.width().max(b.width());
+                    let a2 = if a.width() < ew {
+                        self.solver.bv_zero_extend(a, ew - a.width())
+                    } else {
+                        a.clone()
+                    };
+                    let b2 = if b.width() < ew {
+                        self.solver.bv_zero_extend(b, ew - b.width())
+                    } else {
+                        b.clone()
+                    };
+                    self.solver.bv_eq(&a2, &b2)
+                }
+                (SymVal::Bool(a), SymVal::Bool(b)) => self.solver.iff(*a, *b),
+                _ => return Err(String::from("slice equality requires scalar elements")),
+            };
+            let imp = self.solver.or(-in_bounds, elem_eq);
+            eq = self.solver.and(eq, imp);
+        }
+        Ok(eq)
+    }
+
     fn match_single_pat(
         &mut self,
         scr_val: &SymVal,
@@ -772,6 +875,21 @@ impl<'a> SymExec<'a> {
     ) -> Result<i32, String> {
         match (scr_val, pat) {
             (SymVal::Bool(b), MatchPat::Bool(pb)) => Ok(if *pb { *b } else { -*b }),
+            (SymVal::Slice { .. } | SymVal::Array(_), MatchPat::Bytes(bs)) => {
+                let u8_ty = SymType::fixed(8, false);
+                let elems: Vec<SymVal> = bs
+                    .iter()
+                    .map(|&b| SymVal::Int {
+                        bv: self.solver.bv_const(u128::from(b), 8),
+                        ty: u8_ty,
+                    })
+                    .collect();
+                let lit_val = SymVal::Slice {
+                    elems,
+                    len_bv: self.solver.bv_const(bs.len() as u128, 64),
+                };
+                self.eval_slice_eq(scr_val, &lit_val)
+            }
             (SymVal::Int { bv, ty }, MatchPat::Int(v)) => {
                 let mask = if ty.width >= 128 {
                     u128::MAX
@@ -952,6 +1070,20 @@ impl<'a> SymExec<'a> {
                     ty,
                 })
             }
+            SExpr::ByteSliceLit(bs) => {
+                let u8_ty = SymType::fixed(8, false);
+                let elems: Vec<SymVal> = bs
+                    .iter()
+                    .map(|&b| SymVal::Int {
+                        bv: self.solver.bv_const(u128::from(b), 8),
+                        ty: u8_ty,
+                    })
+                    .collect();
+                Ok(SymVal::Slice {
+                    elems,
+                    len_bv: self.solver.bv_const(bs.len() as u128, 64),
+                })
+            }
             SExpr::Var(name) => env
                 .vars
                 .get(name)
@@ -1095,6 +1227,12 @@ impl<'a> SymExec<'a> {
                 if matches!(*op, "==" | "!=") {
                     if let (SymVal::Bool(a), SymVal::Bool(b)) = (&lv, &rv) {
                         let eq = self.solver.iff(*a, *b);
+                        return Ok(SymVal::Bool(if *op == "==" { eq } else { -eq }));
+                    }
+                    if matches!(lv, SymVal::Slice { .. } | SymVal::Array(_))
+                        && matches!(rv, SymVal::Slice { .. } | SymVal::Array(_))
+                    {
+                        let eq = self.eval_slice_eq(&lv, &rv)?;
                         return Ok(SymVal::Bool(if *op == "==" { eq } else { -eq }));
                     }
                     // Zig `opt == null` / `opt != null` (or `null == opt`)
@@ -1729,6 +1867,9 @@ impl<'a> SymExec<'a> {
                         _ => unreachable!(),
                     };
                     match (method.as_str(), args.len()) {
+                        ("as_bytes", 0) => {
+                            return Ok(SymVal::Slice { elems, len_bv });
+                        }
                         ("len", 0) => {
                             return Ok(SymVal::Int {
                                 bv: len_bv,
@@ -1814,6 +1955,9 @@ impl<'a> SymExec<'a> {
                 // Struct method dispatch (`self.method(args)` / `val.method(args)`)
                 if matches!(rv, SymVal::Struct(_)) {
                     if let Some(helper) = self.fns.get(method) {
+                        if let Some(ref reason) = helper.unmodeled_reason {
+                            return Err(reason.clone());
+                        }
                         if helper.params.len() == args.len() + 1 {
                             if call_depth >= MAX_SOURCE_CALL_DEPTH {
                                 return Err(format!(
@@ -1970,6 +2114,117 @@ impl<'a> SymExec<'a> {
                             }
                             Ok(SymVal::Int {
                                 bv: Bv { bits },
+                                ty,
+                            })
+                        }
+                        "is_ascii" => {
+                            let c127 = self.solver.bv_const(127, ty.width);
+                            Ok(SymVal::Bool(self.solver.bv_ule(&a, &c127)))
+                        }
+                        "is_ascii_digit" => {
+                            let c0 = self.solver.bv_const(u128::from(b'0'), ty.width);
+                            let c9 = self.solver.bv_const(u128::from(b'9'), ty.width);
+                            let ge = self.solver.bv_ule(&c0, &a);
+                            let le = self.solver.bv_ule(&a, &c9);
+                            Ok(SymVal::Bool(self.solver.and(ge, le)))
+                        }
+                        "is_ascii_lowercase" => {
+                            let ca = self.solver.bv_const(u128::from(b'a'), ty.width);
+                            let cz = self.solver.bv_const(u128::from(b'z'), ty.width);
+                            let ge = self.solver.bv_ule(&ca, &a);
+                            let le = self.solver.bv_ule(&a, &cz);
+                            Ok(SymVal::Bool(self.solver.and(ge, le)))
+                        }
+                        "is_ascii_uppercase" => {
+                            let ca = self.solver.bv_const(u128::from(b'A'), ty.width);
+                            let cz = self.solver.bv_const(u128::from(b'Z'), ty.width);
+                            let ge = self.solver.bv_ule(&ca, &a);
+                            let le = self.solver.bv_ule(&a, &cz);
+                            Ok(SymVal::Bool(self.solver.and(ge, le)))
+                        }
+                        "is_ascii_alphabetic" => {
+                            let cla = self.solver.bv_const(u128::from(b'a'), ty.width);
+                            let clz = self.solver.bv_const(u128::from(b'z'), ty.width);
+                            let cua = self.solver.bv_const(u128::from(b'A'), ty.width);
+                            let cuz = self.solver.bv_const(u128::from(b'Z'), ty.width);
+                            let lo_ge = self.solver.bv_ule(&cla, &a);
+                            let lo_le = self.solver.bv_ule(&a, &clz);
+                            let is_lo = self.solver.and(lo_ge, lo_le);
+                            let hi_ge = self.solver.bv_ule(&cua, &a);
+                            let hi_le = self.solver.bv_ule(&a, &cuz);
+                            let is_hi = self.solver.and(hi_ge, hi_le);
+                            Ok(SymVal::Bool(self.solver.or(is_lo, is_hi)))
+                        }
+                        "is_ascii_alphanumeric" => {
+                            let c0 = self.solver.bv_const(u128::from(b'0'), ty.width);
+                            let c9 = self.solver.bv_const(u128::from(b'9'), ty.width);
+                            let d_ge = self.solver.bv_ule(&c0, &a);
+                            let d_le = self.solver.bv_ule(&a, &c9);
+                            let is_d = self.solver.and(d_ge, d_le);
+                            let cla = self.solver.bv_const(u128::from(b'a'), ty.width);
+                            let clz = self.solver.bv_const(u128::from(b'z'), ty.width);
+                            let lo_ge = self.solver.bv_ule(&cla, &a);
+                            let lo_le = self.solver.bv_ule(&a, &clz);
+                            let is_lo = self.solver.and(lo_ge, lo_le);
+                            let cua = self.solver.bv_const(u128::from(b'A'), ty.width);
+                            let cuz = self.solver.bv_const(u128::from(b'Z'), ty.width);
+                            let hi_ge = self.solver.bv_ule(&cua, &a);
+                            let hi_le = self.solver.bv_ule(&a, &cuz);
+                            let is_hi = self.solver.and(hi_ge, hi_le);
+                            let alpha = self.solver.or(is_lo, is_hi);
+                            Ok(SymVal::Bool(self.solver.or(is_d, alpha)))
+                        }
+                        "is_ascii_hexdigit" => {
+                            let c0 = self.solver.bv_const(u128::from(b'0'), ty.width);
+                            let c9 = self.solver.bv_const(u128::from(b'9'), ty.width);
+                            let d_ge = self.solver.bv_ule(&c0, &a);
+                            let d_le = self.solver.bv_ule(&a, &c9);
+                            let is_d = self.solver.and(d_ge, d_le);
+                            let cla = self.solver.bv_const(u128::from(b'a'), ty.width);
+                            let clf = self.solver.bv_const(u128::from(b'f'), ty.width);
+                            let lo_ge = self.solver.bv_ule(&cla, &a);
+                            let lo_le = self.solver.bv_ule(&a, &clf);
+                            let is_lo = self.solver.and(lo_ge, lo_le);
+                            let cua = self.solver.bv_const(u128::from(b'A'), ty.width);
+                            let cuf = self.solver.bv_const(u128::from(b'F'), ty.width);
+                            let hi_ge = self.solver.bv_ule(&cua, &a);
+                            let hi_le = self.solver.bv_ule(&a, &cuf);
+                            let is_hi = self.solver.and(hi_ge, hi_le);
+                            let hex_a = self.solver.or(is_lo, is_hi);
+                            Ok(SymVal::Bool(self.solver.or(is_d, hex_a)))
+                        }
+                        "is_ascii_whitespace" => {
+                            let mut acc = LIT_FALSE;
+                            for ws in [b' ', b'\t', b'\n', 0x0c, b'\r'] {
+                                let c = self.solver.bv_const(u128::from(ws), ty.width);
+                                let eq = self.solver.bv_eq(&a, &c);
+                                acc = self.solver.or(acc, eq);
+                            }
+                            Ok(SymVal::Bool(acc))
+                        }
+                        "to_ascii_lowercase" => {
+                            let cua = self.solver.bv_const(u128::from(b'A'), ty.width);
+                            let cuz = self.solver.bv_const(u128::from(b'Z'), ty.width);
+                            let ge = self.solver.bv_ule(&cua, &a);
+                            let le = self.solver.bv_ule(&a, &cuz);
+                            let is_up = self.solver.and(ge, le);
+                            let delta = self.solver.bv_const(32, ty.width);
+                            let lowered = self.solver.bv_add(&a, &delta);
+                            Ok(SymVal::Int {
+                                bv: self.solver.bv_ite(is_up, &lowered, &a),
+                                ty,
+                            })
+                        }
+                        "to_ascii_uppercase" => {
+                            let cla = self.solver.bv_const(u128::from(b'a'), ty.width);
+                            let clz = self.solver.bv_const(u128::from(b'z'), ty.width);
+                            let ge = self.solver.bv_ule(&cla, &a);
+                            let le = self.solver.bv_ule(&a, &clz);
+                            let is_lo = self.solver.and(ge, le);
+                            let delta = self.solver.bv_const(32, ty.width);
+                            let uppered = self.solver.bv_sub(&a, &delta);
+                            Ok(SymVal::Int {
+                                bv: self.solver.bv_ite(is_lo, &uppered, &a),
                                 ty,
                             })
                         }
@@ -2395,6 +2650,33 @@ impl<'a> SymExec<'a> {
                             _ => Err(String::from("len() requires array or slice")),
                         };
                     }
+                    (
+                        "u8::from" | "u16::from" | "u32::from" | "u64::from" | "usize::from"
+                        | "i16::from" | "i32::from" | "i64::from" | "isize::from",
+                        1,
+                    ) => {
+                        let target_name = name.split("::").next().unwrap_or("u64");
+                        let target_ty = SymType::parse(target_name, self.lang)
+                            .ok_or_else(|| format!("unsupported target type '{target_name}'"))?;
+                        let av = self.eval_expr(&args[0], env, path, None, call_depth)?;
+                        match av {
+                            SymVal::Bool(b) => {
+                                let mut bits = vec![LIT_FALSE; target_ty.width];
+                                bits[0] = b;
+                                return Ok(SymVal::Int {
+                                    bv: Bv { bits },
+                                    ty: target_ty,
+                                });
+                            }
+                            SymVal::Int { bv, ty } => {
+                                if ty.width > target_ty.width || (ty.signed && !target_ty.signed) {
+                                    return Err(format!("lossy or invalid conversion {name}(...)"));
+                                }
+                                return self.cast_val(&SymVal::Int { bv, ty }, target_ty);
+                            }
+                            _ => return Err(format!("{name}() requires bool or scalar integer")),
+                        }
+                    }
                     ("@min", 2) => {
                         let a = self.eval_expr(&args[0], env, path, hint, call_depth)?;
                         let b = self.eval_expr(&args[1], env, path, Some(a.ty()), call_depth)?;
@@ -2751,6 +3033,9 @@ impl<'a> SymExec<'a> {
                     .fns
                     .get(name)
                     .ok_or_else(|| format!("unmodeled external function call '{name}'"))?;
+                if let Some(ref reason) = helper.unmodeled_reason {
+                    return Err(reason.clone());
+                }
                 if helper.params.len() != args.len() {
                     return Err(format!(
                         "arity mismatch calling '{name}': expected {}, got {}",
@@ -2855,6 +3140,7 @@ impl<'a> SymExec<'a> {
                         }
                     }
                 }
+                Stmt::Expr(SExpr::ByteSliceLit(_)) => {}
                 Stmt::Expr(e) => {
                     let _ = self.eval_expr(e, env, active, None, call_depth)?;
                 }

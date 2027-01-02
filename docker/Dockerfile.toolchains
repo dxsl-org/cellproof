@@ -1,4 +1,4 @@
-# CellProof v0.20.0 Cross-Compilation & Formal Verification Toolchain Image
+# CellProof v0.21.0 Cross-Compilation & Formal Verification Toolchain Image
 # Build with: docker build -f docker/Dockerfile.toolchains -t cellproof-toolchains:latest .
 FROM debian:bookworm-slim
 

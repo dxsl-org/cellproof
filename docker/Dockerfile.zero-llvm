@@ -1,4 +1,4 @@
-# CellProof v0.20.0 Zero-LLVM Native Tier-2 Toolchain Blueprint
+# CellProof v0.21.0 Zero-LLVM Native Tier-2 Toolchain Blueprint
 # Demonstrates an ultra-lean LLVM-free compiler suite (TinyCC + QBE + cproc + Cranelift/Wild)
 # suitable for CellOS Tier-2 native packaging without a 250 MB LLVM/C++ VM.
 # Build with: docker build -f docker/Dockerfile.zero-llvm -t cellproof-zero-llvm:latest .

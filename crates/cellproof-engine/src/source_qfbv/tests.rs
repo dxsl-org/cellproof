@@ -1347,3 +1347,92 @@ pub fn bit_props(x: u32) -> u32 {
         r_bits.raw_output
     );
 }
+
+#[test]
+fn v021_real_world_rust_lifetimes_chars_matches_ascii_str_and_sound_unmodeled_refusal() {
+    use crate::source_qfbv::{hunt_function_safety_qfbv, HuntSafetyOutcome};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let rs_path = tmp.path().join("real_idioms.rs");
+    std::fs::write(
+        &rs_path,
+        r#"
+pub const MAX_TIER: u8 = 5;
+
+pub struct UnmodeledHolder {
+    pub label: String,
+}
+
+pub fn is_ident_or_ws(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b.is_ascii_whitespace()
+}
+
+pub fn tier_code<'a>(level: &'a str) -> Option<u8> {
+    match level {
+        "V0" => Some(0),
+        "V1" => Some(1),
+        "V2" => Some(2),
+        "PartialVerified" => Some(MAX_TIER),
+        _ => None,
+    }
+}
+
+pub fn is_valid_code(code: u8, flag: bool) -> u16 {
+    let ok = matches!(code, 0..=5);
+    u16::from(ok) | (u16::from(flag) << 1)
+}
+
+pub fn too_long_str_match(s: &str) -> bool {
+    s == "this_string_literal_exceeds_16_bytes"
+}
+
+pub fn unmodeled_param_must_not_become_u64(_h: &UnmodeledHolder) -> u64 {
+    1 / 0
+}
+"#,
+    )
+    .unwrap();
+    let src = std::fs::read_to_string(&rs_path).unwrap();
+
+    // 1. Real ASCII + byte literal `b'_'` proves VerifiedSafe
+    let r1 = hunt_function_safety_qfbv(&rs_path, &src, "rust", "is_ident_or_ws", 8, 4_000).unwrap();
+    assert!(
+        matches!(r1, HuntSafetyOutcome::VerifiedSafe { .. }),
+        "expected VerifiedSafe for is_ident_or_ws, got {r1:?}"
+    );
+
+    // 2. Lifetimes `<'a>` + `&'a str` + `match` on `"V0"`..`"PartialVerified"` (15 bytes <= 16) + module `const`
+    let r2 = hunt_function_safety_qfbv(&rs_path, &src, "rust", "tier_code", 8, 4_000).unwrap();
+    assert!(
+        matches!(r2, HuntSafetyOutcome::VerifiedSafe { .. }),
+        "expected VerifiedSafe for tier_code, got {r2:?}"
+    );
+
+    // 3. `matches!(code, 0..=5)` + `u16::from(bool)` lossless conversions
+    let r3 = hunt_function_safety_qfbv(&rs_path, &src, "rust", "is_valid_code", 8, 4_000).unwrap();
+    assert!(
+        matches!(r3, HuntSafetyOutcome::VerifiedSafe { .. }),
+        "expected VerifiedSafe for is_valid_code, got {r3:?}"
+    );
+
+    // 4. Fail closed when comparing symbolic `&str` (max_len=16) with literal > 16 bytes
+    let r4 = hunt_function_safety_qfbv(&rs_path, &src, "rust", "too_long_str_match", 8, 4_000);
+    assert!(
+        r4.is_err(),
+        "expected fail-closed Err for >16-byte string literal comparison, got {r4:?}"
+    );
+
+    // 5. Sound refusal: unmodeled typed param MUST return Err (SkippedUnsupported), never cast to u64!
+    let r5 = hunt_function_safety_qfbv(
+        &rs_path,
+        &src,
+        "rust",
+        "unmodeled_param_must_not_become_u64",
+        8,
+        4_000,
+    );
+    assert!(
+        r5.is_err(),
+        "expected fail-closed Err for unmodeled parameter type, got {r5:?}"
+    );
+}

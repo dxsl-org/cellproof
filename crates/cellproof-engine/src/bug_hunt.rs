@@ -526,4 +526,41 @@ pub fn unbounded_safe_loop(n: u64) -> u64 {
         let sarif = render_hunt_sarif(&rep);
         assert!(sarif.contains("cellproof/hunt/UnwrapOnNoneOrErr"));
     }
+
+    #[test]
+    fn hunt_self_dogfoods_cellproof_core_with_zero_false_positives() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let core_src = manifest_dir.parent().unwrap().join("cellproof-core/src");
+        assert!(
+            core_src.is_dir(),
+            "missing cellproof-core/src at {}",
+            core_src.display()
+        );
+
+        let rep = hunt_source_paths(&HuntOptions {
+            paths: vec![core_src],
+            lang_override: None,
+            function_filter: None,
+            unwind: 9,
+            timeout_ms: 8_000,
+            jobs: Some(4),
+        })
+        .unwrap();
+
+        assert!(
+            rep.ok && rep.bugs_found == 0,
+            "self-dogfood found unexpected bugs in cellproof-core: {:?}",
+            rep.findings
+        );
+        assert!(
+            !rep.functions.iter().any(|f| f.function == "<module>"),
+            "no file in cellproof-core should abort at module lexing"
+        );
+        assert!(
+            rep.verified_safe >= 15,
+            "expected >= 15 real production functions in cellproof-core proved VerifiedSafe, got {} (analyzed={})",
+            rep.verified_safe,
+            rep.functions_analyzed
+        );
+    }
 }

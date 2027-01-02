@@ -469,10 +469,142 @@ pub(super) fn collect_module_structs(toks: &[Tok], lang: SourceLang) -> BTreeMap
     structs
 }
 
+/// Pre-scan top-level integer/boolean `const` declarations (`pub const NOTE_SIZE: usize = 64;`,
+/// `const MAX_BYTES: usize = 32 * 1024;`, etc.) across Rust, Zig, C/C++, and TypeScript.
+pub(super) fn collect_module_consts(toks: &[Tok], lang: SourceLang) -> BTreeMap<String, SExpr> {
+    let mut consts = BTreeMap::new();
+    let n = toks.len();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+
+    let parse_const_atom = |toks: &[Tok], pos: &mut usize, lang: SourceLang| -> Option<i128> {
+        let neg = matches!(toks.get(*pos), Some(Tok::Sym("-")));
+        if neg {
+            *pos += 1;
+        }
+        match toks.get(*pos) {
+            Some(Tok::Int(v, _)) => {
+                *pos += 1;
+                let iv = i128::try_from(*v).ok()?;
+                Some(if neg { iv.checked_neg()? } else { iv })
+            }
+            Some(Tok::Ident(w)) if lang == SourceLang::Rust => {
+                if matches!(toks.get(*pos + 1), Some(Tok::Sym("::"))) {
+                    if let Some(Tok::Ident(mem)) = toks.get(*pos + 2) {
+                        if let Some((lo, hi)) = type_bounds(&w.to_ascii_lowercase()) {
+                            let val = match mem.as_str() {
+                                "MAX" => Some(hi),
+                                "MIN" => Some(lo),
+                                _ => None,
+                            };
+                            if let Some(v) = val {
+                                *pos += 3;
+                                return Some(if neg { v.checked_neg()? } else { v });
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    };
+
+    while i < n {
+        match &toks[i] {
+            Tok::Sym("{") => {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            Tok::Sym("}") => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if depth > 0 {
+            i += 1;
+            continue;
+        }
+
+        if matches!(&toks[i], Tok::Ident(w) if w == "const") {
+            let mut k = i + 1;
+            if let Some(Tok::Ident(cname)) = toks.get(k).cloned() {
+                k += 1;
+                let mut ty_hint = None;
+                if matches!(toks.get(k), Some(Tok::Sym(":"))) {
+                    k += 1;
+                    if let Some(Tok::Ident(tw)) = toks.get(k) {
+                        ty_hint = SymType::parse(tw, lang);
+                    }
+                    while k < n && !matches!(toks.get(k), Some(Tok::Sym("=" | ";"))) {
+                        k += 1;
+                    }
+                }
+                if matches!(toks.get(k), Some(Tok::Sym("="))) {
+                    k += 1;
+                    if let Some(Tok::Bool(b)) = toks.get(k) {
+                        if matches!(toks.get(k + 1), Some(Tok::Sym(";"))) {
+                            consts.insert(cname, SExpr::Bool(*b));
+                            i = k + 2;
+                            continue;
+                        }
+                    } else if let Some(lhs) = parse_const_atom(toks, &mut k, lang) {
+                        let val_opt = if matches!(toks.get(k), Some(Tok::Sym(";"))) {
+                            Some(lhs)
+                        } else if let Some(&Tok::Sym(op)) = toks.get(k) {
+                            if matches!(op, "+" | "-" | "*" | "<<" | ">>" | "|") {
+                                k += 1;
+                                parse_const_atom(toks, &mut k, lang).and_then(|rhs| {
+                                    if !matches!(toks.get(k), Some(Tok::Sym(";"))) {
+                                        return None;
+                                    }
+                                    match op {
+                                        "+" => lhs.checked_add(rhs),
+                                        "-" => lhs.checked_sub(rhs),
+                                        "*" => lhs.checked_mul(rhs),
+                                        "<<" if (0..120).contains(&rhs) => {
+                                            lhs.checked_shl(rhs as u32)
+                                        }
+                                        ">>" if (0..120).contains(&rhs) => {
+                                            lhs.checked_shr(rhs as u32)
+                                        }
+                                        "|" => Some(lhs | rhs),
+                                        _ => None,
+                                    }
+                                })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(v) = val_opt {
+                            let expr = if v < 0 {
+                                SExpr::Unary("-", Box::new(SExpr::Int(v.unsigned_abs(), ty_hint)))
+                            } else {
+                                SExpr::Int(v as u128, ty_hint)
+                            };
+                            consts.insert(cname, expr);
+                            i = k + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    consts
+}
+
 impl<'a> Parser<'a> {
     pub(super) fn new(toks: &'a [Tok], tok_lines: &'a [u32], lang: SourceLang) -> Self {
         let enums = collect_module_enums(toks, lang);
         let structs = collect_module_structs(toks, lang);
+        let consts = collect_module_consts(toks, lang);
         Self {
             toks,
             tok_lines,
@@ -480,6 +612,8 @@ impl<'a> Parser<'a> {
             lang,
             enums,
             structs,
+            consts,
+            current_impl_type: None,
         }
     }
 
@@ -489,6 +623,7 @@ impl<'a> Parser<'a> {
         lang: SourceLang,
         enums: BTreeMap<String, i128>,
         structs: BTreeMap<String, String>,
+        consts: BTreeMap<String, SExpr>,
     ) -> Self {
         Self {
             toks,
@@ -497,6 +632,8 @@ impl<'a> Parser<'a> {
             lang,
             enums,
             structs,
+            consts,
+            current_impl_type: None,
         }
     }
 
@@ -575,6 +712,50 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    fn find_matching_brace(&self, open_pos: usize) -> Option<usize> {
+        if !matches!(self.toks.get(open_pos), Some(Tok::Sym("{"))) {
+            return None;
+        }
+        let mut depth = 1usize;
+        let mut k = open_pos + 1;
+        while k < self.toks.len() {
+            match &self.toks[k] {
+                Tok::Sym("{") => depth += 1,
+                Tok::Sym("}") => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(k);
+                    }
+                }
+                _ => {}
+            }
+            k += 1;
+        }
+        None
+    }
+
+    /// Skip `<...>` generic/lifetime parameter list; returns `true` iff it contained only lifetimes.
+    fn skip_angle_generics(&mut self) -> bool {
+        if !self.eat_sym("<") {
+            return true;
+        }
+        let mut depth = 1usize;
+        let mut lifetimes_only = true;
+        while depth > 0 && self.pos < self.toks.len() {
+            match self.bump() {
+                Some(Tok::Sym("<")) => {
+                    depth += 1;
+                    lifetimes_only = false;
+                }
+                Some(Tok::Sym(">")) => depth -= 1,
+                Some(Tok::Sym(">>")) => depth = depth.saturating_sub(2),
+                Some(Tok::Lifetime(_)) | Some(Tok::Sym(",")) => {}
+                _ => lifetimes_only = false,
+            }
+        }
+        lifetimes_only
+    }
+
     fn parse_type_tokens(&mut self) -> Option<SymType> {
         let save = self.pos;
         let mut words = Vec::new();
@@ -625,6 +806,9 @@ impl<'a> Parser<'a> {
             return None;
         }
         let joined = words.join(" ");
+        if self.lang == SourceLang::Rust && joined == "char" {
+            return Some(SymType::fixed(32, false));
+        }
         if let Some(ty) = SymType::parse(&joined, self.lang) {
             Some(ty)
         } else {
@@ -636,11 +820,14 @@ impl<'a> Parser<'a> {
     /// Parse a scalar or composite parameter/return type into `(Option<SymType>, Option<spec_type_str>)`.
     fn parse_rich_type_spec(&mut self) -> (Option<SymType>, Option<String>) {
         let save = self.pos;
-        // Handle `&` / `&mut` / `*const` / `*mut`
+        // Handle `&['a] [mut]` / `*const` / `*mut`
         let mut is_ref = false;
         let mut is_mut = false;
         if self.eat_sym("&") {
             is_ref = true;
+            if matches!(self.peek(), Some(Tok::Lifetime(_))) {
+                self.pos += 1;
+            }
             if self.eat_ident("mut") {
                 is_mut = true;
             }
@@ -651,6 +838,13 @@ impl<'a> Parser<'a> {
             } else {
                 let _ = self.eat_ident("const");
             }
+        }
+
+        // Rust `&str` / `&'a str` and Python `str` -> bounded UTF-8 byte slice `[u8; <= 16]`
+        if ((self.lang == SourceLang::Rust && is_ref && !is_mut) || self.lang == SourceLang::Python)
+            && self.eat_ident("str")
+        {
+            return (None, Some(String::from("[u8; <= 16]")));
         }
 
         // Zig `?T`
@@ -704,8 +898,11 @@ impl<'a> Parser<'a> {
             return (None, None);
         }
 
-        // Tuple `(T1, T2, ...)`
+        // Tuple `(T1, T2, ...)` or Rust unit `()`
         if self.eat_sym("(") {
+            if self.eat_sym(")") {
+                return (None, Some(String::from("()")));
+            }
             let mut elems = Vec::new();
             while !self.eat_sym(")") {
                 let (_, et) = self.parse_rich_type_spec();
@@ -788,8 +985,19 @@ impl<'a> Parser<'a> {
             return (if is_ref && is_mut { None } else { Some(ty) }, Some(spec));
         }
 
-        // Local module struct name (`Point`, `CapRights`, etc.)
+        // Local module struct name (`Point`, `CapRights`, `Self`, etc.)
         if let Some(Tok::Ident(sname)) = self.peek().cloned() {
+            if sname == "Self" {
+                if let Some((_, Some(ref self_spec))) = self.current_impl_type {
+                    self.pos += 1;
+                    let spec = if is_mut {
+                        format!("&mut {self_spec}")
+                    } else {
+                        self_spec.clone()
+                    };
+                    return (None, Some(spec));
+                }
+            }
             if let Some(struct_spec) = self.structs.get(&sname).cloned() {
                 self.pos += 1;
                 let spec = if is_mut {
@@ -834,41 +1042,85 @@ impl<'a> Parser<'a> {
                 }
                 SourceLang::Rust => {
                     if self.eat_sym("#") {
+                        let _ = self.eat_sym("!");
                         if matches!(self.peek(), Some(Tok::Sym("["))) {
                             let _ = self.skip_balanced("[", "]");
                         }
                         continue;
                     }
+                    if self.eat_ident("macro_rules") {
+                        let _ = self.eat_sym("!");
+                        let _ = self.expect_ident_name();
+                        if matches!(self.peek(), Some(Tok::Sym("{"))) {
+                            let _ = self.skip_balanced("{", "}");
+                        } else if matches!(self.peek(), Some(Tok::Sym("("))) {
+                            let _ = self.skip_balanced("(", ")");
+                            let _ = self.eat_sym(";");
+                        }
+                        continue;
+                    }
                     if self.eat_ident("impl") {
-                        // Support `impl StructName { pub fn method(&self, ...) { ... } }`
-                        if let Some(Tok::Ident(type_name)) = self.peek().cloned() {
-                            self.pos += 1;
-                            if matches!(self.peek(), Some(Tok::Sym("{"))) {
-                                self.pos += 1;
-                                let self_spec = self.structs.get(&type_name).cloned();
-                                while self.pos < self.toks.len() && !self.eat_sym("}") {
-                                    if self.eat_sym("#") {
-                                        if matches!(self.peek(), Some(Tok::Sym("["))) {
-                                            let _ = self.skip_balanced("[", "]");
-                                        }
-                                        continue;
-                                    }
-                                    if self.eat_ident("fn") {
-                                        if let Ok(def) = self
-                                            .parse_rust_or_zig_fn_with_self(self_spec.as_deref())
-                                        {
-                                            let qual = format!("{type_name}::{}", def.name);
-                                            fns.insert(qual, def.clone());
-                                            fns.entry(def.name.clone()).or_insert(def);
-                                        }
-                                    } else if matches!(self.peek(), Some(Tok::Sym("{"))) {
-                                        let _ = self.skip_balanced("{", "}");
-                                    } else {
-                                        self.pos += 1;
-                                    }
-                                }
+                        // Support `impl<'a> StructName<'a> { ... }` and skip trait impls cleanly
+                        let impl_lifetimes_only = self.skip_angle_generics();
+                        let mut type_name_opt: Option<String> = None;
+                        let mut is_trait_impl = false;
+                        while self.pos < self.toks.len()
+                            && !matches!(self.peek(), Some(Tok::Sym("{")))
+                        {
+                            if self.eat_ident("for") {
+                                is_trait_impl = true;
+                                type_name_opt = None;
                                 continue;
                             }
+                            if self.eat_ident("where") {
+                                while self.pos < self.toks.len()
+                                    && !matches!(self.peek(), Some(Tok::Sym("{")))
+                                {
+                                    self.pos += 1;
+                                }
+                                break;
+                            }
+                            if matches!(self.peek(), Some(Tok::Sym("<"))) {
+                                let _ = self.skip_angle_generics();
+                                continue;
+                            }
+                            if let Some(Tok::Ident(nm)) = self.peek().cloned() {
+                                type_name_opt = Some(nm);
+                            }
+                            self.pos += 1;
+                        }
+                        if matches!(self.peek(), Some(Tok::Sym("{"))) {
+                            self.pos += 1;
+                            let type_name = type_name_opt.unwrap_or_else(|| String::from("_Impl"));
+                            let self_spec = if impl_lifetimes_only && !is_trait_impl {
+                                self.structs.get(&type_name).cloned()
+                            } else {
+                                None
+                            };
+                            self.current_impl_type = Some((type_name.clone(), self_spec.clone()));
+                            while self.pos < self.toks.len() && !self.eat_sym("}") {
+                                if self.eat_sym("#") {
+                                    if matches!(self.peek(), Some(Tok::Sym("["))) {
+                                        let _ = self.skip_balanced("[", "]");
+                                    }
+                                    continue;
+                                }
+                                if self.eat_ident("fn") {
+                                    if let Ok(def) =
+                                        self.parse_rust_or_zig_fn_with_self(self_spec.as_deref())
+                                    {
+                                        let qual = format!("{type_name}::{}", def.name);
+                                        fns.insert(qual, def.clone());
+                                        fns.entry(def.name.clone()).or_insert(def);
+                                    }
+                                } else if matches!(self.peek(), Some(Tok::Sym("{"))) {
+                                    let _ = self.skip_balanced("{", "}");
+                                } else {
+                                    self.pos += 1;
+                                }
+                            }
+                            self.current_impl_type = None;
+                            continue;
                         }
                     }
                     if self.eat_ident("fn") {
@@ -927,10 +1179,15 @@ impl<'a> Parser<'a> {
         self.expect_sym("(")?;
         let mut params = Vec::new();
         let mut param_specs = Vec::new();
+        let mut unmodeled_sig: Option<String> = None;
         while !self.eat_sym(")") {
             let pname = self.expect_ident_name()?;
             let (ty, spec) = if self.eat_sym(":") {
-                self.parse_rich_type_spec()
+                let parsed = self.parse_rich_type_spec();
+                if parsed.0.is_none() && parsed.1.is_none() && unmodeled_sig.is_none() {
+                    unmodeled_sig = Some(format!("unmodeled parameter type for '{pname}'"));
+                }
+                parsed
             } else {
                 (None, None)
             };
@@ -963,6 +1220,7 @@ impl<'a> Parser<'a> {
             ret_spec,
             start_line,
             body,
+            unmodeled_reason: unmodeled_sig,
         })
     }
 
@@ -972,17 +1230,26 @@ impl<'a> Parser<'a> {
     ) -> Result<SourceFnDef, String> {
         let start_line = self.cur_line();
         let name = self.expect_ident_name()?;
-        if matches!(self.peek(), Some(Tok::Sym("<"))) {
-            return Err(String::from("generic functions are not modeled"));
+        let mut unmodeled_sig: Option<String> = None;
+        if matches!(self.peek(), Some(Tok::Sym("<"))) && !self.skip_angle_generics() {
+            unmodeled_sig = Some(String::from("generic type parameters are not modeled"));
         }
-        self.expect_sym("(")?;
+        if !self.eat_sym("(") {
+            return Err(String::from("expected '(' in fn signature"));
+        }
         let mut params = Vec::new();
         let mut param_specs = Vec::new();
         while !self.eat_sym(")") {
-            // Rust receiver `&self`, `&mut self`, `self`, `mut self`
+            if self.pos >= self.toks.len() {
+                return Err(String::from("unterminated parameter list"));
+            }
+            // Rust receiver `&['a] [mut] self`, `self`, `mut self`
             if self.lang == SourceLang::Rust {
                 let save = self.pos;
                 let has_ref = self.eat_sym("&");
+                if has_ref && matches!(self.peek(), Some(Tok::Lifetime(_))) {
+                    self.pos += 1;
+                }
                 let has_mut = self.eat_ident("mut");
                 if self.eat_ident("self") {
                     let s_spec = impl_self_spec.map(|base| {
@@ -992,6 +1259,11 @@ impl<'a> Parser<'a> {
                             String::from(base)
                         }
                     });
+                    if s_spec.is_none() && unmodeled_sig.is_none() {
+                        unmodeled_sig = Some(String::from(
+                            "unmodeled 'self' receiver type (non-scalar struct or trait)",
+                        ));
+                    }
                     params.push((String::from("self"), None));
                     param_specs.push(s_spec);
                     let _ = self.eat_sym(",");
@@ -1000,32 +1272,82 @@ impl<'a> Parser<'a> {
                 self.pos = save;
             }
             let _ = self.eat_ident("mut");
-            let pname = self.expect_ident_name()?;
-            self.expect_sym(":")?;
+            let pname = match self.expect_ident_name() {
+                Ok(n) => n,
+                Err(_) => {
+                    if unmodeled_sig.is_none() {
+                        unmodeled_sig = Some(String::from("unmodeled parameter pattern"));
+                    }
+                    while !matches!(self.peek(), None | Some(Tok::Sym("," | ")"))) {
+                        self.pos += 1;
+                    }
+                    let _ = self.eat_sym(",");
+                    continue;
+                }
+            };
+            if !self.eat_sym(":") {
+                if unmodeled_sig.is_none() {
+                    unmodeled_sig = Some(format!("missing type annotation for '{pname}'"));
+                }
+                while !matches!(self.peek(), None | Some(Tok::Sym("," | ")"))) {
+                    self.pos += 1;
+                }
+                let _ = self.eat_sym(",");
+                continue;
+            }
             let (ty, spec) = self.parse_rich_type_spec();
-            while !matches!(self.peek(), None | Some(Tok::Sym("," | ")"))) {
-                self.pos += 1;
+            let mut extra_type_toks = false;
+            let mut angle_d = 0usize;
+            let mut paren_d = 0usize;
+            let mut brack_d = 0usize;
+            while self.pos < self.toks.len() {
+                if angle_d == 0
+                    && paren_d == 0
+                    && brack_d == 0
+                    && matches!(self.peek(), Some(Tok::Sym("," | ")")))
+                {
+                    break;
+                }
+                extra_type_toks = true;
+                match self.bump() {
+                    Some(Tok::Sym("<")) => angle_d += 1,
+                    Some(Tok::Sym(">")) => angle_d = angle_d.saturating_sub(1),
+                    Some(Tok::Sym("(")) => paren_d += 1,
+                    Some(Tok::Sym(")")) => paren_d = paren_d.saturating_sub(1),
+                    Some(Tok::Sym("[")) => brack_d += 1,
+                    Some(Tok::Sym("]")) => brack_d = brack_d.saturating_sub(1),
+                    _ => {}
+                }
+            }
+            if ((ty.is_none() && spec.is_none()) || extra_type_toks) && unmodeled_sig.is_none() {
+                unmodeled_sig = Some(format!("unmodeled parameter type for '{pname}'"));
             }
             params.push((pname, ty));
-            param_specs.push(spec);
+            param_specs.push(if extra_type_toks { None } else { spec });
             let _ = self.eat_sym(",");
         }
         let mut ret_type = None;
-        let mut ret_spec = None;
+        let ret_spec;
         if self.lang == SourceLang::Rust {
             if self.eat_sym("->") {
                 let (rt, rs) = self.parse_rich_type_spec();
                 ret_type = rt;
                 ret_spec = rs;
+            } else {
+                ret_spec = Some(String::from("()"));
             }
         } else {
             // Zig return type appears directly before `{` (skipping `callconv(...)` if present)
             if self.eat_ident("callconv") && matches!(self.peek(), Some(Tok::Sym("("))) {
-                self.skip_balanced("(", ")")?;
+                let _ = self.skip_balanced("(", ")");
             }
-            let (rt, rs) = self.parse_rich_type_spec();
-            ret_type = rt;
-            ret_spec = rs;
+            if self.eat_ident("void") {
+                ret_spec = Some(String::from("()"));
+            } else {
+                let (rt, rs) = self.parse_rich_type_spec();
+                ret_type = rt;
+                ret_spec = rs;
+            }
         }
         while !matches!(self.peek(), None | Some(Tok::Sym("{" | ";"))) {
             self.pos += 1;
@@ -1033,16 +1355,47 @@ impl<'a> Parser<'a> {
         if self.eat_sym(";") {
             return Err(String::from("function declaration without body"));
         }
-        let body = self.parse_brace_block()?;
-        Ok(SourceFnDef {
-            name,
-            params,
-            param_specs,
-            ret_type,
-            ret_spec,
-            start_line,
-            body,
-        })
+        let Some(close_idx) = self.find_matching_brace(self.pos) else {
+            return Err(String::from("unterminated function body"));
+        };
+        if let Some(reason) = unmodeled_sig {
+            self.pos = close_idx + 1;
+            return Ok(SourceFnDef {
+                name,
+                params,
+                param_specs,
+                ret_type,
+                ret_spec,
+                start_line,
+                body: Vec::new(),
+                unmodeled_reason: Some(reason),
+            });
+        }
+        match self.parse_brace_block() {
+            Ok(body) => Ok(SourceFnDef {
+                name,
+                params,
+                param_specs,
+                ret_type,
+                ret_spec,
+                start_line,
+                body,
+                unmodeled_reason: None,
+            }),
+            Err(reason) => {
+                self.pos = close_idx + 1;
+                Ok(SourceFnDef {
+                    name,
+                    params,
+                    param_specs,
+                    ret_type,
+                    ret_spec,
+                    start_line,
+                    body: Vec::new(),
+                    unmodeled_reason: Some(reason),
+                })
+            }
+        }
     }
 
     fn parse_ts_fn(&mut self) -> Result<SourceFnDef, String> {
@@ -1051,10 +1404,15 @@ impl<'a> Parser<'a> {
         self.expect_sym("(")?;
         let mut params = Vec::new();
         let mut param_specs = Vec::new();
+        let mut unmodeled_sig: Option<String> = None;
         while !self.eat_sym(")") {
             let pname = self.expect_ident_name()?;
             let (ty, spec) = if self.eat_sym(":") {
-                self.parse_rich_type_spec()
+                let parsed = self.parse_rich_type_spec();
+                if parsed.0.is_none() && parsed.1.is_none() && unmodeled_sig.is_none() {
+                    unmodeled_sig = Some(format!("unmodeled parameter type for '{pname}'"));
+                }
+                parsed
             } else {
                 (None, None)
             };
@@ -1073,16 +1431,47 @@ impl<'a> Parser<'a> {
         while !matches!(self.peek(), None | Some(Tok::Sym("{"))) {
             self.pos += 1;
         }
-        let body = self.parse_brace_block()?;
-        Ok(SourceFnDef {
-            name,
-            params,
-            param_specs,
-            ret_type,
-            ret_spec,
-            start_line,
-            body,
-        })
+        let Some(close_idx) = self.find_matching_brace(self.pos) else {
+            return Err(String::from("unterminated TypeScript function body"));
+        };
+        if let Some(reason) = unmodeled_sig {
+            self.pos = close_idx + 1;
+            return Ok(SourceFnDef {
+                name,
+                params,
+                param_specs,
+                ret_type,
+                ret_spec,
+                start_line,
+                body: Vec::new(),
+                unmodeled_reason: Some(reason),
+            });
+        }
+        match self.parse_brace_block() {
+            Ok(body) => Ok(SourceFnDef {
+                name,
+                params,
+                param_specs,
+                ret_type,
+                ret_spec,
+                start_line,
+                body,
+                unmodeled_reason: None,
+            }),
+            Err(reason) => {
+                self.pos = close_idx + 1;
+                Ok(SourceFnDef {
+                    name,
+                    params,
+                    param_specs,
+                    ret_type,
+                    ret_spec,
+                    start_line,
+                    body: Vec::new(),
+                    unmodeled_reason: Some(reason),
+                })
+            }
+        }
     }
 
     fn parse_c_fn(&mut self) -> Result<SourceFnDef, String> {
@@ -1093,7 +1482,9 @@ impl<'a> Parser<'a> {
         ) {
             self.pos += 1;
         }
-        let (ret_type, ret_spec) = if let Some(ty) = self.parse_type_tokens() {
+        let (ret_type, ret_spec) = if self.eat_ident("void") {
+            (None, Some(String::from("()")))
+        } else if let Some(ty) = self.parse_type_tokens() {
             (Some(ty), Some(String::from(ty.to_spec_str())))
         } else {
             let _ = self.eat_ident("struct");
@@ -1106,6 +1497,7 @@ impl<'a> Parser<'a> {
         }
         let mut params = Vec::new();
         let mut param_specs = Vec::new();
+        let mut unmodeled_sig: Option<String> = None;
         if self.eat_ident("void") {
             self.expect_sym(")")?;
         } else {
@@ -1138,6 +1530,9 @@ impl<'a> Parser<'a> {
                 } else {
                     base_spec
                 };
+                if final_ty.is_none() && final_spec.is_none() && unmodeled_sig.is_none() {
+                    unmodeled_sig = Some(format!("unmodeled C parameter type for '{pname}'"));
+                }
                 params.push((pname, final_ty));
                 param_specs.push(final_spec);
                 if !self.eat_sym(",") {
@@ -1149,16 +1544,47 @@ impl<'a> Parser<'a> {
         if !matches!(self.peek(), Some(Tok::Sym("{"))) {
             return Err(String::from("prototype only"));
         }
-        let body = self.parse_brace_block()?;
-        Ok(SourceFnDef {
-            name,
-            params,
-            param_specs,
-            ret_type,
-            ret_spec,
-            start_line,
-            body,
-        })
+        let Some(close_idx) = self.find_matching_brace(self.pos) else {
+            return Err(String::from("unterminated C function body"));
+        };
+        if let Some(reason) = unmodeled_sig {
+            self.pos = close_idx + 1;
+            return Ok(SourceFnDef {
+                name,
+                params,
+                param_specs,
+                ret_type,
+                ret_spec,
+                start_line,
+                body: Vec::new(),
+                unmodeled_reason: Some(reason),
+            });
+        }
+        match self.parse_brace_block() {
+            Ok(body) => Ok(SourceFnDef {
+                name,
+                params,
+                param_specs,
+                ret_type,
+                ret_spec,
+                start_line,
+                body,
+                unmodeled_reason: None,
+            }),
+            Err(reason) => {
+                self.pos = close_idx + 1;
+                Ok(SourceFnDef {
+                    name,
+                    params,
+                    param_specs,
+                    ret_type,
+                    ret_spec,
+                    start_line,
+                    body: Vec::new(),
+                    unmodeled_reason: Some(reason),
+                })
+            }
+        }
     }
 
     fn parse_python_block(&mut self) -> Result<Vec<Stmt>, String> {
@@ -1487,6 +1913,27 @@ impl<'a> Parser<'a> {
             self.pos = save;
         }
 
+        if let Some(Tok::Str(s)) = self.peek().cloned() {
+            self.pos += 1;
+            if s.len() > MAX_ARRAY_LEN {
+                return Err(format!(
+                    "string pattern length {} exceeds MAX_ARRAY_LEN ({MAX_ARRAY_LEN})",
+                    s.len()
+                ));
+            }
+            return Ok(Some(MatchPat::Bytes(s.into_bytes())));
+        }
+        if let Some(Tok::ByteStr(bs)) = self.peek().cloned() {
+            self.pos += 1;
+            if bs.len() > MAX_ARRAY_LEN {
+                return Err(format!(
+                    "byte string pattern length {} exceeds MAX_ARRAY_LEN ({MAX_ARRAY_LEN})",
+                    bs.len()
+                ));
+            }
+            return Ok(Some(MatchPat::Bytes(bs)));
+        }
+
         let lo = self.parse_pat_int()?;
         if self.eat_sym("..=") || self.eat_sym("...") {
             let hi = self.parse_pat_int()?;
@@ -1533,6 +1980,11 @@ impl<'a> Parser<'a> {
                     )),
                 )
             }
+            MatchPat::Bytes(bs) => SExpr::Binary(
+                "==",
+                Box::new(scrutinee.clone()),
+                Box::new(SExpr::ByteSliceLit(bs.clone())),
+            ),
             MatchPat::Adt { .. } => SExpr::Bool(false),
         });
         let first = iter.next().unwrap_or(SExpr::Bool(false));
@@ -1682,16 +2134,25 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_brace_stmt(&mut self) -> Result<Stmt, String> {
+        if matches!(self.peek(), Some(Tok::Lifetime(_))) {
+            return Err(String::from("labeled loops/breaks are not modeled"));
+        }
         if self.eat_ident("return") {
             let e = self.parse_expr()?;
             let _ = self.eat_sym(";");
             return Ok(Stmt::Return(e));
         }
         if self.eat_ident("break") {
+            if matches!(self.peek(), Some(Tok::Lifetime(_))) {
+                return Err(String::from("labeled break is not modeled"));
+            }
             let _ = self.eat_sym(";");
             return Ok(Stmt::Break);
         }
         if self.eat_ident("continue") {
+            if matches!(self.peek(), Some(Tok::Lifetime(_))) {
+                return Err(String::from("labeled continue is not modeled"));
+            }
             let _ = self.eat_sym(";");
             return Ok(Stmt::Continue);
         }
@@ -1737,11 +2198,20 @@ impl<'a> Parser<'a> {
             let _ = self.eat_sym("!");
             self.expect_sym("(")?;
             let c = self.parse_expr()?;
-            while self.eat_sym(",") {
-                // Skip optional message args in assert!
-                let _ = self.parse_expr();
+            if self.eat_sym(",") {
+                // Skip optional format/message args in assert!(cond, "msg: {}", x)
+                let mut depth = 1usize;
+                while depth > 0 {
+                    match self.bump() {
+                        Some(Tok::Sym("(")) => depth += 1,
+                        Some(Tok::Sym(")")) => depth -= 1,
+                        None => return Err(String::from("unterminated assert!(...)")),
+                        _ => {}
+                    }
+                }
+            } else {
+                self.expect_sym(")")?;
             }
-            self.expect_sym(")")?;
             let _ = self.eat_sym(";");
             return Ok(Stmt::Assert(c));
         }
@@ -2387,7 +2857,11 @@ impl<'a> Parser<'a> {
         if self.eat_sym("~") {
             return Ok(SExpr::Unary("~", Box::new(self.parse_unary()?)));
         }
-        // Dereference `*p` for mutable scalar ref/pointer params (`&mut T` / `T *p`)
+        // Borrow `&x` / `&mut x` and dereference `*p`
+        if self.lang == SourceLang::Rust && self.eat_sym("&") {
+            let _ = self.eat_ident("mut");
+            return self.parse_unary();
+        }
         if matches!(
             self.lang,
             SourceLang::Rust | SourceLang::C | SourceLang::Cpp
@@ -2616,6 +3090,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_primary(&mut self) -> Result<SExpr, String> {
+        if let Some(Tok::Unsupported(msg)) = self.peek().cloned() {
+            self.pos += 1;
+            return Err(msg);
+        }
         if let Some(&Tok::Int(v, hint)) = self.peek() {
             self.pos += 1;
             return Ok(SExpr::Int(v, hint));
@@ -2623,6 +3101,26 @@ impl<'a> Parser<'a> {
         if let Some(&Tok::Bool(b)) = self.peek() {
             self.pos += 1;
             return Ok(SExpr::Bool(b));
+        }
+        if let Some(Tok::Str(s)) = self.peek().cloned() {
+            self.pos += 1;
+            if s.len() > MAX_ARRAY_LEN {
+                return Err(format!(
+                    "string literal length {} exceeds MAX_ARRAY_LEN ({MAX_ARRAY_LEN})",
+                    s.len()
+                ));
+            }
+            return Ok(SExpr::ByteSliceLit(s.into_bytes()));
+        }
+        if let Some(Tok::ByteStr(bs)) = self.peek().cloned() {
+            self.pos += 1;
+            if bs.len() > MAX_ARRAY_LEN {
+                return Err(format!(
+                    "byte string literal length {} exceeds MAX_ARRAY_LEN ({MAX_ARRAY_LEN})",
+                    bs.len()
+                ));
+            }
+            return Ok(SExpr::ByteSliceLit(bs));
         }
         if self.eat_sym("(") {
             let first = self.parse_expr()?;
@@ -2776,6 +3274,43 @@ impl<'a> Parser<'a> {
         }
         if let Some(Tok::Ident(name)) = self.peek().cloned() {
             self.pos += 1;
+            // Rust `matches!(scrutinee, pat1 | pat2 | ...)` macro
+            if self.lang == SourceLang::Rust
+                && name == "matches"
+                && matches!(self.peek(), Some(Tok::Sym("!")))
+                && matches!(self.peek_n(1), Some(Tok::Sym("(")))
+            {
+                self.pos += 2;
+                let scrutinee = self.parse_expr()?;
+                self.expect_sym(",")?;
+                let mut pats = Vec::new();
+                let mut is_wild = false;
+                loop {
+                    match self.parse_match_pattern()? {
+                        Some(p) => pats.push(p),
+                        None => is_wild = true,
+                    }
+                    if !self.eat_sym("|") {
+                        break;
+                    }
+                }
+                let guard_opt = if self.eat_ident("if") {
+                    Some(self.parse_expr()?)
+                } else {
+                    None
+                };
+                let _ = self.eat_sym(",");
+                self.expect_sym(")")?;
+                let matched_expr = guard_opt.unwrap_or(SExpr::Bool(true));
+                if is_wild {
+                    return Ok(matched_expr);
+                }
+                return Ok(SExpr::Match {
+                    scrutinee: Box::new(scrutinee),
+                    arms: vec![(pats, matched_expr)],
+                    default_arm: Some(Box::new(SExpr::Bool(false))),
+                });
+            }
             // Explicit panic / trap macros & keywords
             if self.lang == SourceLang::Rust
                 && matches!(
@@ -2895,6 +3430,9 @@ impl<'a> Parser<'a> {
                     let _ = self.eat_sym(",");
                 }
                 return Ok(SExpr::StructLit(fields));
+            }
+            if let Some(const_expr) = self.consts.get(&name).cloned() {
+                return Ok(const_expr);
             }
             return Ok(SExpr::Var(name));
         }

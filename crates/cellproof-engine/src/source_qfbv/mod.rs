@@ -12,9 +12,6 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use cellproof_core::lexer::{
-    strip_c_zig_noncode, strip_python_noncode, strip_rust_noncode, strip_ts_noncode,
-};
 use cellproof_core::receipt::ObligationRecord;
 use cellproof_core::vacuity_ast::{
     is_mutable_param_type, parse_composite_type, parse_predicate, type_bounds, CompositeType,
@@ -355,6 +352,10 @@ enum Tok {
     Int(u128, Option<SymType>),
     Bool(bool),
     Sym(&'static str),
+    Lifetime(String),
+    Str(String),
+    ByteStr(Vec<u8>),
+    Unsupported(String),
     Newline,
     Indent,
     Dedent,
@@ -425,10 +426,110 @@ fn parse_int_literal(raw: &str, lang: SourceLang) -> Result<(u128, Option<SymTyp
     Ok((val, ty_hint))
 }
 
-fn lex_code(stripped: &str, lang: SourceLang) -> Result<(Vec<Tok>, Vec<u32>), String> {
+fn parse_escaped_byte_or_char(
+    bytes: &[u8],
+    src: &str,
+    pos: usize,
+    is_byte: bool,
+) -> Option<(u32, usize)> {
+    let n = bytes.len();
+    if pos >= n {
+        return None;
+    }
+    if bytes[pos] != b'\\' {
+        if is_byte {
+            return Some((u32::from(bytes[pos]), pos + 1));
+        }
+        let ch = src[pos..].chars().next()?;
+        return Some((ch as u32, pos + ch.len_utf8()));
+    }
+    let j = pos + 1;
+    if j >= n {
+        return None;
+    }
+    match bytes[j] {
+        b'n' => Some((u32::from(b'\n'), j + 1)),
+        b'r' => Some((u32::from(b'\r'), j + 1)),
+        b't' => Some((u32::from(b'\t'), j + 1)),
+        b'0' => Some((0, j + 1)),
+        b'\\' => Some((u32::from(b'\\'), j + 1)),
+        b'\'' => Some((u32::from(b'\''), j + 1)),
+        b'"' => Some((u32::from(b'"'), j + 1)),
+        b'x' => {
+            if j + 3 <= n {
+                let hex = std::str::from_utf8(&bytes[j + 1..j + 3]).ok()?;
+                let v = u32::from_str_radix(hex, 16).ok()?;
+                Some((v, j + 3))
+            } else {
+                None
+            }
+        }
+        b'u' if !is_byte => {
+            if j + 1 < n && bytes[j + 1] == b'{' {
+                let mut k = j + 2;
+                while k < n && bytes[k] != b'}' {
+                    k += 1;
+                }
+                if k < n && bytes[k] == b'}' {
+                    let hex = std::str::from_utf8(&bytes[j + 2..k]).ok()?.replace('_', "");
+                    let v = u32::from_str_radix(&hex, 16).ok()?;
+                    return Some((v, k + 1));
+                }
+            }
+            None
+        }
+        other => Some((u32::from(other), j + 1)),
+    }
+}
+
+fn lex_quoted_string(
+    bytes: &[u8],
+    src: &str,
+    start_after_quote: usize,
+    quote: u8,
+    is_byte: bool,
+    cur_line: &mut u32,
+) -> (Vec<u8>, usize) {
+    let n = bytes.len();
+    let mut j = start_after_quote;
+    let mut buf = Vec::new();
+    while j < n {
+        if bytes[j] == quote {
+            return (buf, j + 1);
+        }
+        if bytes[j] == b'\n' {
+            *cur_line = cur_line.saturating_add(1);
+            buf.push(b'\n');
+            j += 1;
+            continue;
+        }
+        if bytes[j] == b'\\' {
+            if j + 1 < n && bytes[j + 1] == b'\n' {
+                *cur_line = cur_line.saturating_add(1);
+                j += 2;
+                continue;
+            }
+            if let Some((cp, next_j)) = parse_escaped_byte_or_char(bytes, src, j, is_byte) {
+                if is_byte {
+                    buf.push((cp & 0xff) as u8);
+                } else if let Some(ch) = char::from_u32(cp) {
+                    let mut tmp = [0u8; 4];
+                    buf.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+                }
+                j = next_j;
+                continue;
+            }
+        }
+        buf.push(bytes[j]);
+        j += 1;
+    }
+    (buf, n)
+}
+
+fn lex_source_code(raw_src: &str, lang: SourceLang) -> Result<(Vec<Tok>, Vec<u32>), String> {
     let mut out = Vec::new();
     let mut lines = Vec::new();
-    let bytes = stripped.as_bytes();
+    let bytes = raw_src.as_bytes();
     let n = bytes.len();
     let mut i = 0usize;
     let mut cur_line = 1u32;
@@ -444,20 +545,26 @@ fn lex_code(stripped: &str, lang: SourceLang) -> Result<(Vec<Tok>, Vec<u32>), St
     }
 
     while i < n {
-        // Skip C/C++ preprocessor directives (`#include`, `#define`, etc.)
+        // Skip C/C++ preprocessor directives (`#include`, `#define`, etc., including `\` continuations)
         if lang.is_c_like() && at_line_start {
             let mut k = i;
             while k < n && matches!(bytes[k], b' ' | b'\t') {
                 k += 1;
             }
             if k < n && bytes[k] == b'#' {
-                while k < n && bytes[k] != b'\n' {
-                    k += 1;
+                while k < n {
+                    if bytes[k] == b'\n' {
+                        let continued = k > 0 && bytes[k - 1] == b'\\';
+                        cur_line = cur_line.saturating_add(1);
+                        k += 1;
+                        if !continued {
+                            break;
+                        }
+                    } else {
+                        k += 1;
+                    }
                 }
-                if k < n && bytes[k] == b'\n' {
-                    cur_line = cur_line.saturating_add(1);
-                }
-                i = (k + 1).min(n);
+                i = k;
                 continue;
             }
         }
@@ -472,11 +579,23 @@ fn lex_code(stripped: &str, lang: SourceLang) -> Result<(Vec<Tok>, Vec<u32>), St
             if k >= n {
                 break;
             }
+            // Blank line or full-line Python `#` comment does not alter indentation
             if bytes[k] == b'\n' || bytes[k] == b'\r' {
                 if bytes[k] == b'\n' {
                     cur_line = cur_line.saturating_add(1);
                 }
                 i = k + 1;
+                continue;
+            }
+            if bytes[k] == b'#' {
+                while k < n && bytes[k] != b'\n' {
+                    k += 1;
+                }
+                if k < n && bytes[k] == b'\n' {
+                    cur_line = cur_line.saturating_add(1);
+                    k += 1;
+                }
+                i = k;
                 continue;
             }
             i = k;
@@ -517,21 +636,295 @@ fn lex_code(stripped: &str, lang: SourceLang) -> Result<(Vec<Tok>, Vec<u32>), St
             cur_line = cur_line.saturating_add(1);
             continue;
         }
+
+        // Line comments
+        if lang == SourceLang::Python && b == b'#' {
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if lang != SourceLang::Python && b == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comments (nested in Rust/Zig, non-nested in C/C++/TS)
+        if lang != SourceLang::Python && b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            let nested = matches!(lang, SourceLang::Rust | SourceLang::Zig);
+            let mut depth = 1usize;
+            i += 2;
+            while i < n && depth > 0 {
+                if bytes[i] == b'\n' {
+                    cur_line = cur_line.saturating_add(1);
+                    i += 1;
+                } else if nested && i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < n && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
         at_line_start = false;
 
-        // Number literal (reject float literals with `.` followed by digit)
+        // Rust raw strings `r#"..."#`, `br#"..."#`, `cr#"..."#`
+        if lang == SourceLang::Rust && matches!(b, b'r' | b'b' | b'c') {
+            let mut j = i;
+            let is_byte = bytes[j] == b'b';
+            if matches!(bytes[j], b'b' | b'c') {
+                j += 1;
+            }
+            if j < n && bytes[j] == b'r' {
+                let mut k = j + 1;
+                while k < n && bytes[k] == b'#' {
+                    k += 1;
+                }
+                if k < n && bytes[k] == b'"' {
+                    let hashes = k - (j + 1);
+                    let content_start = k + 1;
+                    let mut p = content_start;
+                    let mut end_idx = n;
+                    let mut content_end = n;
+                    while p < n {
+                        if bytes[p] == b'\n' {
+                            cur_line = cur_line.saturating_add(1);
+                        }
+                        if bytes[p] == b'"'
+                            && p + 1 + hashes <= n
+                            && bytes[p + 1..p + 1 + hashes].iter().all(|&c| c == b'#')
+                        {
+                            content_end = p;
+                            end_idx = p + 1 + hashes;
+                            break;
+                        }
+                        p += 1;
+                    }
+                    let slice = &bytes[content_start..content_end];
+                    if is_byte {
+                        push_tok!(Tok::ByteStr(slice.to_vec()));
+                    } else {
+                        push_tok!(Tok::Str(String::from_utf8_lossy(slice).into_owned()));
+                    }
+                    i = end_idx;
+                    continue;
+                }
+            }
+        }
+
+        // Rust byte literal `b'x'` and byte string `b"..."` / c-string `c"..."`
+        if lang == SourceLang::Rust && b == b'b' && i + 1 < n && bytes[i + 1] == b'\'' {
+            if let Some((bv, next_j)) = parse_escaped_byte_or_char(bytes, raw_src, i + 2, true) {
+                if next_j < n && bytes[next_j] == b'\'' {
+                    push_tok!(Tok::Int(
+                        u128::from(bv & 0xff),
+                        Some(SymType::fixed(8, false))
+                    ));
+                    i = next_j + 1;
+                    continue;
+                }
+            }
+            push_tok!(Tok::Unsupported(String::from("malformed byte literal")));
+            i += 2;
+            continue;
+        }
+        if lang == SourceLang::Rust && matches!(b, b'b' | b'c') && i + 1 < n && bytes[i + 1] == b'"'
+        {
+            let is_byte = b == b'b';
+            let (buf, next_i) =
+                lex_quoted_string(bytes, raw_src, i + 2, b'"', is_byte, &mut cur_line);
+            if is_byte {
+                push_tok!(Tok::ByteStr(buf));
+            } else {
+                push_tok!(Tok::Str(String::from_utf8_lossy(&buf).into_owned()));
+            }
+            i = next_i;
+            continue;
+        }
+
+        // Python string prefixes `r"..."`, `b"..."`, `f"..."`, triple quotes `"""..."""`, `'''...'''`
+        if lang == SourceLang::Python {
+            let mut prefix_len = 0usize;
+            let mut is_fstring = false;
+            let mut is_byte = false;
+            let mut is_raw = false;
+            if matches!(b, b'r' | b'R' | b'b' | b'B' | b'f' | b'F' | b'u' | b'U') {
+                let mut k = i;
+                while k < n
+                    && k - i < 2
+                    && matches!(
+                        bytes[k],
+                        b'r' | b'R' | b'b' | b'B' | b'f' | b'F' | b'u' | b'U'
+                    )
+                {
+                    if matches!(bytes[k], b'f' | b'F') {
+                        is_fstring = true;
+                    }
+                    if matches!(bytes[k], b'b' | b'B') {
+                        is_byte = true;
+                    }
+                    if matches!(bytes[k], b'r' | b'R') {
+                        is_raw = true;
+                    }
+                    k += 1;
+                }
+                if k < n && matches!(bytes[k], b'"' | b'\'') {
+                    prefix_len = k - i;
+                }
+            }
+            let qpos = i + prefix_len;
+            if qpos < n && matches!(bytes[qpos], b'"' | b'\'') {
+                let quote = bytes[qpos];
+                let is_triple =
+                    qpos + 2 < n && bytes[qpos + 1] == quote && bytes[qpos + 2] == quote;
+                if is_triple {
+                    let start_c = qpos + 3;
+                    let mut p = start_c;
+                    let mut end_c = n;
+                    let mut end_i = n;
+                    while p < n {
+                        if bytes[p] == b'\n' {
+                            cur_line = cur_line.saturating_add(1);
+                            p += 1;
+                            continue;
+                        }
+                        if !is_raw && bytes[p] == b'\\' && p + 1 < n {
+                            if bytes[p + 1] == b'\n' {
+                                cur_line = cur_line.saturating_add(1);
+                            }
+                            p += 2;
+                            continue;
+                        }
+                        if p + 2 < n
+                            && bytes[p] == quote
+                            && bytes[p + 1] == quote
+                            && bytes[p + 2] == quote
+                        {
+                            end_c = p;
+                            end_i = p + 3;
+                            break;
+                        }
+                        p += 1;
+                    }
+                    if is_fstring {
+                        push_tok!(Tok::Unsupported(String::from(
+                            "Python f-string not modeled"
+                        )));
+                    } else if is_byte {
+                        push_tok!(Tok::ByteStr(bytes[start_c..end_c].to_vec()));
+                    } else {
+                        push_tok!(Tok::Str(
+                            String::from_utf8_lossy(&bytes[start_c..end_c]).into_owned()
+                        ));
+                    }
+                    i = end_i;
+                    continue;
+                } else {
+                    let (buf, next_i) =
+                        lex_quoted_string(bytes, raw_src, qpos + 1, quote, is_byte, &mut cur_line);
+                    if is_fstring {
+                        push_tok!(Tok::Unsupported(String::from(
+                            "Python f-string not modeled"
+                        )));
+                    } else if is_byte {
+                        push_tok!(Tok::ByteStr(buf));
+                    } else {
+                        push_tok!(Tok::Str(String::from_utf8_lossy(&buf).into_owned()));
+                    }
+                    i = next_i;
+                    continue;
+                }
+            }
+        }
+
+        // Standard double-quoted string literal (Rust, Zig, C, C++, TypeScript)
+        if b == b'"' {
+            let (buf, next_i) =
+                lex_quoted_string(bytes, raw_src, i + 1, b'"', false, &mut cur_line);
+            push_tok!(Tok::Str(String::from_utf8_lossy(&buf).into_owned()));
+            i = next_i;
+            continue;
+        }
+
+        // Single-quoted literal: TS string, OR Rust/C/C++/Zig char literal, OR Rust lifetime `'a`
+        if b == b'\'' {
+            if lang == SourceLang::TypeScript {
+                let (buf, next_i) =
+                    lex_quoted_string(bytes, raw_src, i + 1, b'\'', false, &mut cur_line);
+                push_tok!(Tok::Str(String::from_utf8_lossy(&buf).into_owned()));
+                i = next_i;
+                continue;
+            }
+            // Try char literal `'x'` / `'\n'` / `'\xHH'` / `'\u{...}'` first
+            if let Some((cp, next_j)) = parse_escaped_byte_or_char(bytes, raw_src, i + 1, false) {
+                if next_j < n && bytes[next_j] == b'\'' {
+                    let char_ty = match lang {
+                        SourceLang::Rust => SymType::fixed(32, false),
+                        SourceLang::Zig => SymType::fixed(8, false),
+                        _ => SymType::fixed(8, true),
+                    };
+                    push_tok!(Tok::Int(u128::from(cp), Some(char_ty)));
+                    i = next_j + 1;
+                    continue;
+                }
+            }
+            // Rust lifetime or loop label: `'static`, `'a`, `'_`
+            if lang == SourceLang::Rust
+                && i + 1 < n
+                && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_')
+            {
+                let start_lt = i + 1;
+                let mut k = start_lt;
+                while k < n && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_') {
+                    k += 1;
+                }
+                push_tok!(Tok::Lifetime(raw_src[start_lt..k].to_string()));
+                i = k;
+                continue;
+            }
+            push_tok!(Tok::Unsupported(String::from(
+                "unsupported token character '''"
+            )));
+            i += 1;
+            continue;
+        }
+
+        // Backtick template literal in TS
+        if b == b'`' && lang == SourceLang::TypeScript {
+            let (_, next_i) = lex_quoted_string(bytes, raw_src, i + 1, b'`', false, &mut cur_line);
+            push_tok!(Tok::Unsupported(String::from(
+                "TypeScript template literal not modeled"
+            )));
+            i = next_i;
+            continue;
+        }
+
+        // Number literal (float or 128-bit literals emit per-token `Tok::Unsupported` instead of aborting file)
         if b.is_ascii_digit() {
             let start = i;
             while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
             if i + 1 < n && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
-                return Err(String::from(
-                    "floating-point literals are not supported in source_qfbv",
-                ));
+                i += 1;
+                while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                push_tok!(Tok::Unsupported(String::from(
+                    "floating-point literals are not supported in source_qfbv"
+                )));
+                continue;
             }
-            let (val, hint) = parse_int_literal(&stripped[start..i], lang)?;
-            push_tok!(Tok::Int(val, hint));
+            match parse_int_literal(&raw_src[start..i], lang) {
+                Ok((val, hint)) => push_tok!(Tok::Int(val, hint)),
+                Err(msg) => push_tok!(Tok::Unsupported(msg)),
+            }
             continue;
         }
 
@@ -541,7 +934,7 @@ fn lex_code(stripped: &str, lang: SourceLang) -> Result<(Vec<Tok>, Vec<u32>), St
             while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
-            let word = &stripped[start..i];
+            let word = &raw_src[start..i];
             match (lang, word) {
                 (SourceLang::Python, "True") => push_tok!(Tok::Bool(true)),
                 (SourceLang::Python, "False") => push_tok!(Tok::Bool(false)),
@@ -553,7 +946,7 @@ fn lex_code(stripped: &str, lang: SourceLang) -> Result<(Vec<Tok>, Vec<u32>), St
         }
 
         // Multi-character operators (longest match first)
-        let rem = &stripped[i..];
+        let rem = &raw_src[i..];
         let mut matched: Option<&'static str> = None;
         for sym in [
             "===", "!==", "<<=", ">>=", "...", "..=", "+=", "-=", "*=", "&=", "|=", "^=", "==",
@@ -617,7 +1010,12 @@ fn lex_code(stripped: &str, lang: SourceLang) -> Result<(Vec<Tok>, Vec<u32>), St
             i += 1;
             continue;
         }
-        return Err(format!("unsupported token character '{}'", b as char));
+        // Per-token unsupported marker instead of aborting the whole file
+        let ch = raw_src[i..].chars().next().unwrap_or('?');
+        push_tok!(Tok::Unsupported(format!(
+            "unsupported token character '{ch}'"
+        )));
+        i += ch.len_utf8();
     }
 
     if lang == SourceLang::Python {
@@ -648,6 +1046,7 @@ struct SourceFnDef {
     ret_spec: Option<String>,
     start_line: u32,
     body: Vec<Stmt>,
+    unmodeled_reason: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -726,6 +1125,7 @@ enum MatchPat {
     Int(i128),
     Bool(bool),
     Range(i128, i128),
+    Bytes(Vec<u8>),
     Adt {
         kind: &'static str,
         bind: Option<String>,
@@ -737,6 +1137,7 @@ enum MatchPat {
 enum SExpr {
     Int(u128, Option<SymType>),
     Bool(bool),
+    ByteSliceLit(Vec<u8>),
     NullLit,
     Var(String),
     Unary(&'static str, Box<SExpr>),
@@ -796,6 +1197,8 @@ struct Parser<'a> {
     lang: SourceLang,
     enums: BTreeMap<String, i128>,
     structs: BTreeMap<String, String>,
+    consts: BTreeMap<String, SExpr>,
+    current_impl_type: Option<(String, Option<String>)>,
 }
 
 mod exec;
@@ -908,15 +1311,6 @@ fn flatten_symval_to_contract(
     }
 }
 
-fn strip_for_lang(src_text: &str, lang: SourceLang) -> String {
-    match lang {
-        SourceLang::Rust => strip_rust_noncode(src_text),
-        SourceLang::Zig | SourceLang::C | SourceLang::Cpp => strip_c_zig_noncode(src_text, false),
-        SourceLang::Python => strip_python_noncode(src_text),
-        SourceLang::TypeScript => strip_ts_noncode(src_text, false),
-    }
-}
-
 fn parse_closure_functions(
     entry_file: &std::path::Path,
     src_text: &str,
@@ -925,12 +1319,13 @@ fn parse_closure_functions(
     let mut all_fns = BTreeMap::new();
     let mut all_enums = BTreeMap::new();
     let mut all_structs = BTreeMap::new();
+    let mut all_consts = BTreeMap::new();
     let entry_canon = std::fs::canonicalize(entry_file).ok();
 
-    let stripped = strip_for_lang(src_text, lang);
-    let (toks, tok_lines) = lex_code(&stripped, lang)?;
+    let (toks, tok_lines) = lex_source_code(src_text, lang)?;
     all_enums.extend(parser::collect_module_enums(&toks, lang));
     all_structs.extend(parser::collect_module_structs(&toks, lang));
+    all_consts.extend(parser::collect_module_consts(&toks, lang));
 
     let mut sib_lexed: Vec<(String, Vec<Tok>, Vec<u32>)> = Vec::new();
     if entry_file.is_file() {
@@ -941,10 +1336,10 @@ fn parse_closure_functions(
                     continue;
                 }
                 if let Ok(sib_text) = std::fs::read_to_string(&f) {
-                    let sib_stripped = strip_for_lang(&sib_text, lang);
-                    if let Ok((sib_toks, sib_lines)) = lex_code(&sib_stripped, lang) {
+                    if let Ok((sib_toks, sib_lines)) = lex_source_code(&sib_text, lang) {
                         all_enums.extend(parser::collect_module_enums(&sib_toks, lang));
                         all_structs.extend(parser::collect_module_structs(&sib_toks, lang));
+                        all_consts.extend(parser::collect_module_consts(&sib_toks, lang));
                         let stem = f
                             .file_stem()
                             .and_then(|s| s.to_str())
@@ -964,6 +1359,7 @@ fn parse_closure_functions(
             lang,
             all_enums.clone(),
             all_structs.clone(),
+            all_consts.clone(),
         );
         if let Ok(sib_fns) = sib_parser.parse_module_functions() {
             for (fname, def) in sib_fns {
@@ -976,7 +1372,8 @@ fn parse_closure_functions(
         }
     }
 
-    let mut parser = Parser::new_with_context(&toks, &tok_lines, lang, all_enums, all_structs);
+    let mut parser =
+        Parser::new_with_context(&toks, &tok_lines, lang, all_enums, all_structs, all_consts);
     let entry_fns = parser.parse_module_functions()?;
     for (k, v) in entry_fns {
         all_fns.insert(k, v);
@@ -1225,7 +1622,11 @@ fn scan_stmt_features(
                     scan_expr(e, uses_loops, uses_div, uses_sub);
                 }
             }
-            SExpr::Int(_, _) | SExpr::Bool(_) | SExpr::NullLit | SExpr::Var(_) => {}
+            SExpr::Int(_, _)
+            | SExpr::Bool(_)
+            | SExpr::ByteSliceLit(_)
+            | SExpr::NullLit
+            | SExpr::Var(_) => {}
         }
     }
     for s in stmts {
@@ -1317,8 +1718,7 @@ pub(crate) fn inspect_source_functions(
 ) -> Result<Vec<SourceFnSummary>, String> {
     let lang =
         SourceLang::parse(lang_str).ok_or_else(|| format!("unsupported language '{lang_str}'"))?;
-    let stripped = strip_for_lang(src_text, lang);
-    let (toks, tok_lines) = lex_code(&stripped, lang)?;
+    let (toks, tok_lines) = lex_source_code(src_text, lang)?;
     let mut parser = Parser::new(&toks, &tok_lines, lang);
     let fns = parser.parse_module_functions()?;
     let default_ty = match lang {
@@ -1681,6 +2081,9 @@ pub fn verify_source_function_qfbv(
     let target_fn = fns
         .get(&ctx.function_name)
         .ok_or_else(|| format!("function '{}' not found for source_qfbv", ctx.function_name))?;
+    if let Some(ref reason) = target_fn.unmodeled_reason {
+        return Err(reason.clone());
+    }
 
     let ordered_contract_params = resolve_ordered_params(ctx, src_text, lang_str);
     if target_fn.params.len() != ordered_contract_params.len() {
@@ -2011,6 +2414,9 @@ pub(crate) fn hunt_function_safety_qfbv(
     let target_fn = fns
         .get(fn_name)
         .ok_or_else(|| format!("function '{fn_name}' not found"))?;
+    if let Some(ref reason) = target_fn.unmodeled_reason {
+        return Err(reason.clone());
+    }
     let default_ty = match lang {
         SourceLang::Python | SourceLang::TypeScript => "int",
         SourceLang::C | SourceLang::Cpp => "i32",

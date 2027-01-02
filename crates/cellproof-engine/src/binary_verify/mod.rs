@@ -441,6 +441,12 @@ fn sext_i32(v: i32) -> u64 {
     (v as i64) as u64
 }
 fn sext_bits(val: u32, bits: u32) -> i64 {
+    if bits == 0 {
+        return 0;
+    }
+    if bits >= 32 {
+        return (val as i32) as i64;
+    }
     let shift = 32 - bits;
     (((val << shift) as i32) >> shift) as i64
 }

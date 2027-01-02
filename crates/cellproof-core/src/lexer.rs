@@ -25,7 +25,7 @@ fn is_ident_byte(b: u8) -> bool {
 
 #[inline]
 fn at_boundary(bytes: &[u8], i: usize) -> bool {
-    i == 0 || !is_ident_byte(bytes[i - 1])
+    i == 0 || i > bytes.len() || !is_ident_byte(bytes[i - 1])
 }
 
 fn end_of_escaped_string(bytes: &[u8], mut i: usize, quote: u8) -> usize {

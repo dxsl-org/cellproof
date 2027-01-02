@@ -2,7 +2,7 @@
 
 CellProof is a standalone, zero-C-FFI (`#![forbid(unsafe_code)]`) formal verification library, multi-format binary verifier, and hybrid cross-platform compiler orchestrator built for **CellOS**, **Haily Desktop**, **Omy**, and **universal AI coding agents** (Claude Code, OpenCode, Cursor, Codex, Antigravity).
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the canonical `v0.20.0` architecture reference, [docs/SPECIFICATION_V1.md](docs/SPECIFICATION_V1.md) for frozen format/semantics specs, and [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) for security boundaries.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the canonical `v0.21.0` architecture reference, [docs/SPECIFICATION_V1.md](docs/SPECIFICATION_V1.md) for frozen format/semantics specs, and [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) for security boundaries.
 
 ---
 

@@ -3,7 +3,7 @@ name: cellproof
 description: CLI-first formal verification, multi-format binary verification (ELF64 / PE32+ / Mach-O 64), hybrid cross-platform compiler, and universal Spec-Guard for Rust, Zig, C, C++, and Python (plus optional TypeScript).
 ---
 
-# CellProof v0.20 — Universal OS & AI Coding Agent Skill
+# CellProof v0.21 — Universal OS & AI Coding Agent Skill
 
 Use the single cross-platform `cellproof` binary during your implementation, zero-spec bug hunting (`hunt`), dynamic `ASAN`/`UBSAN` property fuzzing (`fuzz`, `V1` max), compilation, PCE signing, OS-level `sandbox` execution, live IDE `lsp` diagnostics, draft spec inference, parallel/incremental/cached/watch workspace `check`, `doctor` diagnostics, Zero-Manual-Proof `--v4-auto`, and multi-function Auto-CEGIS self-repair loop across Linux, macOS, Windows, and CellOS (with built-in Zero-Prover offline `V2` source verification covering bounded slices, subslices, `break`/`continue`/`loop`/`for-each`, local structs + Rust `impl` methods, tuples, std arithmetic/bitwise intrinsics, inductive `loop_invariant`/`loop_decreases` proofs, modular inter-procedural call summaries, independent `#![no_std]` RUP/DRAT UNSAT proof checking + `#![no_std]` DWARF `.debug_line` source mapping, fail-closed `spec.lock` + Key Revocation Lists + `M-of-N` quorum co-signing, and Zero-Z3 `V3` binary verification).
 

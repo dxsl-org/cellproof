@@ -1001,6 +1001,12 @@ const RV64_REG_NAMES: [&str; 32] = [
 ];
 
 fn rv_sext(val: u32, bits: u32) -> i64 {
+    if bits == 0 {
+        return 0;
+    }
+    if bits >= 64 {
+        return i64::from(val);
+    }
     let shift = 64 - bits;
     ((u64::from(val) << shift) as i64) >> shift
 }

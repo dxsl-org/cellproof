@@ -1,6 +1,6 @@
 # CellProof Canonical Format & Semantics Specification (`SPECIFICATION_V1`)
 
-**Status:** Stable Pre-1.0 Candidate (introduced in CellProof `v0.13.0`, updated through `v0.20.0`, targeting `v1.0.0` freeze)  
+**Status:** Stable Pre-1.0 Candidate (introduced in CellProof `v0.13.0`, updated through `v0.21.0`, targeting `v1.0.0` freeze)  
 **MSRV:** Rust `1.89` (`#![forbid(unsafe_code)]`, Tier-1 `#![no_std]` + `alloc`, 0 default deps)
 
 This document specifies every frozen wire format, binary attestation layout, cryptographic domain
